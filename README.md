@@ -49,7 +49,7 @@ brand = Brand(name="MYENGINE", letter="M", storage_prefix="myengine", extension_
 sys.exit(run(Composition(brand=brand, engine=MyEngine()), options_from(arguments)))
 ```
 
-[docs/ENGINE-INTERFACE.md](docs/ENGINE-INTERFACE.md) describes every method, the request, the events and the state.
+[docs/ENGINE-INTERFACE.md](https://github.com/mavizao/llm-http-server/blob/main/docs/ENGINE-INTERFACE.md) describes every method, the request, the events and the state.
 
 ## Options
 
@@ -109,4 +109,4 @@ python -m pytest
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](https://github.com/mavizao/llm-http-server/blob/main/LICENSE).

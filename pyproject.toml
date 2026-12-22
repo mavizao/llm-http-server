@@ -12,6 +12,10 @@ requires-python = ">=3.11"
 dynamic = ["version"]
 dependencies = []
 
+[project.urls]
+Repository = "https://github.com/mavizao/llm-http-server"
+Changelog = "https://github.com/mavizao/llm-http-server/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 pdf = ["pypdf>=4.0"]
 dev = ["pytest>=8.0", "pypdf>=4.0"]

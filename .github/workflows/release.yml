@@ -1,0 +1,109 @@
+# Tests, builds and publishes the package to PyPI.
+#
+# Pushing a tag "vX.Y.Z" runs everything and stops before the upload, until a reviewer of the "pypi" environment approves
+# it. Running it by hand (Actions > Release > Run workflow) tests and builds only, and never publishes.
+#
+# There is no PyPI password or token: PyPI trusts this file, in this repository and this environment. Renaming the file or
+# the environment breaks the publication until the publisher is changed on PyPI too.
+#
+# Actions are pinned by commit, so a moved tag cannot change what runs here.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest -q
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Check that the tag, the version and the changelog agree
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(python -c 'import llm_http_server; print(llm_http_server.__version__)')"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag is $TAG, but __version__ is $version."
+            exit 1
+          fi
+          if ! grep -qxE "## ${version//./\\.} \([0-9]{4}-[0-9]{2}-[0-9]{2}\)" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md needs the heading '## $version (YYYY-MM-DD)'."
+            exit 1
+          fi
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: python -m twine check --strict dist/*
+      - name: Start the server from the built wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP"
+          venv/bin/python -m llm_http_server --port 18080 --metrics-db metrics.sqlite &
+          curl --fail --silent --show-error --output /dev/null --retry 20 --retry-delay 1 --retry-connrefused \
+            http://127.0.0.1:18080/health
+          for path in / /chat /v1/models; do
+            curl --fail --silent --show-error --output /dev/null "http://127.0.0.1:18080$path"
+          done
+          kill %1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI
+    needs: [test, build]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/llm-http-server/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
