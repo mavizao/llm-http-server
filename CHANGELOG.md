@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.1 (unreleased)
+## 1.0.1 (2026-12-22)
 
 - A request without a stream stops generating when its client disconnects. Until now only a request still waiting in the
   queue was stopped, and an abandoned generation held its slot until the end.
