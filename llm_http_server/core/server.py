@@ -19,7 +19,7 @@ import io
 import json
 import os
 import re
-import selectors
+import select
 import socket
 import sys
 import threading
@@ -113,6 +113,33 @@ def bloco_sse_erro(caminho: str, mensagem: str) -> str:
 def _utf8(texto: str) -> bytes:
     """Encode a response. A lone surrogate, which JSON lets a client send, becomes `?`."""
     return texto.encode("utf-8", errors="replace")
+
+
+def _conexao_encerrada(conexao: socket.socket) -> bool:
+    """Say whether the other side closed a connection, without waiting and without taking its bytes.
+
+    @param conexao Accepted socket.
+    @return True only when the connection ended. A failure of the check itself is not the end of the connection.
+    @llmdoc Opens no file descriptor, so it also works when the process has none left. On Linux the end is seen even
+            behind bytes of a next request; elsewhere those bytes hide it.
+    """
+    try:
+        if hasattr(select, "poll"):
+            fim = getattr(select, "POLLRDHUP", 0)
+            consulta = select.poll()
+            consulta.register(conexao, select.POLLIN | fim)
+            eventos = consulta.poll(0)
+            if not eventos:
+                return False
+            if eventos[0][1] & (fim | select.POLLHUP | select.POLLERR):
+                return True
+        elif not select.select([conexao], [], [], 0)[0]:
+            return False
+        return conexao.recv(1, socket.MSG_PEEK) == b""
+    except ERROS_DESCONEXAO:
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 class _LeituraComPrazo(io.RawIOBase):
@@ -405,17 +432,11 @@ class ManipuladorHTTP(BaseHTTPRequestHandler):
             self._atender(funcao, contexto, caminho)
 
     def _cliente_desconectou(self) -> bool:
-        """Say whether the client closed the connection, without waiting and without taking bytes of a next request.
+        """Say whether the client closed the connection. Once true, it stays true and no response is written.
 
         @llmdoc A client that closes only its sending side counts as gone, as in the common reverse proxies.
         """
-        try:
-            with selectors.DefaultSelector() as seletor:
-                seletor.register(self.connection, selectors.EVENT_READ)
-                if seletor.select(0):
-                    self._desistencia = self.connection.recv(1, socket.MSG_PEEK) == b""
-        except (OSError, ValueError):
-            self._desistencia = True
+        self._desistencia = self._desistencia or _conexao_encerrada(self.connection)
         return self._desistencia
 
     def _atender(self, funcao: Callable[[dict], dict], contexto: dict[str, Any], caminho: str) -> None:

@@ -57,13 +57,16 @@ def _inteiro(valor: Any) -> int | None:
 
 
 class _Lugar:
-    """Place of one generation: waiting in the queue, or holding a slot (`admitido`)."""
+    """Place of one generation: waiting in the queue, or holding a slot (`admitido`).
 
-    __slots__ = ("admitido", "cancelado", "devolvido")
+    @llmdoc `esperou` stays true after the wait.
+    """
+
+    __slots__ = ("admitido", "cancelado", "devolvido", "esperou")
 
     def __init__(self) -> None:
         """Start as a waiting place."""
-        self.admitido = self.cancelado = self.devolvido = False
+        self.admitido = self.cancelado = self.devolvido = self.esperou = False
 
 
 class GeracaoAdmitida:
@@ -236,6 +239,7 @@ class FilaMultiplexada(Motor):
                 lugar.admitido = True
                 self._em_curso += 1
             else:
+                lugar.esperou = True
                 self._espera.append(lugar)
                 self._publicar_fila()
             return lugar
@@ -249,7 +253,6 @@ class FilaMultiplexada(Motor):
         @llmdoc `desistiu` runs without the lock. It is asked once more when the slot arrives, so a client that has just
                 left does not reach the engine.
         """
-        esperou = not lugar.admitido
         intervalo = None if desistiu is None else INTERVALO_CONFERENCIA_CLIENTE_S
         while True:
             with self._condicao:
@@ -259,7 +262,7 @@ class FilaMultiplexada(Motor):
                 break
             if desistiu():
                 self._cancelar(lugar)
-        if lugar.admitido and esperou and desistiu is not None and desistiu():
+        if lugar.admitido and lugar.esperou and desistiu is not None and desistiu():
             lugar.cancelado = True
         with self._condicao:
             return lugar.admitido and not lugar.cancelado and not self._interrompida

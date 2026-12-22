@@ -328,7 +328,8 @@ def _paginas_python_puro(dados: bytes) -> list[str]:
     textos: list[str] = []
     acumulado = 0
     for achado in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", dados, flags=re.DOTALL):
-        dicionario = re.split(rb"\b\d+\s+\d+\s+obj\b", dados[max(0, achado.start() - 2048):achado.start()])[-1]
+        dicionario = re.split(rb"(?:[\r\n]|endstream)\s*endobj\b|\b\d+\s+\d+\s+obj\b",
+                              dados[max(0, achado.start() - 2048):achado.start()])[-1]
         if re.search(rb"/Subtype\s*/Image\b", dicionario):
             continue
         descompressor = zlib.decompressobj()
