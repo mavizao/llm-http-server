@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 (unreleased)
+## 1.1.0 (2026-12-22)
 
 - `min_p`, from 0 to 1, is accepted by both APIs and reaches an engine that declares it in `Capabilities.parameters`. The
   engine may also give its default in `sampling_defaults`.
