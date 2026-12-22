@@ -526,6 +526,36 @@ def _validar_argumentos_json(nome: str, argumentos: dict, esquema: Any) -> dict:
     return argumentos
 
 
+def validar_chamada_pronta(nome: Any, argumentos: Any, esquemas: dict) -> dict:
+    """Check a call the engine already separated from the text.
+
+    @param nome Function name.
+    @param argumentos Decoded arguments.
+    @param esquemas Name to `parameters` schema.
+    @return Arguments, with the conversions below.
+    @throws ErroInterpretacao Unknown function, or arguments that are not a valid object of the schema.
+    @llmdoc Some formats write every value as text, so a string where the schema does not accept one is converted as in the
+            `qwen` format. Everything else is as strict as the `mistral` format.
+    """
+    if not isinstance(nome, str) or nome not in esquemas:
+        raise ErroInterpretacao(f"unknown function: {_nome_curto(str(nome))}")
+    if not isinstance(argumentos, dict):
+        raise ErroInterpretacao(f"non-object arguments in function {_nome_curto(nome)}")
+    convertidos = dict(argumentos)
+    for parametro, valor in argumentos.items():
+        if not isinstance(valor, str):
+            continue
+        onde = f"parameter {_nome_curto(str(parametro))} of function {_nome_curto(nome)}"
+        esquema = _esquema_do_parametro(parametro, esquemas[nome], onde)
+        tipos = _tipos_do_esquema(esquema)
+        if tipos and "string" not in tipos:
+            try:
+                convertidos[parametro] = converter_valor(valor, esquema)
+            except ErroInterpretacao as erro:
+                raise ErroInterpretacao(f"{onde}: {erro}") from erro
+    return _validar_argumentos_json(nome, convertidos, esquemas[nome])
+
+
 def _motivo_json(erro: ValueError) -> str:
     """Describe why a JSON text was refused, including the limit of Python on the digits of an integer."""
     return erro.msg if isinstance(erro, json.JSONDecodeError) else "integer with too many digits"
@@ -635,6 +665,7 @@ class InterpretadorChamadas:
         self.diagnosticos: list[str] = []
         self._abertura = ABERTURA_CHAMADA_MISTRAL if formato == "mistral" else ABERTURA_CHAMADA
         self._buffer = prefixo
+        self._so_prefixo = bool(prefixo)
         self._modo = "texto"
         self._apos_chamada = False
         self._houve_texto = False
@@ -646,8 +677,37 @@ class InterpretadorChamadas:
         @param delta New text.
         @return `texto` and `chamada` events released by this piece, possibly none.
         """
+        if delta:
+            self._so_prefixo = False
         self._buffer += delta
         return self._processar(final=False)
+
+    def receber_chamada(self, evento: dict) -> list[dict]:
+        """Take a `chamada` event of an engine that separates the calls from the text by itself.
+
+        @param evento Event `{"tipo": "chamada", "id", "nome", "argumentos"}`; without `id`, one is created.
+        @return The text held until now, followed by the call. An invalid call returns as text, `name(arguments)`.
+        @llmdoc The same rules of the calls found in the text apply: schema, `chamada_unica` and `nome_exigido`. The prefix
+                of a forced call is dropped when the model wrote nothing after it, because the call arrived in this form.
+        """
+        eventos: list[dict] = []
+        if self._so_prefixo:
+            self._so_prefixo = False
+            self._buffer = ""
+        else:
+            if self._modo == "texto":
+                self._buffer = self._buffer.rstrip()
+            eventos = self._processar(final=True)
+        self._modo = "texto"
+        nome, argumentos = evento.get("nome"), evento.get("argumentos")
+        try:
+            argumentos = validar_chamada_pronta(nome, argumentos, self.esquemas)
+        except ErroInterpretacao as erro:
+            self._espacos_antes = ""
+            self._cair_para_texto(eventos, f"{nome}({json.dumps(argumentos, ensure_ascii=False, default=str)})", str(erro))
+            return eventos
+        self._emitir_chamada(eventos, nome, argumentos, evento.get("id"))
+        return eventos
 
     def concluir(self) -> list[dict]:
         """Finish the interpretation at the end of the generation.
@@ -780,13 +840,15 @@ def interpretar_eventos(eventos: Iterator[dict], preparo: PreparoFerramentas, ra
                         formato: str = "qwen") -> Iterator[dict]:
     """Wrap the events of an engine: split the thinking and interpret the tool calls of the answer.
 
-    @param eventos Generator of contract events, with the raw model text in `texto` and no `chamada`.
+    @param eventos Generator of contract events, with the raw model text in `texto`. An engine that separates the calls by
+           itself sends them in `chamada`, and they are checked against the tools of the request.
     @param preparo Validated tools of the request.
     @param raciocinio_aberto True when the prompt ends with an open thinking block.
     @param formato One of FORMATOS_CHAMADA; `mistral` also closes the thinking with `[/THINK]`.
     @return The events with `texto` replaced by `raciocinio`, `texto` and `chamada`. The reason of `fim` becomes `chamada`
-            when there was a call and the generation did not stop at `max_tokens`; `diagnostico_ferramentas` lists
-            fallbacks and drops, when there were any.
+            when there was a call and the generation did not stop at `max_tokens`, and `fim_turno` when the engine
+            reported a call and none was accepted; `diagnostico_ferramentas` lists fallbacks and drops, when there were
+            any.
     @throws ValueError Forced prefix with open thinking, or unknown format, on the first `next()`.
     @llmdoc Without tools it only splits the thinking. Closing this generator closes the one of the engine, which relies on
             it to release the slot.
@@ -809,11 +871,15 @@ def interpretar_eventos(eventos: Iterator[dict], preparo: PreparoFerramentas, ra
             tipo = evento.get("tipo")
             if tipo == "texto":
                 yield from interpretador.alimentar(evento["delta"])
+            elif tipo == "chamada":
+                yield from interpretador.receber_chamada(evento)
             elif tipo == "fim":
                 yield from interpretador.concluir()
                 fim = dict(evento)
                 if interpretador.chamadas and fim["motivo"] != "max_tokens":
                     fim["motivo"] = "chamada"
+                elif not interpretador.chamadas and fim["motivo"] == "chamada":
+                    fim["motivo"] = "fim_turno"
                 if interpretador.diagnosticos:
                     fim["diagnostico_ferramentas"] = list(interpretador.diagnosticos)
                 yield fim

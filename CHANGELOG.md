@@ -37,5 +37,13 @@ First version, merged from the HTTP servers of NAPKIN and REDLINE.
 - Fields of the wrong type are refused with 400: `model` (OpenAI), `stream`, `stop_sequences` and `is_error` (Anthropic),
   and `arguments` that are not the JSON of an object.
 - PDF files with text count in the 42 MiB limit of a request, and their text is limited to 25 MiB in total.
+- The chat no longer slows down as a long answer streams: only the last block of the text is rendered again.
+- The chat keeps the starting number of a numbered list and accepts code in the label of a link, and the typing cursor
+  follows the text inside lists.
+- When the connection is cut in the middle of an answer, the chat keeps the partial text and shows an error.
+- The chat says when the storage of the browser is full and a conversation could not be saved.
+- Moving the mouse over the dashboard charts redraws only the charts, at most once per frame.
+- `reasoning_effort` accepts `max`, the same as `xhigh`.
+- An engine can name its thinking efforts, and can send tool calls it has already separated from the text.
 - The command line options of the server are in English only: `--port`, `--host`, `--slots`, `--metrics-db`, `--quiet`,
   `--allow-external`, `--allowed-hosts`, `--allowed-origins`, `--token-file`, `--allow-no-token`.

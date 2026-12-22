@@ -14,14 +14,28 @@
 'use strict';
 
 const Graficos = (() => {
+  const coresDoTema = new Map();
+  let temaDasCores = null;
+
   /**
    * Read a CSS variable of the current theme.
    * @param {string} nome Variable name with both dashes (for example `--serie-1`).
    * @returns {string} Trimmed value.
-   * @llmdoc Used by every drawing, once per frame, to follow theme changes.
+   * @llmdoc Used by every drawing, several times per frame. The values are kept until `data-tema` of `<html>` changes,
+   *         because `getComputedStyle` is expensive; an empty value is not kept.
    */
   function cor(nome) {
-    return getComputedStyle(document.documentElement).getPropertyValue(nome).trim();
+    const tema = document.documentElement.dataset.tema || '';
+    if (tema !== temaDasCores) {
+      coresDoTema.clear();
+      temaDasCores = tema;
+    }
+    let valor = coresDoTema.get(nome);
+    if (!valor) {
+      valor = getComputedStyle(document.documentElement).getPropertyValue(nome).trim();
+      coresDoTema.set(nome, valor);
+    }
+    return valor;
   }
 
   /**

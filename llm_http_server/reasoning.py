@@ -124,7 +124,8 @@ def separar_raciocinio(eventos: Iterator[dict], raciocinio_aberto: bool,
     @param eventos Generator of contract events, with the raw model text in `texto` events.
     @param raciocinio_aberto True when the prompt ends with an open thinking block.
     @param fim_raciocinio Closing mark.
-    @return The same events, with `texto` replaced by the events of the splitter; held text is released before `fim`.
+    @return The same events, with `texto` replaced by the events of the splitter; held text is released before `fim` and
+            before a `chamada` the engine produced itself.
     @llmdoc Closing this generator closes the one of the engine, which relies on it to release the slot.
     """
     if not raciocinio_aberto:
@@ -136,7 +137,7 @@ def separar_raciocinio(eventos: Iterator[dict], raciocinio_aberto: bool,
             tipo = evento.get("tipo")
             if tipo == "texto":
                 yield from separador.alimentar(evento["delta"])
-            elif tipo == "fim":
+            elif tipo in ("chamada", "fim"):
                 yield from separador.concluir()
                 yield evento
             else:

@@ -29,6 +29,7 @@ Identifiers and internal dictionary keys are in Portuguese. Everything that leav
 | `parametros` | Optional request parameters it uses: `top_p`, `top_k`, `seed`, `presence_penalty`, `thinking_budget`, `anti_loop` |
 | `raciocinio_padrao` | Thinking on when the client does not choose |
 | `esforcos_raciocinio` | Thinking efforts it accepts |
+| `rotulos_esforco` | Names the chat shows for those efforts, such as `{"medium": "High"}`; without a name, the usual one |
 | `max_tokens_padrao`, `saida_maxima` | Default and largest output |
 | `tokens_midia_max` | Media tokens per request, or None |
 
@@ -50,6 +51,10 @@ A parameter outside `parametros` is validated, then ignored. The chat page enabl
 
 `orcamento_saida` and `raciocinio_ativo` are the shared rules for the output limit and for thinking. `llm_http_server.tools` and
 `llm_http_server.reasoning` turn model text into tool call and thinking events, in the `qwen` and `mistral` formats.
+
+An engine that already separates the tool calls sends them in `chamada` events through `interpretar_eventos`, which checks
+them against the tools of the request. An invalid call reaches the client as text. Give each call an `id` that does not
+repeat in the conversation, or leave it out and the server creates one.
 
 The `fim` event may correct the cache reuse announced in `inicio`, in `motor_real.tokens_reaproveitados` or in `uso`; the
 answers and the metrics use the corrected value.

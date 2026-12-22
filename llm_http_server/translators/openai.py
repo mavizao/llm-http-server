@@ -68,9 +68,10 @@ TEMPERATURA_MAX = 2.0
 PREFIXO_ID_CHAMADA = "call_"
 """Prefix of the emitted `tool_calls` ids; the engine generates the rest."""
 
-ESFORCOS_OPENAI = {"none": None, "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh"}
+ESFORCOS_OPENAI = {"none": None, "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh",
+                   "max": "xhigh"}
 """`reasoning_effort` to the effort of the chat template; None turns thinking off. The templates know three efforts, so
-`minimal` takes the shortest and `high` the longest."""
+`minimal` takes the shortest, and `high` and `max` the longest."""
 
 CHAVES_KWARGS_TEMPLATE = ("enable_thinking", "reasoning_effort")
 """Keys accepted in `chat_template_kwargs`, with the raw values of the template."""

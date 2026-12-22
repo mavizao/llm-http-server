@@ -241,6 +241,7 @@ def capacidades_publicas(motor: Motor) -> dict[str, Any]:
         "parameters": sorted(capacidades.parametros),
         "default_thinking": capacidades.raciocinio_padrao,
         "thinking_efforts": list(capacidades.esforcos_raciocinio),
+        "thinking_effort_labels": dict(capacidades.rotulos_esforco),
         "default_max_tokens": capacidades.max_tokens_padrao,
         "max_output_tokens": capacidades.saida_maxima,
         "default_sampling": {"thinking": chaves_em_ingles(motor.padroes_amostragem(True)),

@@ -166,6 +166,7 @@
     vivo: null,
     geometriaVivo: null,
     destaqueVivo: null,
+    htmlDicas: new WeakMap(),
     geometriaVazao: null,
     destaqueVazao: null,
     seletorModelo: null,
@@ -782,8 +783,6 @@
    */
   function renderizarVivo() {
     const vivo = painel.vivo = montarVivo();
-    const canvasPrefill = el('grafico-vivo-prefill');
-    const canvasDecode = el('grafico-vivo-decode');
     const vazio = el('vazio-vivo');
     if (!vivo) {
       vazio.style.display = 'grid';
@@ -805,8 +804,8 @@
         : '<span><i style="background: var(--serie-2)"></i>Prefill</span><span><i style="background: var(--serie-1)"></i>Decode</span>';
       const baseVazia = { inicio: painel.agora - JANELA_VIVO_MIN_S, fim: painel.agora, buracoS: 2.2 };
       painel.geometriaVivo = {
-        prefill: Graficos.desenharPaineis(canvasPrefill, { ...baseVazia, paineis: [{ titulo: 'Prefill tok/s', series: [] }] }),
-        decode: Graficos.desenharPaineis(canvasDecode, { ...baseVazia, paineis: [{ titulo: 'Decode tok/s', series: [] }] }),
+        prefill: Graficos.desenharPaineis(el('grafico-vivo-prefill'), { ...baseVazia, paineis: [{ titulo: 'Prefill tok/s', series: [] }] }),
+        decode: Graficos.desenharPaineis(el('grafico-vivo-decode'), { ...baseVazia, paineis: [{ titulo: 'Decode tok/s', series: [] }] }),
       };
       el('dados-vivo').innerHTML = '<tr><td colspan="3">No data.</td></tr>';
       return;
@@ -847,12 +846,61 @@
         ? `<span><i class="marca-total"></i>${escapar(s.rotulo)}</span>`
         : `<span class="${s.ativo ? '' : 'legenda-ociosa'}"><i style="background: ${escapar(s.cor)}"></i>${escapar(s.rotulo)}</span>`)).join('')
       : '<span><i style="background: var(--serie-2)"></i>Prefill</span><span><i style="background: var(--serie-1)"></i>Decode</span>';
+    desenharCanvasesVivo();
+    if (el('dados-vivo').closest('details').open) renderizarDadosVivo();
+  }
+
+  /**
+   * Draw the two canvases of the live chart from `painel.vivo` and keep their geometry for the tooltip.
+   * @returns {void}
+   * @llmdoc The mouse only moves the guide line, so it calls this and not `renderizarVivo`, which also rebuilds the series,
+   *         the numbers, the legend and the table.
+   */
+  function desenharCanvasesVivo() {
+    const vivo = painel.vivo;
+    if (!vivo) return;
     const base = { inicio: vivo.inicio, fim: vivo.fim, buracoS: Math.max(2.2, vivo.intervaloS * 2.2), destaqueT: painel.destaqueVivo };
     painel.geometriaVivo = {
-      prefill: Graficos.desenharPaineis(canvasPrefill, { ...base, paineis: [{ titulo: 'Prefill tok/s', series: vivo.prefill }] }),
-      decode: Graficos.desenharPaineis(canvasDecode, { ...base, paineis: [{ titulo: 'Decode tok/s', series: vivo.decode }] }),
+      prefill: Graficos.desenharPaineis(el('grafico-vivo-prefill'), { ...base, paineis: [{ titulo: 'Prefill tok/s', series: vivo.prefill }] }),
+      decode: Graficos.desenharPaineis(el('grafico-vivo-decode'), { ...base, paineis: [{ titulo: 'Decode tok/s', series: vivo.decode }] }),
     };
-    if (el('dados-vivo').closest('details').open) renderizarDadosVivo();
+  }
+
+  /**
+   * Make a function that runs a drawing at most once per frame of the screen.
+   * @param {Function} desenhar Drawing, without parameters.
+   * @returns {{agendar: Function, cancelar: Function}} `agendar` asks for the next frame, `cancelar` gives it up.
+   * @llmdoc The mouse sends more movements than the screen has frames.
+   */
+  function umaVezPorQuadro(desenhar) {
+    let quadro = 0;
+    return {
+      agendar() {
+        if (!quadro) quadro = requestAnimationFrame(() => { quadro = 0; desenhar(); });
+      },
+      cancelar() {
+        cancelAnimationFrame(quadro);
+        quadro = 0;
+      },
+    };
+  }
+
+  const quadroVivo = umaVezPorQuadro(desenharCanvasesVivo);
+  const quadroVazao = umaVezPorQuadro(renderizarVazao);
+
+  /**
+   * Show the HTML of a tooltip, writing it only when it changed.
+   * @param {HTMLElement} dica Tooltip.
+   * @param {string} html Safe HTML.
+   * @returns {void}
+   * @llmdoc The mouse moves many times over the same point of the chart.
+   */
+  function mostrarHtmlDica(dica, html) {
+    if (painel.htmlDicas.get(dica) !== html) {
+      dica.innerHTML = html;
+      painel.htmlDicas.set(dica, html);
+    }
+    dica.style.display = 'block';
   }
 
   /**
@@ -902,8 +950,10 @@
     });
     const tRef = linhas.map((l) => l.tRef).find((x) => x !== null);
     if (tRef === undefined) { esconderDicaVivo(); return; }
-    painel.destaqueVivo = tRef;
-    renderizarVivo();
+    if (painel.destaqueVivo !== tRef) {
+      painel.destaqueVivo = tRef;
+      quadroVivo.agendar();
+    }
     let htmlDica = `<div class="num" style="color: var(--texto-3)">${formatarHora(tRef)}</div>`;
     if (vivo.multi) {
       const linhaTotal = linhas.find((l) => l.s.total) || null;
@@ -924,8 +974,7 @@
       htmlDica += `<div><span style="color: var(--serie-2)">●</span> Prefill ${htmlNumero(linhas[0].pf, 0, FONTES.live_throughput)} tok/s</div>` +
         `<div><span style="color: var(--serie-1)">●</span> Decode ${htmlNumero(linhas[0].dc, 1, FONTES.live_throughput)} tok/s</div>`;
     }
-    dica.innerHTML = htmlDica;
-    dica.style.display = 'block';
+    mostrarHtmlDica(dica, htmlDica);
     const moldura = el('moldura-vivo').getBoundingClientRect();
     const xLocal = (caixa.left - moldura.left) + g.x(tRef);
     const yLocal = (caixa.top - moldura.top) + 8;
@@ -943,9 +992,10 @@
    */
   function esconderDicaVivo() {
     el('dica-vivo').style.display = 'none';
+    quadroVivo.cancelar();
     if (painel.destaqueVivo !== null) {
       painel.destaqueVivo = null;
-      renderizarVivo();
+      desenharCanvasesVivo();
     }
   }
 
@@ -2108,13 +2158,14 @@
     const pp = proximo(h.series.prefill_tok_s);
     const ref = pd || pp;
     if (!ref || Math.abs(ref.t - t) > h.baldeS * 1.5) { esconderDicaVazao(); return; }
-    painel.destaqueVazao = ref.t;
-    renderizarVazao();
+    if (painel.destaqueVazao !== ref.t) {
+      painel.destaqueVazao = ref.t;
+      quadroVazao.agendar();
+    }
     const quando = new Date(ref.t * 1000);
-    dica.innerHTML = `<div class="num" style="color: var(--texto-3)">${quando.toLocaleDateString(IDIOMA)} ${quando.toLocaleTimeString(IDIOMA, { hour: '2-digit', minute: '2-digit', hour12: false })}</div>
+    mostrarHtmlDica(dica, `<div class="num" style="color: var(--texto-3)">${quando.toLocaleDateString(IDIOMA)} ${quando.toLocaleTimeString(IDIOMA, { hour: '2-digit', minute: '2-digit', hour12: false })}</div>
       <div><span style="color: var(--serie-1)">●</span> decode ${htmlNumero(pd && Math.abs(pd.t - ref.t) < 1 ? pd.v : null, 1, FONTES.decode_tok_s)} tok/s</div>
-      <div><span style="color: var(--serie-2)">●</span> prefill ${htmlNumero(pp && Math.abs(pp.t - ref.t) < 1 ? pp.v : null, 0, FONTES.prefill_tok_s)} tok/s</div>`;
-    dica.style.display = 'block';
+      <div><span style="color: var(--serie-2)">●</span> prefill ${htmlNumero(pp && Math.abs(pp.t - ref.t) < 1 ? pp.v : null, 0, FONTES.prefill_tok_s)} tok/s</div>`);
     const x = g.x(ref.t);
     dica.style.left = `${Math.min(x + 12, caixa.width - dica.offsetWidth - 4)}px`;
     dica.style.top = '12px';
@@ -2127,6 +2178,7 @@
    */
   function esconderDicaVazao() {
     el('dica-vazao').style.display = 'none';
+    quadroVazao.cancelar();
     if (painel.destaqueVazao !== null) {
       painel.destaqueVazao = null;
       renderizarVazao();

@@ -182,7 +182,9 @@ class Capacidades:
     """What the loaded engine supports. Fixed for the life of the process.
 
     @llmdoc `contexto_max` is per slot. `tokens_midia_max` limits the media tokens of one request (None = only the
-            context limits them). The chat page enables its attachment buttons from `midias`.
+            context limits them). The chat page enables its attachment buttons from `midias`. `rotulos_esforco` maps an
+            effort of `esforcos_raciocinio` to the name the pages show, for a model that calls its levels something
+            else; the API keeps the values of `esforcos_raciocinio`.
     """
 
     vagas: int
@@ -194,11 +196,12 @@ class Capacidades:
     max_tokens_padrao: int = MAX_TOKENS_PADRAO
     saida_maxima: int = SAIDA_MAXIMA
     tokens_midia_max: int | None = None
+    rotulos_esforco: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Validate the declaration, so a wrong adapter fails at startup.
 
-        @throws ValueError Non positive numbers, unknown media type or unknown parameter.
+        @throws ValueError Non positive numbers, unknown media type or parameter, or a label of an effort not declared.
         """
         for nome in ("vagas", "contexto_max", "max_tokens_padrao", "saida_maxima"):
             valor = getattr(self, nome)
@@ -206,7 +209,8 @@ class Capacidades:
                 raise ValueError(f"engine capabilities: {nome} must be an integer >= 1, got {valor!r}")
         if self.tokens_midia_max is not None and self.tokens_midia_max < 1:
             raise ValueError(f"engine capabilities: tokens_midia_max must be >= 1, got {self.tokens_midia_max!r}")
-        for nome, aceitos in (("midias", TIPOS_MIDIA), ("parametros", PARAMETROS_OPCIONAIS)):
+        for nome, aceitos in (("midias", TIPOS_MIDIA), ("parametros", PARAMETROS_OPCIONAIS),
+                              ("rotulos_esforco", self.esforcos_raciocinio)):
             estranhos = sorted(set(getattr(self, nome)) - set(aceitos))
             if estranhos:
                 raise ValueError(f"engine capabilities: unknown {nome}: {', '.join(estranhos)}")

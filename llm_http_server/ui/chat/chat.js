@@ -86,7 +86,11 @@
   const ROTULOS_ESFORCO = { minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra-high', max: 'Maximum' };
   const DISTANCIA_FIM_RACIOCINIO_PX = 24;
 
-  const renderizarMarkdown = window.RenderizadorMarkdown.renderizar;
+  const { renderizar: renderizarMarkdown, avancarFronteira } = window.RenderizadorMarkdown;
+  // What each Markdown region shows: `{texto, prefixo, nosFixos, emCurso}` (see `atualizarMarkdown`).
+  const markdownDesenhado = new WeakMap();
+  // Copy buttons showing a result: button to `{rotulo, temporizador}` (see `copiarTexto`).
+  const avisosCopia = new WeakMap();
   const elementos = {
     principal: document.getElementById('area-principal'),
     zonaSoltar: document.getElementById('zona-soltar'),
@@ -322,7 +326,8 @@
    * @param {Object} conversa Chat whose preference is selected.
    * @return {void}
    * @llmdoc The efforts come from `capabilities.thinking_efforts`. Until they arrive, the saved effort is offered alone, so
-   *         reading the settings back does not erase it. The options are only rebuilt when they change.
+   *         reading the settings back does not erase it. An engine may name its efforts in
+   *         `capabilities.thinking_effort_labels`. The options are only rebuilt when they change.
    */
   function preencherOpcoesRaciocinio(seletor, curto, conversa) {
     const capacidades = estado.capacidades;
@@ -332,7 +337,9 @@
     const padrao = !capacidades ? (curto ? 'Default' : 'Server default')
       : curto ? (capacidades.default_thinking ? 'Default (thinking)' : 'Default (no thinking)')
         : (capacidades.default_thinking ? 'Server default (on)' : 'Server default (off)');
+    const rotulosMotor = (capacidades && capacidades.thinking_effort_labels) || {};
     const opcoes = [['', padrao], ['desligado', curto ? 'No thinking' : 'Off']].concat(esforcos.map(function (esforco) {
+      if (rotulosMotor[esforco]) return [esforco, rotulosMotor[esforco] + (curto ? ' thinking' : '')];
       const rotulo = ROTULOS_ESFORCO[esforco] || esforco;
       return [esforco, curto ? rotulo + ' thinking' : rotulo + ' (' + esforco + ')'];
     }));
@@ -393,8 +400,8 @@
   /**
    * Apply the `capabilities` of the engine state to the page.
    *
-   * @param {Object|undefined} capacidades Block `{media, thinking_efforts, default_thinking, default_max_tokens,
-   *        max_output_tokens, default_sampling}`.
+   * @param {Object|undefined} capacidades Block `{media, thinking_efforts, thinking_effort_labels, default_thinking,
+   *        default_max_tokens, max_output_tokens, default_sampling}`.
    * @return {void}
    * @llmdoc The state is read several times per second and the capabilities are fixed for the life of the engine, so the
    *         page is only touched when they change (first read, or another engine after a switch).
@@ -544,10 +551,11 @@
         });
         localStorage.setItem(CHAVE_CONVERSAS, JSON.stringify(compacto));
         localStorage.setItem(CHAVE_ATIVA, estado.ativaId || '');
+        mostrarErroAnexo('History exceeded the browser quota; older attachments were compacted in local storage.');
       } catch (erro2) {
         console.warn('Could not save the whole history to localStorage:', erro2);
+        mostrarErroAnexo('The storage of the browser is full and this chat could not be saved. Delete older chats to free space.');
       }
-      mostrarErroAnexo('History exceeded the browser quota; older attachments were compacted in local storage.');
     }
   }
 
@@ -582,6 +590,7 @@
     };
     estado.conversas.unshift(conversa);
     estado.ativaId = conversa.id;
+    estado.editandoIndice = -1;
     salvarConversas();
     return conversa;
   }
@@ -597,6 +606,7 @@
     if (estado.gerando) {
       return;
     }
+    estado.editandoIndice = -1;
     estado.conversas = estado.conversas.filter(function (conversa) { return conversa.id !== id; });
     if (estado.ativaId === id) {
       estado.ativaId = estado.conversas.length ? estado.conversas[0].id : null;
@@ -946,6 +956,48 @@
   }
 
   /**
+   * Append rendered Markdown to an element without touching the nodes it already has.
+   *
+   * @param {HTMLElement} elemento Target.
+   * @param {string} texto Markdown text.
+   * @return {void}
+   * @llmdoc The nodes become direct children of the element, as with `innerHTML`: the styles select them that way.
+   */
+  function anexarMarkdown(elemento, texto) {
+    const modelo = document.createElement('template');
+    modelo.innerHTML = renderizarMarkdown(texto);
+    elemento.appendChild(modelo.content);
+  }
+
+  /**
+   * Show a Markdown text in an element, redrawing only what may have changed while it streams.
+   *
+   * @param {HTMLElement} elemento Region of the thinking or of the answer.
+   * @param {string} texto Whole text received so far.
+   * @param {boolean} emCurso The text is still growing.
+   * @return {void}
+   * @llmdoc While it streams, the nodes of the finished blocks stay in the page (and keep the user's selection) and only the
+   *         last block is rendered again, so the cost of a frame does not grow with the answer. A text that did not change
+   *         costs nothing. The end of the stream renders everything once more.
+   */
+  function atualizarMarkdown(elemento, texto, emCurso) {
+    const anterior = markdownDesenhado.get(elemento);
+    if (anterior && anterior.texto === texto && anterior.emCurso === emCurso) return;
+    const completo = texto.replace(/\r\n?/g, '\n');
+    const continua = emCurso && anterior && anterior.emCurso && completo.startsWith(anterior.prefixo);
+    const inicio = continua ? anterior.prefixo.length : 0;
+    let nosFixos = continua ? anterior.nosFixos : 0;
+    while (elemento.childNodes.length > nosFixos) elemento.lastChild.remove();
+    const fronteira = emCurso ? avancarFronteira(completo, inicio) : 0;
+    if (fronteira > inicio) {
+      anexarMarkdown(elemento, completo.slice(inicio, fronteira));
+      nosFixos = elemento.childNodes.length;
+    }
+    anexarMarkdown(elemento, completo.slice(fronteira));
+    markdownDesenhado.set(elemento, { texto: texto, prefixo: completo.slice(0, fronteira), nosFixos: nosFixos, emCurso: emCurso });
+  }
+
+  /**
    * Update the separate regions of answer and thinking.
    *
    * @param {HTMLElement} corpo Body of the message, with the `details` and the region of the answer.
@@ -954,19 +1006,21 @@
    * @param {boolean} [emCurso=false] The answer is still arriving; without a final answer the label becomes "Thinking…".
    * @return {void}
    * @llmdoc Keeps the same `details`, so the user's choice to expand it survives the stream. While it streams, the thinking
-   *         box follows its own end until the user scrolls it up, and again when the user goes back to the end.
+   *         box follows its own end until the user scrolls it up, and again when the user goes back to the end. The box is
+   *         only measured while it is open and its text changed, because reading `scrollHeight` forces a layout.
    */
   function renderizarPartesResposta(corpo, partes, emCurso = false) {
     const secao = corpo.querySelector('details');
     const caixa = secao.querySelector('.texto-raciocinio');
-    const colada = caixa.scrollHeight - caixa.scrollTop - caixa.clientHeight < DISTANCIA_FIM_RACIOCINIO_PX;
+    const acompanhar = emCurso && secao.open && markdownDesenhado.get(caixa)?.texto !== partes.raciocinio &&
+      caixa.scrollHeight - caixa.scrollTop - caixa.clientHeight < DISTANCIA_FIM_RACIOCINIO_PX;
     const pensando = emCurso && !partes.resposta.trim();
     secao.hidden = !partes.raciocinio.trim();
     secao.classList.toggle('pensando', pensando);
     secao.querySelector('summary').textContent = pensando ? 'Thinking…' : 'Thoughts';
-    caixa.innerHTML = renderizarMarkdown(partes.raciocinio);
-    if (emCurso && colada) caixa.scrollTop = caixa.scrollHeight;
-    corpo.querySelector('.texto-resposta').innerHTML = renderizarMarkdown(partes.resposta);
+    atualizarMarkdown(caixa, partes.raciocinio, emCurso);
+    if (acompanhar) caixa.scrollTop = caixa.scrollHeight;
+    atualizarMarkdown(corpo.querySelector('.texto-resposta'), partes.resposta, emCurso);
   }
 
   /**
@@ -1207,14 +1261,20 @@
    * @param {string} texto Text to copy.
    * @param {HTMLElement} botao Button that shows "Copied" (in its `span.rotulo`, when there is one).
    * @return {void}
-   * @llmdoc Outside a secure context, where `navigator.clipboard` does not exist, it uses `execCommand('copy')`.
+   * @llmdoc Outside a secure context, where `navigator.clipboard` does not exist, it uses `execCommand('copy')`. A second
+   *         click while the result is on screen restarts its time and still gives the original label back.
    */
   function copiarTexto(texto, botao) {
     const alvo = botao.querySelector('.rotulo') || botao;
-    const original = alvo.textContent;
-    const avisar = function (rotulo) {
-      alvo.textContent = rotulo;
-      setTimeout(function () { alvo.textContent = original; }, 1200);
+    const avisar = function (resultado) {
+      const emTela = avisosCopia.get(botao);
+      const rotulo = emTela ? emTela.rotulo : alvo.textContent;
+      if (emTela) clearTimeout(emTela.temporizador);
+      alvo.textContent = resultado;
+      avisosCopia.set(botao, { rotulo: rotulo, temporizador: setTimeout(function () {
+        alvo.textContent = rotulo;
+        avisosCopia.delete(botao);
+      }, 1200) });
     };
     if (navigator.clipboard && window.isSecureContext) {
       navigator.clipboard.writeText(texto).then(
@@ -2113,7 +2173,8 @@
    * Ask the model for an answer to the active chat and show it as it arrives.
    *
    * @return {Promise<void>} Resolves when the answer ends, is stopped or fails.
-   * @llmdoc The message of the assistant is only saved at the end; stopping keeps the partial text, marked as stopped. The
+   * @llmdoc The message of the assistant is only saved at the end; stopping keeps the partial text, marked as stopped. A
+   *         stream that ends without `[DONE]` or `finish_reason` was cut: the partial text stays, followed by an error. The
    *         page follows the text only while `estado.colado` (user at the end of the chat).
    */
   async function pedirResposta() {
@@ -2126,6 +2187,7 @@
       inicio: performance.now(), primeiroTrecho: null, primeiraResposta: null, fim: null, interrompida: false
     };
     estado.envio = acumulador;
+    estado.editandoIndice = -1;
     conversa.mensagens.push(mensagem);
     definirGerando(true);
     atualizarAndamento('Sending to the server…');
@@ -2183,18 +2245,30 @@
           requestAnimationFrame(atualizarVisual);
         }
       }
+      buffer += decodificador.decode();
       if (!terminou && buffer.trim()) {
-        interpretarBlocoSSE(buffer, acumulador);
+        try {
+          terminou = interpretarBlocoSSE(buffer, acumulador);
+        } catch (erro) {
+          // Half an event: the connection was cut in the middle of it, which the check below reports.
+          if (!(erro instanceof SyntaxError)) throw erro;
+        }
+      }
+      if (!terminou && !acumulador.motivo) {
+        throw new Error('Connection closed before completion');
       }
     } catch (erro) {
       if (erro.name === 'AbortError') {
         acumulador.interrompida = true;
       } else {
         acumulador.fim = performance.now();
+        acumulador.interrompida = true;
         mensagem.conteudo = acumulador.texto;
         mensagem.raciocinio = acumulador.raciocinio;
         if (!mensagem.conteudo && !mensagem.raciocinio) {
           conversa.mensagens.pop();
+        } else {
+          mensagem.metricas = consolidarMetricas(acumulador);
         }
         conversa.mensagens.push({ papel: 'assistant', conteudo: erro.message, erro: true });
         finalizarResposta(conversa);
@@ -2325,16 +2399,19 @@
    * @param {number} indice Index of the edited message.
    * @param {string} texto New content.
    * @return {void}
-   * @llmdoc Cuts the answers that came after the edited message.
+   * @llmdoc Cuts the answers that came after the edited message. Does nothing during a generation.
    */
   function salvarEdicao(indice, texto) {
     const conversa = obterConversaAtiva();
     const msgAlvo = conversa && conversa.mensagens[indice];
-    const temAnexos = Boolean(msgAlvo && Array.isArray(msgAlvo.anexos) && msgAlvo.anexos.length);
+    if (estado.gerando || !msgAlvo) {
+      return;
+    }
+    const temAnexos = Array.isArray(msgAlvo.anexos) && msgAlvo.anexos.length > 0;
     if (!texto.trim() && !temAnexos) {
       return;
     }
-    conversa.mensagens[indice].conteudo = texto;
+    msgAlvo.conteudo = texto;
     conversa.mensagens.length = indice + 1;
     estado.editandoIndice = -1;
     salvarConversas();

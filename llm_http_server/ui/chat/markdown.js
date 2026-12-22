@@ -10,12 +10,14 @@
  *   `chat.js`).
  *
  * @package llm_http_server.ui.chat
- * @llmdoc Exposes `window.RenderizadorMarkdown.renderizar(texto)`; no dependencies, no `innerHTML` of raw text.
+ * @llmdoc Exposes `window.RenderizadorMarkdown`: `renderizar(texto)`, and `avancarFronteira(texto, inicio)` for whoever
+ *         renders a growing text in parts. No dependencies, no `innerHTML` of raw text.
  */
 (function () {
   'use strict';
 
   const ICONE_COPIAR = '<svg class="icone" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>';
+  const CERCA = /^\s*(```|~~~)\s*([\w+#.-]*)\s*$/;
   const SEPARADOR_TABELA = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 
   /**
@@ -39,24 +41,30 @@
    *
    * @param {string} texto Raw piece of a line or paragraph.
    * @return {string} Safe HTML.
-   * @llmdoc Inline code and links are replaced by markers first, so emphasis never acts inside them.
+   * @llmdoc Inline code and links are replaced by markers first (`\u0000C…\u0000` and `\u0000L…\u0000`), so emphasis never
+   *         acts inside them. Links are restored before code, which allows code in the label of a link. A NUL written by
+   *         the model is removed, so it cannot fake a marker.
    */
   function renderizarEmLinha(texto) {
     const trechosCodigo = [];
-    let html = escaparHTML(texto).replace(/`([^`]+)`/g, function (_, conteudo) {
+    const trechosLinks = [];
+    let html = escaparHTML(texto).replace(/\u0000/g, '').replace(/`([^`]+)`/g, function (_, conteudo) {
       trechosCodigo.push('<code>' + conteudo + '</code>');
-      return '\u0000' + (trechosCodigo.length - 1) + '\u0000';
+      return '\u0000C' + (trechosCodigo.length - 1) + '\u0000';
     });
-    html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (_, rotulo, endereco) {
-      trechosCodigo.push('<a href="' + endereco + '" target="_blank" rel="noopener noreferrer">' + rotulo + '</a>');
-      return '\u0000' + (trechosCodigo.length - 1) + '\u0000';
+    html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)\u0000]+)\)/g, function (_, rotulo, endereco) {
+      trechosLinks.push('<a href="' + endereco + '" target="_blank" rel="noopener noreferrer">' + rotulo + '</a>');
+      return '\u0000L' + (trechosLinks.length - 1) + '\u0000';
     });
     html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     html = html.replace(/__([^_]+)__/g, '<strong>$1</strong>');
     html = html.replace(/~~([^~]+)~~/g, '<del>$1</del>');
     html = html.replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>');
     html = html.replace(/(^|[^\w_])_([^_\s][^_]*)_(?!\w)/g, '$1<em>$2</em>');
-    return html.replace(/\u0000(\d+)\u0000/g, function (_, indice) {
+    html = html.replace(/\u0000L(\d+)\u0000/g, function (_, indice) {
+      return trechosLinks[Number(indice)];
+    });
+    return html.replace(/\u0000C(\d+)\u0000/g, function (_, indice) {
       return trechosCodigo[Number(indice)];
     });
   }
@@ -151,11 +159,12 @@
      * Emit the list collected so far, if any.
      *
      * @return {void}
-     * @llmdoc Produces `<ul>` or `<ol>` according to the first item of the run.
+     * @llmdoc Produces `<ul>` or `<ol>` according to the first item of the run; an `<ol>` keeps the number it starts at.
      */
     function fecharLista() {
       if (lista) {
-        saida.push('<' + lista.tipo + '>' + lista.itens.map(function (item) {
+        const inicio = lista.inicio === 1 ? '' : ' start="' + lista.inicio + '"';
+        saida.push('<' + lista.tipo + inicio + '>' + lista.itens.map(function (item) {
           return '<li>' + renderizarEmLinha(item) + '</li>';
         }).join('') + '</' + lista.tipo + '>');
         lista = null;
@@ -164,13 +173,13 @@
 
     for (let i = 0; i < linhas.length; i++) {
       const linha = linhas[i];
-      const cerca = linha.match(/^\s*(```|~~~)\s*([\w+#.-]*)\s*$/);
+      const cerca = linha.match(CERCA);
       if (cerca) {
         fecharParagrafo();
         fecharLista();
         const codigo = [];
         let j = i + 1;
-        while (j < linhas.length && !new RegExp('^\\s*' + cerca[1] + '\\s*$').test(linhas[j])) {
+        while (j < linhas.length && linhas[j].trim() !== cerca[1]) {
           codigo.push(linhas[j]);
           j++;
         }
@@ -219,7 +228,7 @@
         continue;
       }
       const itemNaoOrdenado = linha.match(/^\s*[-*+]\s+(.*)$/);
-      const itemOrdenado = linha.match(/^\s*\d+[.)]\s+(.*)$/);
+      const itemOrdenado = linha.match(/^\s*(\d+)[.)]\s+(.*)$/);
       if (itemNaoOrdenado || itemOrdenado) {
         fecharParagrafo();
         const tipo = itemOrdenado ? 'ol' : 'ul';
@@ -227,9 +236,9 @@
           fecharLista();
         }
         if (!lista) {
-          lista = { tipo: tipo, itens: [] };
+          lista = { tipo: tipo, inicio: itemOrdenado ? Number(itemOrdenado[1]) : 1, itens: [] };
         }
-        lista.itens.push((itemOrdenado || itemNaoOrdenado)[1]);
+        lista.itens.push(itemOrdenado ? itemOrdenado[2] : itemNaoOrdenado[1]);
         continue;
       }
       if (lista && /^\s{2,}\S/.test(linha)) {
@@ -244,5 +253,36 @@
     return saida.join('');
   }
 
-  window.RenderizadorMarkdown = { renderizar: renderizar, escaparHTML: escaparHTML };
+  /**
+   * Find how much of a growing text is made of finished blocks.
+   *
+   * @param {string} texto Markdown text received so far, with `\n` line breaks.
+   * @param {number} inicio Boundary returned by the previous call, or 0.
+   * @return {number} Index right after the last blank line outside a code block, or `inicio` when there is no new one.
+   * @llmdoc A blank line outside a fence closes any paragraph, list or table, so rendering the text before the boundary and
+   *         the text after it gives the same HTML as rendering everything at once. Only whole lines count: the last one may
+   *         still change. What is before `inicio` is not read again.
+   */
+  function avancarFronteira(texto, inicio) {
+    let fronteira = inicio;
+    let marca = null;
+    let posicao = inicio;
+    for (let fim = texto.indexOf('\n', posicao); fim !== -1; fim = texto.indexOf('\n', posicao)) {
+      const linha = texto.slice(posicao, fim);
+      posicao = fim + 1;
+      if (marca !== null) {
+        if (linha.trim() === marca) marca = null;
+        continue;
+      }
+      const cerca = linha.match(CERCA);
+      if (cerca) {
+        marca = cerca[1];
+      } else if (!linha.trim()) {
+        fronteira = posicao;
+      }
+    }
+    return fronteira;
+  }
+
+  window.RenderizadorMarkdown = { renderizar: renderizar, avancarFronteira: avancarFronteira, escaparHTML: escaparHTML };
 })();
