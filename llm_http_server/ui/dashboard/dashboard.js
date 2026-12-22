@@ -99,7 +99,7 @@
       lines: [
         { label: 'Decode', get: () => ofLast('tok_s'), unit: 'tok/s', decimals: 1, source: SOURCES.decode_tok_s },
         { label: 'Prefill', get: () => ofLast('prefill_tok_s'), unit: 'tok/s', decimals: 0, source: SOURCES.prefill_tok_s },
-        { label: 'Requests per minute', get: () => requestsPerMinute(), unit: 'req/min', decimals: 2, source: 'computed from /api/requests: mean of the last 5 minutes' },
+        { label: 'Requests per minute', get: () => requestsPerMinute(), unit: 'req/min', decimals: 0, source: 'registry: requests finished in the last minute' },
       ],
     },
     {
@@ -156,6 +156,7 @@
     seen: null,
     history: null,
     historyFailure: null,
+    aggregates: {},
     range: '1h',
     historyLoadedAt: 0,
     ratio: null,
@@ -388,15 +389,12 @@
   }
 
   /**
-   * Mean of requests per minute over the last 5 minutes.
-   * @returns {number|null} Requests per minute, or null before the list is loaded.
-   * @llmdoc Throughput group of the advanced mode.
+   * Requests finished in the last minute.
+   * @returns {number|null} Requests per minute, or null without a live connection.
+   * @llmdoc Throughput group of the advanced mode. Counted by the server: the list of `/api/requests` only has the last ones.
    */
   function requestsPerMinute() {
-    if (!panel.requests) return null;
-    const limit = panel.now - 300;
-    const n = panel.requests.filter((r) => (instant(r.time) ?? 0) >= limit).length;
-    return n / 5;
+    return connection.state === 'live' ? number(panel.aggregates.requests_per_minute) : null;
   }
 
   /**
@@ -1693,8 +1691,10 @@
     const decode = h.series.decode_tok_s || [];
     const prefill = h.series.prefill_tok_s || [];
     const hasData = decode.some((p) => Number.isFinite(p.v)) || prefill.some((p) => Number.isFinite(p.v));
-    empty.style.display = hasData ? 'none' : 'grid';
-    empty.textContent = panel.historyFailure ? `Failed to read /api/history: ${panel.historyFailure}` : 'No decode or prefill history in this window.';
+    empty.style.display = hasData && !panel.historyFailure ? 'none' : 'grid';
+    empty.classList.toggle('over-data', hasData);
+    empty.textContent = !panel.historyFailure ? 'No decode or prefill history in this window.'
+      : `Failed to read /api/history: ${panel.historyFailure}${hasData ? '. The chart stopped at the last data read.' : ''}`;
     panel.throughputGeometry = Charts.drawPanels(canvas, {
       start: h.start, end: h.end, gapS: h.bucketS * 2.5, highlightT: panel.throughputHighlight,
       panels: panels(prefill, decode),
@@ -1936,6 +1936,7 @@
     panel.systemSources = data.system_sources || {};
     panel.throughput = data.live_throughput && typeof data.live_throughput === 'object' ? data.live_throughput : null;
     const metrics = normalizeSnapshot(snapshot);
+    panel.aggregates = snapshot.aggregates && typeof snapshot.aggregates === 'object' ? snapshot.aggregates : {};
     const previousState = panel.engineState && panel.engineState.state;
     const previousModel = panel.engineState ? getDashboardLiveModel(panel.engineState, null).id : '';
     panel.engineState = data.state && typeof data.state === 'object' ? data.state : null;

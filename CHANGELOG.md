@@ -44,6 +44,13 @@ First version, merged from the HTTP servers of NAPKIN and REDLINE.
 - Tool arguments with more than 200 levels of nesting return as text.
 - When the connection is cut in the middle of an answer, the chat keeps the partial text and shows an error.
 - The chat says when the storage of the browser is full and a conversation could not be saved.
+- Two tabs of the chat no longer overwrite the conversations of each other.
+- The chat opens when the browser blocks its storage, and says that the conversations will not be kept.
+- The sample chat (`?demo=1`) reads attached files in the browser and sends nothing to the server.
+- Requests per minute are counted by the server, over the requests that finished in the last minute.
+- The dashboard says when the history stopped updating, instead of only keeping the last chart.
+- `1.0` is accepted where a tool asks for an integer, and is sent as `1`.
+- A request cancelled before it starts shows in the history.
 - Moving the mouse over the dashboard charts redraws only the charts, at most once per frame.
 - `reasoning_effort` accepts `max`, the same as `xhigh`.
 - An engine can name its thinking efforts, and can send tool calls it has already separated from the text.

@@ -259,7 +259,8 @@ def test_token_ratio_per_period(new, clock) -> None:
 def test_dashboard_aggregates(new, clock) -> None:
     """P95, requests per minute, cache, re-ingestion and MTP over the last N requests."""
     r = new(last_n=20)
-    r.record_request(_request(time=START - 3600, duration_ms=99999.0))
+    clock.now = START - 3600
+    r.record_request(_request(duration_ms=99999.0))
     for i in range(1, 21):
         clock.now = START + i
         r.record_request(_request(

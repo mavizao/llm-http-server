@@ -76,16 +76,20 @@ class AdmittedGeneration:
             run its `finally`, and the place would be lost.
     """
 
-    def __init__(self, queue: "MultiplexedQueue", place: _Place, events: Iterator[Event]) -> None:
+    def __init__(self, queue: "MultiplexedQueue", request: Request, place: _Place, events: Iterator[Event]) -> None:
         """Bind the events to the place.
 
         @param queue Queue that gave the place.
+        @param request Request of the generation.
         @param place Place of the generation.
         @param events Generator that waits for the slot and runs the engine.
         """
         self._queue = queue
+        self._request = request
         self._place = place
         self._events = events
+        self._admitted_at = time.time()
+        self._started = False
 
     def __iter__(self) -> "AdmittedGeneration":
         """Return the object itself."""
@@ -93,6 +97,7 @@ class AdmittedGeneration:
 
     def __next__(self) -> Event:
         """Return the next event, waiting for the slot before the first one."""
+        self._started = True
         return next(self._events)
 
     def cancel(self) -> None:
@@ -100,9 +105,16 @@ class AdmittedGeneration:
         self._queue._cancel(self._place)
 
     def close(self) -> None:
-        """End the generation and give the place back. Never call it while another thread reads the events."""
+        """End the generation and give the place back. Never call it while another thread reads the events.
+
+        @llmdoc A generator that never started does not record its own cancellation, so it is recorded here.
+        """
         try:
             self._events.close()
+            if not self._started:
+                self._started = True
+                self._queue._record_row(CANCELLED_STATUS, "cancelled", _empty_summary(self._request), {}, 0,
+                                        self._admitted_at)
         finally:
             self._queue._leave(self._place)
 
@@ -183,10 +195,11 @@ class MultiplexedQueue(Engine):
     def reserve_switch(self) -> bool:
         """Block new generations, atomically, when the queue is idle.
 
-        @return True when reserved; False when a request is running or waiting, or the queue is already reserved.
+        @return True when reserved; False when a request is running or waiting, the queue is already reserved or the
+                server is stopping.
         """
         with self._condition:
-            if self._running > 0 or self._waiting or self._reserved:
+            if self._closed or self._running > 0 or self._waiting or self._reserved:
                 return False
             self._reserved = True
             return True
@@ -366,7 +379,7 @@ class MultiplexedQueue(Engine):
         except ModelSwitchInProgress:
             self._record_row(STATUS_MODEL_SWITCH, "error", _empty_summary(request), {}, 0, time.time())
             raise
-        return AdmittedGeneration(self, place, self._generate_in_place(request, place, gave_up))
+        return AdmittedGeneration(self, request, place, self._generate_in_place(request, place, gave_up))
 
     def generate(self, request: Request) -> Iterator[Event]:
         """Generate the events of a request when it gets a slot.

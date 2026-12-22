@@ -72,6 +72,16 @@ def _current_extras(text: str | None) -> str | None:
     return json.dumps(extras, ensure_ascii=False)
 
 
+def _old_tables(connection: sqlite3.Connection) -> set[str]:
+    """List the tables of the old schema that the database still has.
+
+    @param connection Open connection.
+    @return Table names.
+    """
+    present = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    return present & {*_SAMPLE_TABLES, _REQUESTS_TABLE, _SIZE_TABLE}
+
+
 def migrate(connection: sqlite3.Connection) -> bool:
     """Move the rows of an old database to the current tables and drop the old ones.
 
@@ -83,12 +93,11 @@ def migrate(connection: sqlite3.Connection) -> bool:
             instant are merged and the requests are appended.
     """
     c = connection
-    present = {name for (name,) in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    old_tables = present & {*_SAMPLE_TABLES, _REQUESTS_TABLE, _SIZE_TABLE}
-    if not old_tables:
+    if not _old_tables(c):
         return False
     c.execute("BEGIN IMMEDIATE")
     try:
+        old_tables = _old_tables(c)  # Another process may have migrated the file while this one waited.
         c.create_function("current_name", 1, lambda name: _FIELDS.get(name, name), deterministic=True)
         for old, new in _SAMPLE_TABLES.items():
             if old in old_tables:
@@ -116,4 +125,4 @@ def migrate(connection: sqlite3.Connection) -> bool:
     except BaseException:
         c.execute("ROLLBACK")
         raise
-    return True
+    return bool(old_tables)

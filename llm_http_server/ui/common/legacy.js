@@ -62,34 +62,110 @@
   }
 
   /**
+   * Join the chats an old version saved to the current ones.
+   * @param {Array<Object>} current Chats under the current key.
+   * @param {Array<Object>} old Converted chats of the old key.
+   * @param {boolean} keepEmpty Whether a chat without messages is kept.
+   * @returns {Array<Object>} Current chats, with what only the old key had.
+   * @llmdoc An old version may go on writing after the migration, in a tab that was already open. A chat that only grew
+   *         there gives its new messages to the current one; a chat whose messages differ is kept twice. After the first migration, an
+   *         empty chat is only the one an old version creates by itself.
+   */
+  function joinChats(current, old, keepEmpty) {
+    const joined = current.slice();
+    const texts = (chat) => (Array.isArray(chat.messages) ? chat.messages : [])
+      .map((message) => JSON.stringify([message && message.role, message && message.content]));
+    const startsWith = (long, short) => short.every((text, index) => text === long[index]);
+    for (const chat of old) {
+      const oldTexts = texts(chat);
+      if (!oldTexts.length && !keepEmpty) continue;
+      const index = joined.findIndex((item) => item && item.id === chat.id);
+      if (index < 0) {
+        joined.push(chat);
+        continue;
+      }
+      const currentTexts = texts(joined[index]);
+      if (startsWith(currentTexts, oldTexts)) continue;
+      if (startsWith(oldTexts, currentTexts)) {
+        joined[index] = { ...joined[index], messages: [...(joined[index].messages || []), ...chat.messages.slice(currentTexts.length)] };
+      } else joined.splice(index + 1, 0, { ...chat, id: `${chat.id}-old-${Date.now().toString(36)}` });
+    }
+    return joined;
+  }
+
+  /**
+   * Return the `sessionStorage`.
+   * @returns {Storage|null} Storage of this tab, or null when the browser blocks it.
+   * @llmdoc Only the move of a chat larger than the free space needs it.
+   */
+  function sessionStore() {
+    try {
+      return window.sessionStorage || null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /**
    * Move the saved chats to the current key.
    * @param {string} prefix Storage prefix of the product.
    * @returns {void}
-   * @throws {Error} The old chats are unreadable or the storage refused the new ones; the old ones stay as they were.
-   * @llmdoc The old copy leaves before the new one is written, because both may not fit in the quota together, and comes back
-   *         when the write fails. Chats that an old version saved after the migration join the current ones, except the
-   *         empty ones it creates by itself.
+   * @throws {Error} The old chats are unreadable or the storage refused some of them, which stay under the old key.
+   * @llmdoc A chat only leaves the old key after it is under the new one. When both copies do not fit in the quota together,
+   *         the chats move in smaller and smaller groups, each one giving back the space the next one needs. A single chat
+   *         larger than the free space waits in the `sessionStorage`, which has its own quota, while it changes keys.
    */
   function migrateChats(prefix) {
     const oldKey = `${prefix}.${OLD_CHATS}`;
     const key = `${prefix}.${CHATS}`;
+    const session = sessionStore();
+    const waiting = session && session.getItem(oldKey);
     const oldText = localStorage.getItem(oldKey);
-    if (oldText === null) return;
-    const saved = convert(JSON.parse(oldText));
-    const old = Array.isArray(saved) ? saved.filter((chat) => chat && typeof chat === 'object') : [];
+    if (oldText === null && waiting === null) return;
+    let left = oldText === null ? [] : JSON.parse(oldText);
+    if (!Array.isArray(left)) throw new Error(`${oldKey} is not a list of chats`);
+    const parked = waiting === null ? [] : JSON.parse(waiting);
+    left = [...parked, ...left];
     const currentText = localStorage.getItem(key);
-    const current = currentText === null ? null : JSON.parse(currentText);
-    const known = new Set((current || []).map((chat) => chat && chat.id));
-    const chats = current
-      ? [...current, ...old.filter((chat) => !known.has(chat.id) && Array.isArray(chat.messages) && chat.messages.length)]
-      : old;
-    localStorage.removeItem(oldKey);
-    try {
-      localStorage.setItem(key, JSON.stringify(chats));
-    } catch (error) {
-      localStorage.setItem(oldKey, oldText);
-      throw error;
-    }
+    let current = currentText === null ? [] : JSON.parse(currentText);
+    if (!Array.isArray(current)) throw new Error(`${key} is not a list of chats`);
+    const keepEmpty = currentText === null;
+
+    const writeLeft = (chats) => {
+      if (chats.length) localStorage.setItem(oldKey, JSON.stringify(chats));
+      else localStorage.removeItem(oldKey);
+    };
+    const move = (group) => {
+      const joined = joinChats(current, group.map(convert), keepEmpty);
+      const others = left.filter((chat) => !group.includes(chat));
+      try {
+        localStorage.setItem(key, JSON.stringify(joined));
+      } catch (error) {
+        if (group.length > 1) {
+          const half = Math.ceil(group.length / 2);
+          move(group.slice(0, half));
+          move(group.slice(half));
+          return;
+        }
+        // One chat larger than the free space: it has to leave the old key first.
+        if (!session) throw error;
+        session.setItem(oldKey, JSON.stringify(left.filter((chat) => group.includes(chat) || parked.includes(chat))));
+        writeLeft(others);
+        try {
+          localStorage.setItem(key, JSON.stringify(joined));
+        } catch (stillFull) {
+          writeLeft(left); // If another tab took the space, the copy in `sessionStorage` is used on the next load.
+          session.removeItem(oldKey);
+          throw stillFull;
+        }
+      }
+      current = joined;
+      left = others;
+      writeLeft(left);
+      if (session) session.removeItem(oldKey);
+    };
+    left = left.filter((chat) => chat && typeof chat === 'object');
+    move(left);
   }
 
   /**
@@ -97,7 +173,8 @@
    * @param {string} prefix Storage prefix of the product.
    * @returns {void}
    * @llmdoc Does nothing when there is nothing old or the browser blocks the storage. A value already saved under the
-   *         current key wins over the old one. A failure goes to the console and the next page load tries again.
+   *         current key wins over the old one. Each value moves by itself: a failure goes to the console, does not stop the
+   *         others and is tried again on the next page load.
    */
   function migrate(prefix) {
     try {
@@ -105,18 +182,23 @@
     } catch (error) {
       return; // Blocked by the browser settings: there is nothing to migrate.
     }
-    try {
-      migrateChats(prefix);
-      for (const [oldSuffix, [suffix, values]] of Object.entries(PREFERENCES)) {
+    const attempt = (step) => {
+      try {
+        step();
+      } catch (error) {
+        console.error('Could not migrate what an older version saved in this browser:', error);
+      }
+    };
+    attempt(() => migrateChats(prefix));
+    for (const [oldSuffix, [suffix, values]] of Object.entries(PREFERENCES)) {
+      attempt(() => {
         const old = localStorage.getItem(`${prefix}.${oldSuffix}`);
-        if (old === null) continue;
+        if (old === null) return;
         if (localStorage.getItem(`${prefix}.${suffix}`) === null) {
           localStorage.setItem(`${prefix}.${suffix}`, Object.hasOwn(values, old) ? values[old] : old);
         }
         localStorage.removeItem(`${prefix}.${oldSuffix}`);
-      }
-    } catch (error) {
-      console.error('Could not migrate what an older version saved in this browser:', error);
+      });
     }
   }
 

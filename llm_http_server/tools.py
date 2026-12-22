@@ -395,10 +395,12 @@ def _has_type(value: Any, kind: str) -> bool:
 
     @param value Value from `json.loads`.
     @param kind One of JSON_TYPES.
-    @return True when it matches. A boolean is neither integer nor number.
+    @return True when it matches. A boolean is neither integer nor number; `1.0` and `1e0` are integers, as in JSON
+            Schema.
     """
     if kind == "integer":
-        return isinstance(value, int) and not isinstance(value, bool)
+        return (isinstance(value, int) and not isinstance(value, bool)
+                or isinstance(value, float) and value.is_integer())
     if kind == "number":
         return isinstance(value, (int, float)) and not isinstance(value, bool)
     if kind == "boolean":
@@ -408,6 +410,19 @@ def _has_type(value: Any, kind: str) -> bool:
     if kind == "array":
         return isinstance(value, list)
     return kind == "null" and value is None
+
+
+def _as_integer(value: Any, types: list[str]) -> Any:
+    """Write a whole float such as `1.0` as an integer, when the schema asks for one.
+
+    @param value Value already accepted by the schema.
+    @param types Types of the schema.
+    @return Integer, or the same value when `number` is accepted too or a float no longer holds every integer.
+    @llmdoc Clients that read the arguments in a strict language refuse `1.0` in an integer field.
+    """
+    if isinstance(value, float) and "integer" in types and "number" not in types and abs(value) < 2 ** 53:
+        return int(value)
+    return value
 
 
 def convert_value(text: str, schema: Any) -> Any:
@@ -439,7 +454,7 @@ def convert_value(text: str, schema: Any) -> Any:
             if defect is not None:
                 reason = f"value with {defect}"
             elif any(_has_type(value, kind) for kind in non_text):
-                candidates.append(value)
+                candidates.append(_as_integer(value, types))
     if not non_text or "string" in types:
         candidates.append(text)
     if not candidates:
@@ -534,13 +549,14 @@ def _validate_json_arguments(name: str, arguments: dict, schema: Any) -> dict:
     @param name Called function.
     @param arguments Decoded arguments.
     @param schema `parameters` schema of the tool, or None.
-    @return The same `arguments`.
+    @return The arguments, with the whole floats of integer parameters written as integers.
     @throws ParseError Non-finite number, too many levels, parameter outside the schema, wrong type, or value outside
             `enum`/`const`.
     """
     defect = _defect(arguments)
     if defect is not None:
         raise ParseError(f"arguments with {defect} in function {_short_name(name)}")
+    converted = {}
     for parameter, value in arguments.items():
         where = f"parameter {_short_name(str(parameter))} of function {_short_name(name)}"
         parameter_schema = _parameter_schema(parameter, schema, where)
@@ -553,7 +569,8 @@ def _validate_json_arguments(name: str, arguments: dict, schema: Any) -> dict:
         allowed = _allowed_values(parameter_schema)
         if allowed is not None and not any(_json_equal(value, item) for item in allowed):
             raise ParseError(f"{where}: value outside the schema enum/const")
-    return arguments
+        converted[parameter] = _as_integer(value, types)
+    return converted
 
 
 def validate_ready_call(name: Any, arguments: Any, schemas: dict) -> dict:

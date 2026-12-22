@@ -124,7 +124,7 @@ class Registry:
         self._pending_samples: dict[tuple[str, int], list[float]] = {}
         self._pending_requests: list[dict] = []
         self._recent: collections.deque = collections.deque(maxlen=self._last_n)
-        self._last_minute_times: collections.deque = collections.deque()
+        self._last_minute_ends: list[float] = []
         self._loaded_at = float(clock())
         self._storage: dict | None = None
         self._last_error: str | None = None
@@ -198,14 +198,17 @@ class Registry:
                `requests()`.
         @throws KeyError A required field is missing.
         @throws TypeError A numeric field is not a number, or an extra value is not JSON serializable.
-        @llmdoc Hot path: memory only. The row enters the pending queue and the recent aggregates. Extra values are
-                checked here, because a bad one would stop the writer thread later.
+        @throws ValueError `time` is not finite, or an integer field does not fit in the database.
+        @llmdoc Hot path: memory only. The row enters the pending queue and the recent aggregates. Every value is
+                checked here, because a bad one would make every later write fail. The request ends now, whatever its
+                `duration_ms`: an engine may leave its setup time out of it.
         """
         normal = self._normalize_request(row)
+        end = float(self._clock())
         with self._memory_lock:
             self._pending_requests.append(normal)
             self._recent.append(normal)
-            self._last_minute_times.append(normal["time"])
+            self._last_minute_ends.append(end)
 
     def snapshot(self) -> dict:
         """Return the current snapshot for the dashboard SSE.
@@ -450,6 +453,7 @@ class Registry:
         @throws KeyError A required field is missing.
         @throws TypeError The row is not a dictionary, a numeric field is not a number or an extra value is not
                 JSON serializable.
+        @throws ValueError `time` is not finite, or an integer field does not fit in the database.
         """
         if not isinstance(row, dict):
             raise TypeError(f"request row must be a dict, got {type(row).__name__}")
@@ -458,8 +462,12 @@ class Registry:
             raise KeyError(f"request row missing {', '.join(missing_fields)}")
         normal = dict(row)
         normal["time"] = float(self._clock()) if row.get("time") is None else self._number("time", row["time"])
+        if not math.isfinite(normal["time"]):
+            raise ValueError(f"time is not finite: {normal['time']!r}")
         for field in _REQUIRED_FIELDS:
             normal[field] = int(self._number(field, row[field]))
+            if abs(normal[field]) >= 2 ** 63:
+                raise ValueError(f"{field} does not fit in the database: {normal[field]}")
         for field in _OPTIONAL_FIELDS:
             value = row.get(field)
             normal[field] = None if value is None else self._number(field, value)
@@ -490,11 +498,9 @@ class Registry:
                 reuse rate is sum(reused) / sum(prompt). The re-ingestion rate is the share of the requests with
                 a prompt that read the whole prompt again (`reingestion` from the engine, or `reused == 0` when it
                 is absent).
-        @llmdoc Requests per minute count every request of the last minute, without the limit of N.
+        @llmdoc Requests per minute count every request that finished in the last minute, without the limit of N.
         """
-        limit = now - 60.0
-        while self._last_minute_times and self._last_minute_times[0] < limit:
-            self._last_minute_times.popleft()
+        self._last_minute_ends = [end for end in self._last_minute_ends if end >= now - 60.0]
         recent = list(self._recent)
         prompt_sum = sum(r["prompt"] for r in recent)
         cache_sum = sum(r["reused"] for r in recent)
@@ -505,7 +511,7 @@ class Registry:
             "sample_count": len(recent),
             "p95_total_ms": _p95([r["duration_ms"] for r in recent if r["duration_ms"] is not None]),
             "p95_ttft_ms": _p95([r["ttft_ms"] for r in recent if r["ttft_ms"] is not None]),
-            "requests_per_minute": sum(1 for h in self._last_minute_times if h <= now),
+            "requests_per_minute": sum(1 for end in self._last_minute_ends if end <= now),
             "cache_reuse_rate": cache_sum / prompt_sum if prompt_sum > 0 else None,
             "reingestion_rate": reingestions / len(with_prompt) if with_prompt else None,
             "mtp_acceptance_mean": sum(mtp) / len(mtp) if mtp else None,
@@ -520,7 +526,7 @@ class Registry:
         while not self._stop.wait(self._write_interval_s):
             try:
                 self.flush()
-            except sqlite3.Error:
+            except Exception:  # the thread has to survive: nobody would write the next samples
                 _logger.exception("failed to write metrics to %s", self._path)
 
     def _flush_locked(self) -> None:
@@ -560,7 +566,7 @@ class Registry:
             if now - self._last_maintenance >= _MAINTENANCE_INTERVAL_S:
                 self._keep(now)
                 self._last_maintenance = now
-        except sqlite3.Error as error:
+        except Exception as error:
             if c.in_transaction:
                 c.execute("ROLLBACK")
             with self._memory_lock:
@@ -584,9 +590,10 @@ class Registry:
 
         @param r Normalized request.
         @return Tuple in column order, with the extra keys as JSON (or None).
+        @llmdoc The JSON is pure ASCII: SQLite refuses the lone surrogates a client can send in a text.
         """
         extras = {k: v for k, v in r.items() if k not in _REQUEST_FIELDS}
-        return tuple(r[c] for c in _REQUEST_FIELDS) + (json.dumps(extras, ensure_ascii=False) if extras else None,)
+        return tuple(r[c] for c in _REQUEST_FIELDS) + (json.dumps(extras) if extras else None,)
 
     def _roll_up(self, now: float, written_seconds: set[int]) -> None:
         """Close the 1 min and 1 h rollups that are due and redo the buckets hit by late samples.
@@ -595,6 +602,7 @@ class Registry:
         @param written_seconds Seconds of the samples written since the last rollup that succeeded.
         @llmdoc A minute closes when `now` passes its end plus a slack of 2 s; an hour closes when all of its minutes
                 did. A late sample (before the closed point, within the raw retention) recomputes its minute and hour.
+                The closed points only advance after the commit, so a failure rolls the same period up again.
         """
         c = self._connection
         minute_limit = (int(math.floor(now - _ROLLUP_MARGIN_S)) // 60) * 60
@@ -614,15 +622,16 @@ class Registry:
             )
             for m in minutes_to_redo:
                 c.execute(minute_sql, (m, m + 60))
-            if minute_limit > self._minute_done:
-                c.execute(minute_sql, (self._minute_done, minute_limit))
-                self._minute_done = minute_limit
+            minute_done = max(self._minute_done, minute_limit)
+            if minute_done > self._minute_done:
+                c.execute(minute_sql, (self._minute_done, minute_done))
 
-            hour_limit = (self._minute_done // 3600) * 3600
-            if self._hour_done is None:
+            hour_limit = (minute_done // 3600) * 3600
+            hour_done = self._hour_done
+            if hour_done is None:
                 (first,) = c.execute("SELECT MIN(t) FROM samples_minute").fetchone()
-                self._hour_done = hour_limit if first is None else min((int(first) // 3600) * 3600, hour_limit)
-            hours_to_redo = sorted({(m // 3600) * 3600 for m in minutes_to_redo if m < self._hour_done})
+                hour_done = hour_limit if first is None else min((int(first) // 3600) * 3600, hour_limit)
+            hours_to_redo = sorted({(m // 3600) * 3600 for m in minutes_to_redo if m < hour_done})
             hour_sql = (
                 "INSERT OR REPLACE INTO samples_hour (name, t, total, count, maximum) "
                 "SELECT name, (t / 3600) * 3600, SUM(total), SUM(count), MAX(maximum) FROM samples_minute "
@@ -630,11 +639,12 @@ class Registry:
             )
             for h in hours_to_redo:
                 c.execute(hour_sql, (h, h + 3600))
-            if hour_limit > self._hour_done:
-                c.execute(hour_sql, (self._hour_done, hour_limit))
-                self._hour_done = hour_limit
+            if hour_limit > hour_done:
+                c.execute(hour_sql, (hour_done, hour_limit))
+                hour_done = hour_limit
             c.execute("COMMIT")
-        except sqlite3.Error:
+            self._minute_done, self._hour_done = minute_done, hour_done
+        except Exception:
             c.execute("ROLLBACK")
             raise
 
@@ -658,7 +668,7 @@ class Registry:
                 )
                 self._last_size_sample = now
             c.execute("COMMIT")
-        except sqlite3.Error:
+        except Exception:
             c.execute("ROLLBACK")
             raise
         measure = self._measure_storage(now)

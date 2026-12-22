@@ -182,12 +182,12 @@
   const VIDEO_MIMES = {
     'video/mp4': '.mp4',
     'video/webm': '.webm',
-    'video/quicktime': '.movement'
+    'video/quicktime': '.mov'
   };
   const VIDEO_EXTS = {
     '.mp4': 'video/mp4',
     '.webm': 'video/webm',
-    '.movement': 'video/quicktime'
+    '.mov': 'video/quicktime'
   };
   // Name in `capabilities.media` of each attachment category sent inline.
   const CATEGORY_MEDIA = { image: 'images', video: 'video', pdf_visual: 'pdf' };
@@ -218,6 +218,8 @@
     prefixCache: null,
     stateTimer: null,
     editingIndex: -1,
+    storedText: null,
+    savedPrints: new Map(),
     pasted: true,
     demo: new URLSearchParams(window.location.search).has('demo')
   };
@@ -479,9 +481,9 @@
       state.activeId = state.conversations[0].id;
       return;
     }
-    const storedVersion = localStorage.getItem(DEFAULTS_VERSION_KEY) || '';
+    const storedVersion = readStored(DEFAULTS_VERSION_KEY) || '';
     const migrate = storedVersion !== CURRENT_DEFAULTS_VERSION;
-    const raw = localStorage.getItem(CONVERSATIONS_KEY);
+    const raw = readStored(CONVERSATIONS_KEY);
     if (raw) {
       try {
         const read = JSON.parse(raw);
@@ -505,7 +507,8 @@
     } catch (_quotaError) {
       // Without quota for one more key, the migration runs again on the next load; saveConversations handles the compaction.
     }
-    state.activeId = localStorage.getItem(ACTIVE_KEY);
+    markSaved(raw);
+    state.activeId = readStored(ACTIVE_KEY);
     if (!state.conversations.length) {
       createConversation();
     } else {
@@ -519,16 +522,144 @@
   }
 
   /**
+   * Read a saved value.
+   *
+   * @param {string} key Storage key.
+   * @return {string|null} Saved text, or null when there is none or the browser blocks the storage.
+   * @llmdoc The page works without storage; only the history does not survive a reload.
+   */
+  function readStored(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch (_blocked) {
+      return null;
+    }
+  }
+
+  /**
+   * Tell whether the browser blocks the storage of this page.
+   *
+   * @return {boolean} True when it cannot even be read.
+   * @llmdoc Tells a blocked storage from a full one, which can still be read.
+   */
+  function storageBlocked() {
+    try {
+      localStorage.getItem(CONVERSATIONS_KEY);
+      return false;
+    } catch (_blocked) {
+      return true;
+    }
+  }
+
+  /**
+   * Summarize a chat to find out later whether this tab changed it.
+   *
+   * @param {Object} conversation Chat.
+   * @return {string} JSON of the chat, with the size of each media in place of its content.
+   * @llmdoc The media never changes after it is attached, and copying it would double the memory of the page.
+   */
+  function fingerprint(conversation) {
+    return JSON.stringify(conversation, function (key, value) {
+      return key === 'data_url' ? String(value).length : value;
+    });
+  }
+
+  /**
+   * Remember the chats as they are now in the storage and in this tab.
+   *
+   * @param {string|null} text Text of the storage.
+   * @return {void}
+   * @llmdoc Common base of the comparison made by `absorbStored`.
+   */
+  function markSaved(text) {
+    state.storedText = text;
+    state.savedPrints = new Map(state.conversations.map(function (c) { return [c.id, fingerprint(c)]; }));
+  }
+
+  /**
+   * Read the chats of a storage text by identifier.
+   *
+   * @param {string|null} text Text of the storage.
+   * @return {Map<string, Object>|null} Chats, or null when the text is not a list of chats.
+   * @llmdoc Used on both sides of the comparison of `absorbStored`.
+   */
+  function chatsById(text) {
+    try {
+      const list = JSON.parse(text);
+      if (!Array.isArray(list)) return null;
+      return new Map(list.filter(function (c) { return c && typeof c === 'object' && c.id; })
+        .map(function (c) { return [c.id, c]; }));
+    } catch (_unreadable) {
+      return null;
+    }
+  }
+
+  /**
+   * Bring into this tab what another tab saved since the last read or write.
+   *
+   * @return {boolean} True when some chat was added, updated or removed here.
+   * @llmdoc Compares each chat with the last text both sides knew. A chat only changed in the other tab comes from there, a
+   *         chat changed in this one stays, and a chat deleted on one side goes unless the other changed it. The open chat is
+   *         never removed, nor replaced during an answer. When both tabs changed the same chat, this one wins.
+   */
+  function absorbStored() {
+    const text = readStored(CONVERSATIONS_KEY);
+    if (text === null || text === state.storedText) return false;
+    const theirs = chatsById(text);
+    if (!theirs) return false;
+    const base = chatsById(state.storedText) || new Map();
+    const same = function (a, b) { return JSON.stringify(a) === JSON.stringify(b); };
+    const mine = new Set(state.conversations.map(function (c) { return c.id; }));
+    let changed = false;
+    const kept = state.conversations.filter(function (conversation) {
+      const id = conversation.id;
+      const active = id === state.activeId;
+      const their = theirs.get(id);
+      const untouched = !(active && state.generating) && fingerprint(conversation) === state.savedPrints.get(id);
+      if (!their) {
+        const remove = untouched && !active && base.has(id);
+        changed = changed || remove;
+        return !remove;
+      }
+      if (untouched && !same(their, base.get(id))) {
+        Object.keys(conversation).forEach(function (key) { delete conversation[key]; });
+        Object.assign(conversation, migrateConversation(their, null));
+        changed = true;
+      }
+      return true;
+    });
+    const added = Array.from(theirs.values()).filter(function (their) {
+      return !mine.has(their.id) && !(base.has(their.id) && same(their, base.get(their.id)));
+    }).map(function (their) { return migrateConversation(their, null); });
+    if (added.length) {
+      changed = true;
+      kept.push.apply(kept, added);
+      kept.sort(function (a, b) { return (b.created || 0) - (a.created || 0); });
+    }
+    const touched = new Map(state.savedPrints);
+    state.conversations = kept;
+    markSaved(text);
+    // A chat this tab changed and has not saved yet must still count as changed in the next comparison.
+    kept.forEach(function (c) {
+      if (mine.has(c.id) && !(theirs.has(c.id) && same(theirs.get(c.id), c))) state.savedPrints.set(c.id, touched.get(c.id));
+    });
+    return changed;
+  }
+
+  /**
    * Save the chats and the active one in the `localStorage`.
    *
    * @return {void}
-   * @llmdoc Called on every change. When the quota is exceeded, it saves the attachments without their media and with
-   *         shorter text, and says so. Writes nothing in demo mode, so sample chats never mix with the real history.
+   * @llmdoc Called on every change. What another tab saved meanwhile is kept (see `absorbStored`). When the quota is
+   *         exceeded, it saves the attachments without their media and with shorter text, and says so. Writes nothing in demo mode, so sample chats never mix with the real history.
    */
   function saveConversations() {
     if (state.demo) return;
+    absorbStored();
     try {
-      localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(state.conversations));
+      const text = JSON.stringify(state.conversations);
+      localStorage.setItem(CONVERSATIONS_KEY, text);
+      markSaved(text);
       localStorage.setItem(ACTIVE_KEY, state.activeId || '');
     } catch (error) {
       try {
@@ -549,12 +680,16 @@
             })
           });
         });
-        localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(compact));
+        const compactText = JSON.stringify(compact);
+        localStorage.setItem(CONVERSATIONS_KEY, compactText);
+        markSaved(compactText);
         localStorage.setItem(ACTIVE_KEY, state.activeId || '');
         showAttachmentError('The storage of the browser is full. The attachments of every chat, the newest included, were saved without their media and with shortened text; this page keeps them until it is reloaded.');
       } catch (error2) {
         console.warn('Could not save the whole history to localStorage:', error2);
-        showAttachmentError('The storage of the browser is full and this chat could not be saved. Delete older chats to free space.');
+        showAttachmentError(storageBlocked()
+          ? 'The browser is blocking the storage of this page: the chats are lost when it is closed or reloaded.'
+          : 'The storage of the browser is full and this chat could not be saved. Delete older chats to free space.');
       }
     }
   }
@@ -1657,7 +1792,8 @@
    * @return {Promise<void>} Resolves when every file has been processed.
    * @llmdoc Images and videos are read in the browser; the others go to `POST /api/attachments/extract`. A PDF without extractable
    *         text (422) becomes `pdf_visual`, sent inline. Each of these three needs its type in `capabilities.media`;
-   *         otherwise the file is refused with the reason.
+   *         otherwise the file is refused with the reason. The demo reads text files in the browser and refuses PDF
+   *         files, so nothing leaves the page.
    */
   async function attachFiles(fileList) {
     const files = Array.from(fileList || []).filter(Boolean);
@@ -1724,6 +1860,15 @@
       state.pendingAttachments.push(item);
       renderPendingAttachments();
       try {
+        if (state.demo) {
+          if (isPdf) throw new Error('the demo does not read PDF files, because it never calls the server');
+          const text = await file.text();
+          if (text.includes('\0')) throw new Error('binary file');
+          const demoTarget = state.pendingAttachments.find(function (a) { return a.id === id; });
+          if (demoTarget) Object.assign(demoTarget, { text: text, characters: text.length, loading: false });
+          renderPendingAttachments();
+          continue;
+        }
         const contentBase64 = await readFileBase64(file);
         const answer = await window.SessionApp.fetch('/api/attachments/extract', {
           method: 'POST',
@@ -2901,12 +3046,14 @@
    * @llmdoc The dashboard and the login page use the same key.
    */
   function startTheme() {
-    const stored = localStorage.getItem(THEME_KEY);
+    const stored = readStored(THEME_KEY);
     document.documentElement.dataset.theme = stored === 'light' ? 'light' : 'dark';
     elements.theme.addEventListener('click', function () {
       const nextTheme = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
       document.documentElement.dataset.theme = nextTheme;
-      localStorage.setItem(THEME_KEY, nextTheme);
+      try {
+        localStorage.setItem(THEME_KEY, nextTheme);
+      } catch (_blocked) { /* The browser does not store: valid only in this tab. */ }
     });
   }
 
@@ -3007,6 +3154,14 @@
    *         reads images; otherwise the text of the clipboard, if any, is pasted as usual.
    */
   function bindEvents() {
+    window.addEventListener('storage', function (event) {
+      if (event.key !== CONVERSATIONS_KEY || state.demo) return;
+      const before = fingerprint(getActiveConversation() || null);
+      if (!absorbStored()) return;
+      // A message being edited is not redrawn: closing the edit, saved or not, shows the new messages.
+      if (state.editingIndex >= 0 || fingerprint(getActiveConversation() || null) === before) renderList();
+      else renderAll();
+    });
     elements.composer.addEventListener('submit', function (event) {
       event.preventDefault();
       send();
