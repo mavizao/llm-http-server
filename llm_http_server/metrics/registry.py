@@ -1,27 +1,26 @@
 """Metrics registry of the HTTP server: in-memory ring, SQLite history and dashboard aggregates.
 
 Responsibilities:
-- Receive samples (`publicar`) and request rows (`registrar_requisicao`) without blocking the engine path: both only
+- Receive samples (`publish`) and request rows (`record_request`) without blocking the engine path: both only
   touch in-memory structures under a short lock; a dedicated thread writes to SQLite in batches, one transaction per
   second.
-- Keep a 120 s ring per metric name for `instantaneo()` (last value and recent series).
+- Keep a 120 s ring per metric name for `snapshot()` (last value and recent series).
 - Persist in SQLite the raw 1 s samples (kept for 24 h), the 1 min rollup (7 days), the 1 h rollup (30 days) and the
   request table, with configurable retention.
-- Answer the history (`historico`) with a resolution chosen by the window, the request list, the token ratio (last hour,
+- Answer the history (`history`) with a resolution chosen by the window, the request list, the token ratio (last hour,
   last 24 h and since the model load) and the dashboard aggregates (P95, requests per minute, cache, re-ingestion and
   MTP acceptance).
 - Measure the storage (database size, rows per table and growth per day).
 
-SQLite schema (table, column and metric names are fixed, because existing databases use them):
-- `amostras_segundo(nome, t, soma, contagem, maximo)`: one bucket per name and whole second.
-- `amostras_minuto(...)` and `amostras_hora(...)`: same columns, with `t` at the start of the bucket.
-- `requisicoes(id, hora, status, prompt, reaproveitado, saida, tok_s, duracao_ms, ttft_ms, mtp_aceitacao, extras)`.
-- `tamanho_banco(t, bytes)`: one sample of the file size per hour, for the growth per day.
+SQLite schema (databases with the older names are migrated when opened, by `llm_http_server.metrics.legacy`):
+- `samples_second(name, t, total, count, maximum)`: one bucket per name and whole second.
+- `samples_minute(...)` and `samples_hour(...)`: same columns, with `t` at the start of the bucket.
+- `requests(id, time, status, prompt, reused, output, tok_s, duration_ms, ttft_ms, mtp_acceptance, extras)`.
+- `database_size(t, bytes)`: one sample of the file size per hour, for the growth per day.
 
 @package llm_http_server.metrics.registry
-@llmdoc Every returned dictionary uses the internal Portuguese keys; `llm_http_server.core.public_api` translates them on the
-        way out. Thread-safe: a short memory lock for the engine path and a database lock for the batch writes and the
-        reads (fixed order: database before memory). The clock is injectable (`relogio`), so tests can simulate 30 days.
+@llmdoc Thread-safe: a short memory lock for the engine path and a database lock for the batch writes and the
+        reads (fixed order: database before memory). The clock is injectable (`clock`), so tests can simulate 30 days.
 """
 
 from __future__ import annotations
@@ -36,215 +35,217 @@ import threading
 import time
 from typing import Callable
 
-_registrador = logging.getLogger(__name__)
+from . import legacy
+
+_logger = logging.getLogger(__name__)
 
 # History window -> (source table, bucket width in seconds, window length in seconds).
-_JANELAS = {
-    "15m": ("amostras_segundo", 5, 15 * 60),
-    "1h": ("amostras_segundo", 15, 3600),
-    "6h": ("amostras_minuto", 60, 6 * 3600),
-    "24h": ("amostras_minuto", 300, 24 * 3600),
-    "7d": ("amostras_minuto", 1800, 7 * 86400),
-    "30d": ("amostras_hora", 7200, 30 * 86400),
+_WINDOWS = {
+    "15m": ("samples_second", 5, 15 * 60),
+    "1h": ("samples_second", 15, 3600),
+    "6h": ("samples_minute", 60, 6 * 3600),
+    "24h": ("samples_minute", 300, 24 * 3600),
+    "7d": ("samples_minute", 1800, 7 * 86400),
+    "30d": ("samples_hour", 7200, 30 * 86400),
 }
 
-_CAMPOS_OBRIGATORIOS = ("status", "prompt", "reaproveitado", "saida")
-_CAMPOS_OPCIONAIS = ("tok_s", "duracao_ms", "ttft_ms", "mtp_aceitacao")
-_CAMPOS_REQUISICAO = ("hora",) + _CAMPOS_OBRIGATORIOS + _CAMPOS_OPCIONAIS
-_TABELAS = ("amostras_segundo", "amostras_minuto", "amostras_hora", "requisicoes")
+_REQUIRED_FIELDS = ("status", "prompt", "reused", "output")
+_OPTIONAL_FIELDS = ("tok_s", "duration_ms", "ttft_ms", "mtp_acceptance")
+_REQUEST_FIELDS = ("time",) + _REQUIRED_FIELDS + _OPTIONAL_FIELDS
+_TABLES = ("samples_second", "samples_minute", "samples_hour", "requests")
 
 # Slack for late samples before the rollup of a minute is closed.
-_FOLGA_ROLLUP_S = 2
-_INTERVALO_MANUTENCAO_S = 60
-_INTERVALO_TAMANHO_S = 3600
+_ROLLUP_MARGIN_S = 2
+_MAINTENANCE_INTERVAL_S = 60
+_SIZE_INTERVAL_S = 3600
 
 
-class Registro:
+class Registry:
     """Metrics registry with an in-memory ring, batch writes to SQLite and dashboard aggregates.
 
-    @llmdoc `publicar` and `registrar_requisicao` are cheap (memory only); the writer thread flushes every
-            `intervalo_gravacao_s`. With `gravacao_automatica=False` (tests) the caller runs `descarregar()`.
+    @llmdoc `publish` and `record_request` are cheap (memory only); the writer thread flushes every
+            `write_interval_s`. With `automatic_writes=False` (tests) the caller runs `flush()`.
     """
 
     def __init__(
         self,
-        caminho: str,
-        relogio: Callable[[], float] = time.time,
-        janela_anel_s: float = 120.0,
-        retencao_bruta_s: int = 86400,
-        retencao_minuto_s: int = 7 * 86400,
-        retencao_hora_s: int = 30 * 86400,
-        retencao_requisicoes_s: int = 30 * 86400,
-        ultimas_n: int = 100,
-        intervalo_gravacao_s: float = 1.0,
-        gravacao_automatica: bool = True,
+        path: str,
+        clock: Callable[[], float] = time.time,
+        ring_window_s: float = 120.0,
+        raw_retention_s: int = 86400,
+        minute_retention_s: int = 7 * 86400,
+        hour_retention_s: int = 30 * 86400,
+        request_retention_s: int = 30 * 86400,
+        last_n: int = 100,
+        write_interval_s: float = 1.0,
+        automatic_writes: bool = True,
     ) -> None:
         """Open (or create) the database, load the state it needs and, if asked, start the writer thread.
 
-        @param caminho Path of the SQLite file; the directory is created when missing.
-        @param relogio Function that returns the current time in Unix seconds.
-        @param janela_anel_s Length of the in-memory series per name, used by `instantaneo()`.
-        @param retencao_bruta_s Retention of the 1 s samples.
-        @param retencao_minuto_s Retention of the 1 min rollup.
-        @param retencao_hora_s Retention of the 1 h rollup.
-        @param retencao_requisicoes_s Retention of the request table.
-        @param ultimas_n Number of recent requests used by the dashboard aggregates.
-        @param intervalo_gravacao_s Interval between transactions of the writer thread.
-        @param gravacao_automatica True to start the writer thread; False to call `descarregar()` by hand.
+        @param path Path of the SQLite file; the directory is created when missing.
+        @param clock Function that returns the current time in Unix seconds.
+        @param ring_window_s Length of the in-memory series per name, used by `snapshot()`.
+        @param raw_retention_s Retention of the 1 s samples.
+        @param minute_retention_s Retention of the 1 min rollup.
+        @param hour_retention_s Retention of the 1 h rollup.
+        @param request_retention_s Retention of the request table.
+        @param last_n Number of recent requests used by the dashboard aggregates.
+        @param write_interval_s Interval between transactions of the writer thread.
+        @param automatic_writes True to start the writer thread; False to call `flush()` by hand.
         @throws ValueError A numeric parameter is not positive.
-        @llmdoc Uses WAL mode and `check_same_thread=False`; every database operation runs under `_trava_banco`.
+        @llmdoc Uses WAL mode and `check_same_thread=False`; every database operation runs under `_database_lock`.
         """
-        for rotulo, valor in (
-            ("janela_anel_s", janela_anel_s), ("retencao_bruta_s", retencao_bruta_s),
-            ("retencao_minuto_s", retencao_minuto_s), ("retencao_hora_s", retencao_hora_s),
-            ("retencao_requisicoes_s", retencao_requisicoes_s), ("ultimas_n", ultimas_n),
-            ("intervalo_gravacao_s", intervalo_gravacao_s),
+        for label, value in (
+            ("ring_window_s", ring_window_s), ("raw_retention_s", raw_retention_s),
+            ("minute_retention_s", minute_retention_s), ("hour_retention_s", hour_retention_s),
+            ("request_retention_s", request_retention_s), ("last_n", last_n),
+            ("write_interval_s", write_interval_s),
         ):
-            if not valor > 0:
-                raise ValueError(f"{rotulo} must be positive, got {valor!r}")
+            if not value > 0:
+                raise ValueError(f"{label} must be positive, got {value!r}")
 
-        self._caminho = caminho
-        self._relogio = relogio
-        self._janela_anel_s = float(janela_anel_s)
-        self._retencao = {
-            "amostras_segundo": int(retencao_bruta_s),
-            "amostras_minuto": int(retencao_minuto_s),
-            "amostras_hora": int(retencao_hora_s),
-            "requisicoes": int(retencao_requisicoes_s),
+        self._path = path
+        self._clock = clock
+        self._ring_window_s = float(ring_window_s)
+        self._retention = {
+            "samples_second": int(raw_retention_s),
+            "samples_minute": int(minute_retention_s),
+            "samples_hour": int(hour_retention_s),
+            "requests": int(request_retention_s),
         }
-        self._ultimas_n = int(ultimas_n)
-        self._intervalo_gravacao_s = float(intervalo_gravacao_s)
+        self._last_n = int(last_n)
+        self._write_interval_s = float(write_interval_s)
 
-        self._trava_memoria = threading.Lock()
-        self._trava_banco = threading.Lock()
+        self._memory_lock = threading.Lock()
+        self._database_lock = threading.Lock()
 
-        # In-memory state (guarded by _trava_memoria).
-        self._aneis: dict[str, collections.deque] = {}
-        self._pendentes_amostras: dict[tuple[str, int], list[float]] = {}
-        self._pendentes_requisicoes: list[dict] = []
-        self._recentes: collections.deque = collections.deque(maxlen=self._ultimas_n)
-        self._horas_ultimo_minuto: collections.deque = collections.deque()
-        self._carga = float(relogio())
-        self._armazenamento: dict | None = None
-        self._ultimo_erro: str | None = None
+        # In-memory state (guarded by _memory_lock).
+        self._rings: dict[str, collections.deque] = {}
+        self._pending_samples: dict[tuple[str, int], list[float]] = {}
+        self._pending_requests: list[dict] = []
+        self._recent: collections.deque = collections.deque(maxlen=self._last_n)
+        self._last_minute_times: collections.deque = collections.deque()
+        self._loaded_at = float(clock())
+        self._storage: dict | None = None
+        self._last_error: str | None = None
 
-        # Maintenance state (guarded by _trava_banco).
-        self._minuto_feito: int | None = None
-        self._hora_feita: int | None = None
-        self._segundos_a_rolar: set[int] = set()
-        self._ultima_manutencao = -math.inf
-        self._ultima_amostra_tamanho = -math.inf
+        # Maintenance state (guarded by _database_lock).
+        self._minute_done: int | None = None
+        self._hour_done: int | None = None
+        self._seconds_to_roll: set[int] = set()
+        self._last_maintenance = -math.inf
+        self._last_size_sample = -math.inf
 
-        pasta = os.path.dirname(os.path.abspath(caminho))
-        os.makedirs(pasta, exist_ok=True)
-        self._conexao = sqlite3.connect(caminho, check_same_thread=False, isolation_level=None)
-        self._criar_esquema()
-        self._carregar_estado()
+        folder = os.path.dirname(os.path.abspath(path))
+        os.makedirs(folder, exist_ok=True)
+        self._connection = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self._create_schema()
+        self._load_state()
 
-        self._parar = threading.Event()
+        self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        if gravacao_automatica:
-            self._thread = threading.Thread(target=self._laco_gravacao, name="llm-http-server-metrics-writer", daemon=True)
+        if automatic_writes:
+            self._thread = threading.Thread(target=self._write_loop, name="llm-http-server-metrics-writer", daemon=True)
             self._thread.start()
 
     # ------------------------------------------------------------------ main interface
 
-    def publicar(self, nome: str, valor: float, instante: float | None = None) -> None:
+    def publish(self, name: str, value: float, instant: float | None = None) -> None:
         """Publish one sample of a metric.
 
-        @param nome Internal metric name.
-        @param valor Finite number.
-        @param instante Time of the sample in Unix seconds; None uses the clock.
+        @param name Internal metric name.
+        @param value Finite number.
+        @param instant Time of the sample in Unix seconds; None uses the clock.
         @throws TypeError The name is not a string or the value is not a number.
         @throws ValueError The name is empty or the value is not finite.
         @llmdoc Hot path: memory only. Adds to the pending bucket (name, second) and to the ring.
         """
-        if not isinstance(nome, str):
-            raise TypeError(f"metric name must be a string, got {type(nome).__name__}")
-        if not nome:
+        if not isinstance(name, str):
+            raise TypeError(f"metric name must be a string, got {type(name).__name__}")
+        if not name:
             raise ValueError("empty metric name")
-        if isinstance(valor, bool) or not isinstance(valor, (int, float)):
-            raise TypeError(f"value of {nome} must be a number, got {type(valor).__name__}")
-        valor = float(valor)
-        if not math.isfinite(valor):
-            raise ValueError(f"value of {nome} is not finite: {valor!r}")
-        t = float(self._relogio()) if instante is None else float(instante)
-        segundo = int(math.floor(t))
-        with self._trava_memoria:
-            anel = self._aneis.get(nome)
-            if anel is None:
-                anel = self._aneis[nome] = collections.deque()
-            anel.append((t, valor))
-            limite = t - self._janela_anel_s
-            while anel and anel[0][0] < limite:
-                anel.popleft()
-            balde = self._pendentes_amostras.get((nome, segundo))
-            if balde is None:
-                self._pendentes_amostras[(nome, segundo)] = [valor, 1.0, valor]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"value of {name} must be a number, got {type(value).__name__}")
+        value = float(value)
+        if not math.isfinite(value):
+            raise ValueError(f"value of {name} is not finite: {value!r}")
+        t = float(self._clock()) if instant is None else float(instant)
+        second = int(math.floor(t))
+        with self._memory_lock:
+            ring = self._rings.get(name)
+            if ring is None:
+                ring = self._rings[name] = collections.deque()
+            ring.append((t, value))
+            limit = t - self._ring_window_s
+            while ring and ring[0][0] < limit:
+                ring.popleft()
+            bucket = self._pending_samples.get((name, second))
+            if bucket is None:
+                self._pending_samples[(name, second)] = [value, 1.0, value]
             else:
-                balde[0] += valor
-                balde[1] += 1.0
-                if valor > balde[2]:
-                    balde[2] = valor
+                bucket[0] += value
+                bucket[1] += 1.0
+                if value > bucket[2]:
+                    bucket[2] = value
 
-    def registrar_requisicao(self, linha: dict) -> None:
+    def record_request(self, row: dict) -> None:
         """Record a finished (or failed) request.
 
-        @param linha Dictionary with `status`, `prompt`, `reaproveitado` and `saida` (required); `hora` (default: the
-               clock); `tok_s`, `duracao_ms`, `ttft_ms` and `mtp_aceitacao` (optional, may be None); and `reingestao`
-               (optional bool, stated by the engine). Any other key (`id`, `modelo`, `motivo`, the sampling fields
-               `temperatura`, `top_p`, `top_k` and `presence_penalty`...) is stored in `extras` and comes back in
-               `requisicoes()`.
+        @param row Dictionary with `status`, `prompt`, `reused` and `output` (required); `time` (default: the
+               clock); `tok_s`, `duration_ms`, `ttft_ms` and `mtp_acceptance` (optional, may be None); and `reingestion`
+               (optional bool, stated by the engine). Any other key (`id`, `model`, `reason`, the sampling fields
+               `temperature`, `top_p`, `top_k` and `presence_penalty`...) is stored in `extras` and comes back in
+               `requests()`.
         @throws KeyError A required field is missing.
         @throws TypeError A numeric field is not a number, or an extra value is not JSON serializable.
         @llmdoc Hot path: memory only. The row enters the pending queue and the recent aggregates. Extra values are
                 checked here, because a bad one would stop the writer thread later.
         """
-        normal = self._normalizar_requisicao(linha)
-        with self._trava_memoria:
-            self._pendentes_requisicoes.append(normal)
-            self._recentes.append(normal)
-            self._horas_ultimo_minuto.append(normal["hora"])
+        normal = self._normalize_request(row)
+        with self._memory_lock:
+            self._pending_requests.append(normal)
+            self._recent.append(normal)
+            self._last_minute_times.append(normal["time"])
 
-    def instantaneo(self) -> dict:
+    def snapshot(self) -> dict:
         """Return the current snapshot for the dashboard SSE.
 
-        @return `{"agora": t, "metricas": {name: {"ultimo": v, "instante": t, "serie": [[t, v], ...]}},
-                "agregados": {...}, "armazenamento": {...} | None, "erro_gravacao": str | None}`. The series covers the
-                last `janela_anel_s`; `agregados` comes from `_agregados()`; `armazenamento` is the last measurement of
+        @return `{"now": t, "metrics": {name: {"last": v, "timestamp": t, "series": [[t, v], ...]}},
+                "aggregates": {...}, "storage": {...} | None, "write_error": str | None}`. The series covers the
+                last `ring_window_s`; `aggregates` comes from `_aggregates()`; `storage` is the last measurement of
                 the maintenance, renewed every minute.
         @llmdoc Memory only, never touches the database. Safe to call every second.
         """
-        agora = float(self._relogio())
-        limite = agora - self._janela_anel_s
-        with self._trava_memoria:
-            metricas = {}
-            for nome, anel in self._aneis.items():
-                while anel and anel[0][0] < limite:
-                    anel.popleft()
-                if not anel:
+        now = float(self._clock())
+        limit = now - self._ring_window_s
+        with self._memory_lock:
+            metrics = {}
+            for name, ring in self._rings.items():
+                while ring and ring[0][0] < limit:
+                    ring.popleft()
+                if not ring:
                     continue
-                ultimo_t, ultimo_v = anel[-1]
-                metricas[nome] = {
-                    "ultimo": ultimo_v,
-                    "instante": ultimo_t,
-                    "serie": [[t, v] for t, v in anel],
+                last_t, last_v = ring[-1]
+                metrics[name] = {
+                    "last": last_v,
+                    "timestamp": last_t,
+                    "series": [[t, v] for t, v in ring],
                 }
-            agregados = self._agregados(agora)
-            armazenamento = dict(self._armazenamento) if self._armazenamento is not None else None
-            erro = self._ultimo_erro
+            aggregates = self._aggregates(now)
+            storage = dict(self._storage) if self._storage is not None else None
+            error = self._last_error
         return {
-            "agora": agora,
-            "metricas": metricas,
-            "agregados": agregados,
-            "armazenamento": armazenamento,
-            "erro_gravacao": erro,
+            "now": now,
+            "metrics": metrics,
+            "aggregates": aggregates,
+            "storage": storage,
+            "write_error": error,
         }
 
-    def historico(self, janela: str) -> dict:
+    def history(self, window: str) -> dict:
         """Return the history of a window, aggregated in buckets.
 
-        @param janela One of `15m`, `1h`, `6h`, `24h`, `7d`, `30d`.
+        @param window One of `15m`, `1h`, `6h`, `24h`, `7d`, `30d`.
         @return `{name: [[bucket_start, average, maximum], ...]}` in time order. The window decides the resolution: 15m
                 (5 s buckets) and 1h (15 s) read the 1 s samples; 6h (1 min), 24h (5 min) and 7d (30 min) read the 1 min
                 rollup; 30d (2 h) reads the 1 h rollup. Samples not written yet (less than 1 s old) and minutes or hours
@@ -252,275 +253,277 @@ class Registro:
         @throws ValueError Unknown window.
         @llmdoc The average is weighted by the sample count.
         """
-        if janela not in _JANELAS:
-            raise ValueError(f"unknown window {janela!r}; use one of {', '.join(_JANELAS)}")
-        tabela, balde, duracao = _JANELAS[janela]
-        inicio = int(math.floor(float(self._relogio()) - duracao))
+        if window not in _WINDOWS:
+            raise ValueError(f"unknown window {window!r}; use one of {', '.join(_WINDOWS)}")
+        table, bucket, duration = _WINDOWS[window]
+        start_time = int(math.floor(float(self._clock()) - duration))
         sql = (
-            f"SELECT nome, (t / {balde}) * {balde} AS b, SUM(soma) / SUM(contagem), MAX(maximo) "
-            f"FROM {tabela} WHERE t >= ? GROUP BY nome, b ORDER BY nome, b"
+            f"SELECT name, (t / {bucket}) * {bucket} AS b, SUM(total) / SUM(count), MAX(maximum) "
+            f"FROM {table} WHERE t >= ? GROUP BY name, b ORDER BY name, b"
         )
-        resultado: dict[str, list] = {}
-        with self._trava_banco:
-            for nome, b, media, maximo in self._conexao.execute(sql, (inicio,)):
-                resultado.setdefault(nome, []).append([b, media, maximo])
-        return resultado
+        result: dict[str, list] = {}
+        with self._database_lock:
+            for name, b, mean, maximum in self._connection.execute(sql, (start_time,)):
+                result.setdefault(name, []).append([b, mean, maximum])
+        return result
 
-    def requisicoes(self, limite: int = 50) -> list[dict]:
+    def requests(self, limit: int = 50) -> list[dict]:
         """Return the most recent requests, newest first.
 
-        @param limite Maximum number of rows.
-        @return Rows with the fields given to `registrar_requisicao`, extras included.
+        @param limit Maximum number of rows.
+        @return Rows with the fields given to `record_request`, extras included.
         @throws ValueError The limit is not a positive integer.
         @llmdoc Joins the pending rows with the database under both locks, so no row is duplicated.
         """
-        if not isinstance(limite, int) or limite <= 0:
-            raise ValueError(f"limit must be a positive integer, got {limite!r}")
-        colunas = ", ".join(_CAMPOS_REQUISICAO)
-        with self._trava_banco:
-            with self._trava_memoria:
-                pendentes = [dict(r) for r in reversed(self._pendentes_requisicoes[-limite:])]
-            faltam = limite - len(pendentes)
-            linhas = []
-            if faltam > 0:
-                linhas = self._conexao.execute(
-                    f"SELECT {colunas}, extras FROM requisicoes ORDER BY id DESC LIMIT ?", (faltam,)
+        if not isinstance(limit, int) or limit <= 0:
+            raise ValueError(f"limit must be a positive integer, got {limit!r}")
+        columns = ", ".join(_REQUEST_FIELDS)
+        with self._database_lock:
+            with self._memory_lock:
+                pending = [dict(r) for r in reversed(self._pending_requests[-limit:])]
+            remaining = limit - len(pending)
+            rows = []
+            if remaining > 0:
+                rows = self._connection.execute(
+                    f"SELECT {columns}, extras FROM requests ORDER BY id DESC LIMIT ?", (remaining,)
                 ).fetchall()
-        saida = pendentes
-        for linha in linhas:
-            registro = dict(zip(_CAMPOS_REQUISICAO, linha[:-1]))
-            if linha[-1]:
-                registro.update(json.loads(linha[-1]))
-            saida.append(registro)
-        return saida
+        output = pending
+        for row in rows:
+            record = dict(zip(_REQUEST_FIELDS, row[:-1]))
+            if row[-1]:
+                record.update(json.loads(row[-1]))
+            output.append(record)
+        return output
 
-    def razao_tokens(self) -> dict:
+    def token_ratio(self) -> dict:
         """Return how the tokens split between generated, newly prefilled and cached.
 
-        @return `{"ultima_hora": {...}, "ultimas_24h": {...}, "desde_carga": {...}, "carga": t}`. Each period has
-                `gerados` (sum of `saida`), `prefill_novo` (sum of `prompt - reaproveitado`), `em_cache` (sum of
-                `reaproveitado`) and `requisicoes`. The load time is the creation of the registry or the last
-                `marcar_carga()`.
+        @return `{"last_hour": {...}, "last_24h": {...}, "since_load": {...}, "loaded_at": t}`. Each period has
+                `generated` (sum of `output`), `new_prefill` (sum of `prompt - reused`), `cached` (sum of
+                `reused`) and `requests`. The load time is the creation of the registry or the last
+                `mark_load()`.
         @llmdoc Adds the database and the pending rows under both locks, so no row is lost or counted twice.
         """
-        agora = float(self._relogio())
-        with self._trava_memoria:
-            carga = self._carga
-        periodos = {"ultima_hora": agora - 3600, "ultimas_24h": agora - 86400, "desde_carga": carga}
-        resultado: dict = {"carga": carga}
-        with self._trava_banco:
-            with self._trava_memoria:
-                pendentes = list(self._pendentes_requisicoes)
-            for rotulo, desde in periodos.items():
-                gerados, novo, cache, n = self._conexao.execute(
-                    "SELECT COALESCE(SUM(saida), 0), COALESCE(SUM(prompt - reaproveitado), 0), "
-                    "COALESCE(SUM(reaproveitado), 0), COUNT(*) FROM requisicoes WHERE hora >= ?",
-                    (desde,),
+        now = float(self._clock())
+        with self._memory_lock:
+            loaded_at = self._loaded_at
+        periods = {"last_hour": now - 3600, "last_24h": now - 86400, "since_load": loaded_at}
+        result: dict = {"loaded_at": loaded_at}
+        with self._database_lock:
+            with self._memory_lock:
+                pending = list(self._pending_requests)
+            for label, since in periods.items():
+                generated, new, cache, n = self._connection.execute(
+                    "SELECT COALESCE(SUM(output), 0), COALESCE(SUM(prompt - reused), 0), "
+                    "COALESCE(SUM(reused), 0), COUNT(*) FROM requests WHERE time >= ?",
+                    (since,),
                 ).fetchone()
-                for r in pendentes:
-                    if r["hora"] >= desde:
-                        gerados += r["saida"]
-                        novo += r["prompt"] - r["reaproveitado"]
-                        cache += r["reaproveitado"]
+                for r in pending:
+                    if r["time"] >= since:
+                        generated += r["output"]
+                        new += r["prompt"] - r["reused"]
+                        cache += r["reused"]
                         n += 1
-                resultado[rotulo] = {"gerados": gerados, "prefill_novo": novo, "em_cache": cache, "requisicoes": n}
-        return resultado
+                result[label] = {"generated": generated, "new_prefill": new, "cached": cache, "requests": n}
+        return result
 
     # ------------------------------------------------------------------ maintenance interface
 
-    def marcar_carga(self, instante: float | None = None) -> None:
-        """Mark when the model was loaded, the start of the `desde_carga` period of `razao_tokens()`.
+    def mark_load(self, instant: float | None = None) -> None:
+        """Mark when the model was loaded, the start of the `since_load` period of `token_ratio()`.
 
-        @param instante Time of the load; None uses the clock.
+        @param instant Time of the load; None uses the clock.
         @llmdoc For an engine that reloads the model without recreating the registry.
         """
-        t = float(self._relogio()) if instante is None else float(instante)
-        with self._trava_memoria:
-            self._carga = t
+        t = float(self._clock()) if instant is None else float(instant)
+        with self._memory_lock:
+            self._loaded_at = t
 
-    def armazenamento(self) -> dict:
+    def storage(self) -> dict:
         """Measure the storage now, without waiting for the maintenance.
 
-        @return `{"bytes": int, "linhas": {table: int}, "crescimento_bytes_dia": float | None,
-                "linhas_ultimas_24h": {table: int}, "retencao_s": {table: int}, "medido_em": t}`. The growth per day is
+        @return `{"bytes": int, "rows": {table: int}, "growth_bytes_per_day": float | None,
+                "rows_last_24h": {table: int}, "retention_s": {table: int}, "measured_at": t}`. The growth per day is
                 None until the samples of the file size span at least 1 h.
-        @llmdoc Also refreshes the value shown by `instantaneo()`.
+        @llmdoc Also refreshes the value shown by `snapshot()`.
         """
-        with self._trava_banco:
-            medida = self._medir_armazenamento(float(self._relogio()))
-        with self._trava_memoria:
-            self._armazenamento = medida
-        return dict(medida)
+        with self._database_lock:
+            measure = self._measure_storage(float(self._clock()))
+        with self._memory_lock:
+            self._storage = measure
+        return dict(measure)
 
-    def descarregar(self) -> None:
+    def flush(self) -> None:
         """Write the pending data in one transaction and run the maintenance that is due (rollup, retention, size).
 
         @throws sqlite3.Error The write failed; the pending data goes back to the queue.
         """
-        with self._trava_banco:
-            self._descarregar_sob_trava()
+        with self._database_lock:
+            self._flush_locked()
 
-    def fechar(self) -> None:
+    def close(self) -> None:
         """Stop the writer thread, write what is pending and close the database.
 
         @llmdoc Idempotent; the registry must not be used afterwards.
         """
-        self._parar.set()
+        self._stop.set()
         if self._thread is not None:
             self._thread.join()
             self._thread = None
-        with self._trava_banco:
-            if self._conexao is None:
+        with self._database_lock:
+            if self._connection is None:
                 return
-            self._descarregar_sob_trava()
-            self._conexao.close()
-            self._conexao = None
+            self._flush_locked()
+            self._connection.close()
+            self._connection = None
 
-    def __enter__(self) -> "Registro":
+    def __enter__(self) -> "Registry":
         """Allow the registry in a `with` block.
 
         @return The registry itself.
         """
         return self
 
-    def __exit__(self, *excecao) -> None:
+    def __exit__(self, *exception) -> None:
         """Close the registry at the end of the `with` block.
 
-        @param excecao Type, value and traceback of the exception, if any.
+        @param exception Type, value and traceback of the exception, if any.
         """
-        self.fechar()
+        self.close()
 
     # ------------------------------------------------------------------ internals
 
-    def _criar_esquema(self) -> None:
-        """Create the missing tables and indexes and turn WAL mode on."""
-        c = self._conexao
+    def _create_schema(self) -> None:
+        """Create the missing tables and indexes, turn WAL mode on and migrate the rows of an older schema."""
+        c = self._connection
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=NORMAL")
-        for tabela in ("amostras_segundo", "amostras_minuto", "amostras_hora"):
+        for table in ("samples_second", "samples_minute", "samples_hour"):
             c.execute(
-                f"CREATE TABLE IF NOT EXISTS {tabela} (nome TEXT NOT NULL, t INTEGER NOT NULL, soma REAL NOT NULL, "
-                f"contagem REAL NOT NULL, maximo REAL NOT NULL, PRIMARY KEY (nome, t)) WITHOUT ROWID"
+                f"CREATE TABLE IF NOT EXISTS {table} (name TEXT NOT NULL, t INTEGER NOT NULL, total REAL NOT NULL, "
+                f"count REAL NOT NULL, maximum REAL NOT NULL, PRIMARY KEY (name, t)) WITHOUT ROWID"
             )
-            c.execute(f"CREATE INDEX IF NOT EXISTS {tabela}_t ON {tabela}(t)")
+            c.execute(f"CREATE INDEX IF NOT EXISTS {table}_t ON {table}(t)")
         c.execute(
-            "CREATE TABLE IF NOT EXISTS requisicoes (id INTEGER PRIMARY KEY AUTOINCREMENT, hora REAL NOT NULL, "
-            "status INTEGER NOT NULL, prompt INTEGER NOT NULL, reaproveitado INTEGER NOT NULL, saida INTEGER NOT NULL, "
-            "tok_s REAL, duracao_ms REAL, ttft_ms REAL, mtp_aceitacao REAL, extras TEXT)"
+            "CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL, "
+            "status INTEGER NOT NULL, prompt INTEGER NOT NULL, reused INTEGER NOT NULL, output INTEGER NOT NULL, "
+            "tok_s REAL, duration_ms REAL, ttft_ms REAL, mtp_acceptance REAL, extras TEXT)"
         )
-        c.execute("CREATE INDEX IF NOT EXISTS requisicoes_hora ON requisicoes(hora)")
-        c.execute("CREATE TABLE IF NOT EXISTS tamanho_banco (t INTEGER PRIMARY KEY, bytes INTEGER NOT NULL)")
+        c.execute("CREATE INDEX IF NOT EXISTS requests_time ON requests(time)")
+        c.execute("CREATE TABLE IF NOT EXISTS database_size (t INTEGER PRIMARY KEY, bytes INTEGER NOT NULL)")
+        if legacy.migrate(c):
+            _logger.info("migrated %s to the current schema", self._path)
 
-    def _carregar_estado(self) -> None:
+    def _load_state(self) -> None:
         """Recover from the database how far the rollups went and the last requests used by the aggregates.
 
         @llmdoc Lets the server restart without losing the aggregates or redoing the rollups.
         """
-        c = self._conexao
-        (ultimo_minuto,) = c.execute("SELECT MAX(t) FROM amostras_minuto").fetchone()
-        if ultimo_minuto is not None:
-            self._minuto_feito = int(ultimo_minuto) + 60
+        c = self._connection
+        (last_minute,) = c.execute("SELECT MAX(t) FROM samples_minute").fetchone()
+        if last_minute is not None:
+            self._minute_done = int(last_minute) + 60
         else:
-            (primeiro,) = c.execute("SELECT MIN(t) FROM amostras_segundo").fetchone()
-            self._minuto_feito = None if primeiro is None else (int(primeiro) // 60) * 60
-        (ultima_hora,) = c.execute("SELECT MAX(t) FROM amostras_hora").fetchone()
-        if ultima_hora is not None:
-            self._hora_feita = int(ultima_hora) + 3600
+            (first,) = c.execute("SELECT MIN(t) FROM samples_second").fetchone()
+            self._minute_done = None if first is None else (int(first) // 60) * 60
+        (last_hour,) = c.execute("SELECT MAX(t) FROM samples_hour").fetchone()
+        if last_hour is not None:
+            self._hour_done = int(last_hour) + 3600
         else:
-            (primeiro,) = c.execute("SELECT MIN(t) FROM amostras_minuto").fetchone()
-            self._hora_feita = None if primeiro is None else (int(primeiro) // 3600) * 3600
-        colunas = ", ".join(_CAMPOS_REQUISICAO)
-        linhas = c.execute(
-            f"SELECT {colunas}, extras FROM requisicoes ORDER BY id DESC LIMIT ?", (self._ultimas_n,)
+            (first,) = c.execute("SELECT MIN(t) FROM samples_minute").fetchone()
+            self._hour_done = None if first is None else (int(first) // 3600) * 3600
+        columns = ", ".join(_REQUEST_FIELDS)
+        rows = c.execute(
+            f"SELECT {columns}, extras FROM requests ORDER BY id DESC LIMIT ?", (self._last_n,)
         ).fetchall()
-        for linha in reversed(linhas):
-            registro = dict(zip(_CAMPOS_REQUISICAO, linha[:-1]))
-            if linha[-1]:
-                registro.update(json.loads(linha[-1]))
-            self._recentes.append(registro)
+        for row in reversed(rows):
+            record = dict(zip(_REQUEST_FIELDS, row[:-1]))
+            if row[-1]:
+                record.update(json.loads(row[-1]))
+            self._recent.append(record)
 
-    def _normalizar_requisicao(self, linha: dict) -> dict:
+    def _normalize_request(self, row: dict) -> dict:
         """Validate and normalize a request row.
 
-        @param linha Row given to `registrar_requisicao`.
-        @return Copy with `hora` filled in and the numbers converted.
+        @param row Row given to `record_request`.
+        @return Copy with `time` filled in and the numbers converted.
         @throws KeyError A required field is missing.
         @throws TypeError The row is not a dictionary, a numeric field is not a number or an extra value is not
                 JSON serializable.
         """
-        if not isinstance(linha, dict):
-            raise TypeError(f"request row must be a dict, got {type(linha).__name__}")
-        faltando = [c for c in _CAMPOS_OBRIGATORIOS if c not in linha]
-        if faltando:
-            raise KeyError(f"request row missing {', '.join(faltando)}")
-        normal = dict(linha)
-        normal["hora"] = float(self._relogio()) if linha.get("hora") is None else self._numero("hora", linha["hora"])
-        for campo in _CAMPOS_OBRIGATORIOS:
-            normal[campo] = int(self._numero(campo, linha[campo]))
-        for campo in _CAMPOS_OPCIONAIS:
-            valor = linha.get(campo)
-            normal[campo] = None if valor is None else self._numero(campo, valor)
-        if "reingestao" in linha and not isinstance(linha["reingestao"], bool):
-            raise TypeError(f"reingestao must be a bool, got {type(linha['reingestao']).__name__}")
-        json.dumps({k: v for k, v in normal.items() if k not in _CAMPOS_REQUISICAO})
+        if not isinstance(row, dict):
+            raise TypeError(f"request row must be a dict, got {type(row).__name__}")
+        missing_fields = [c for c in _REQUIRED_FIELDS if c not in row]
+        if missing_fields:
+            raise KeyError(f"request row missing {', '.join(missing_fields)}")
+        normal = dict(row)
+        normal["time"] = float(self._clock()) if row.get("time") is None else self._number("time", row["time"])
+        for field in _REQUIRED_FIELDS:
+            normal[field] = int(self._number(field, row[field]))
+        for field in _OPTIONAL_FIELDS:
+            value = row.get(field)
+            normal[field] = None if value is None else self._number(field, value)
+        if "reingestion" in row and not isinstance(row["reingestion"], bool):
+            raise TypeError(f"reingestion must be a bool, got {type(row['reingestion']).__name__}")
+        json.dumps({k: v for k, v in normal.items() if k not in _REQUEST_FIELDS})
         return normal
 
     @staticmethod
-    def _numero(campo: str, valor) -> float:
+    def _number(field: str, value) -> float:
         """Convert a numeric value, refusing anything that is not a number.
 
-        @param campo Field name, for the error message.
-        @param valor Received value.
+        @param field Field name, for the error message.
+        @param value Received value.
         @return The value as a float.
         @throws TypeError Not a number (bool is refused too).
         """
-        if isinstance(valor, bool) or not isinstance(valor, (int, float)):
-            raise TypeError(f"field {campo} must be a number, got {type(valor).__name__}")
-        return float(valor)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"field {field} must be a number, got {type(value).__name__}")
+        return float(value)
 
-    def _agregados(self, agora: float) -> dict:
+    def _aggregates(self, now: float) -> dict:
         """Compute the dashboard aggregates over the last N requests (the caller holds the memory lock).
 
-        @param agora Current time.
-        @return `{"amostra": n, "p95_total_ms", "p95_ttft_ms", "requisicoes_por_minuto", "taxa_reaproveitamento_cache",
-                "taxa_reingestao", "mtp_aceitacao_media"}`, each value None when there is no data for it. The cache
-                reuse rate is sum(reaproveitado) / sum(prompt). The re-ingestion rate is the share of the requests with
-                a prompt that read the whole prompt again (`reingestao` from the engine, or `reaproveitado == 0` when it
+        @param now Current time.
+        @return `{"sample_count": n, "p95_total_ms", "p95_ttft_ms", "requests_per_minute", "cache_reuse_rate",
+                "reingestion_rate", "mtp_acceptance_mean"}`, each value None when there is no data for it. The cache
+                reuse rate is sum(reused) / sum(prompt). The re-ingestion rate is the share of the requests with
+                a prompt that read the whole prompt again (`reingestion` from the engine, or `reused == 0` when it
                 is absent).
         @llmdoc Requests per minute count every request of the last minute, without the limit of N.
         """
-        limite = agora - 60.0
-        while self._horas_ultimo_minuto and self._horas_ultimo_minuto[0] < limite:
-            self._horas_ultimo_minuto.popleft()
-        recentes = list(self._recentes)
-        soma_prompt = sum(r["prompt"] for r in recentes)
-        soma_cache = sum(r["reaproveitado"] for r in recentes)
-        com_prompt = [r for r in recentes if r["prompt"] > 0]
-        reingestoes = sum(1 for r in com_prompt if r.get("reingestao", r["reaproveitado"] == 0))
-        mtp = [r["mtp_aceitacao"] for r in recentes if r["mtp_aceitacao"] is not None]
+        limit = now - 60.0
+        while self._last_minute_times and self._last_minute_times[0] < limit:
+            self._last_minute_times.popleft()
+        recent = list(self._recent)
+        prompt_sum = sum(r["prompt"] for r in recent)
+        cache_sum = sum(r["reused"] for r in recent)
+        with_prompt = [r for r in recent if r["prompt"] > 0]
+        reingestions = sum(1 for r in with_prompt if r.get("reingestion", r["reused"] == 0))
+        mtp = [r["mtp_acceptance"] for r in recent if r["mtp_acceptance"] is not None]
         return {
-            "amostra": len(recentes),
-            "p95_total_ms": _p95([r["duracao_ms"] for r in recentes if r["duracao_ms"] is not None]),
-            "p95_ttft_ms": _p95([r["ttft_ms"] for r in recentes if r["ttft_ms"] is not None]),
-            "requisicoes_por_minuto": sum(1 for h in self._horas_ultimo_minuto if h <= agora),
-            "taxa_reaproveitamento_cache": soma_cache / soma_prompt if soma_prompt > 0 else None,
-            "taxa_reingestao": reingestoes / len(com_prompt) if com_prompt else None,
-            "mtp_aceitacao_media": sum(mtp) / len(mtp) if mtp else None,
+            "sample_count": len(recent),
+            "p95_total_ms": _p95([r["duration_ms"] for r in recent if r["duration_ms"] is not None]),
+            "p95_ttft_ms": _p95([r["ttft_ms"] for r in recent if r["ttft_ms"] is not None]),
+            "requests_per_minute": sum(1 for h in self._last_minute_times if h <= now),
+            "cache_reuse_rate": cache_sum / prompt_sum if prompt_sum > 0 else None,
+            "reingestion_rate": reingestions / len(with_prompt) if with_prompt else None,
+            "mtp_acceptance_mean": sum(mtp) / len(mtp) if mtp else None,
         }
 
-    def _laco_gravacao(self) -> None:
-        """Flush at every interval until `fechar()`.
+    def _write_loop(self) -> None:
+        """Flush at every interval until `close()`.
 
-        @llmdoc A write failure goes to the log and to `erro_gravacao` of `instantaneo()`; the pending data returns to
+        @llmdoc A write failure goes to the log and to `write_error` of `snapshot()`; the pending data returns to
                 the queue and is tried again in the next cycle.
         """
-        while not self._parar.wait(self._intervalo_gravacao_s):
+        while not self._stop.wait(self._write_interval_s):
             try:
-                self.descarregar()
+                self.flush()
             except sqlite3.Error:
-                _registrador.exception("failed to write metrics to %s", self._caminho)
+                _logger.exception("failed to write metrics to %s", self._path)
 
-    def _descarregar_sob_trava(self) -> None:
+    def _flush_locked(self) -> None:
         """Write the pending data and run the maintenance (the caller holds the database lock).
 
         @throws sqlite3.Error The write, the rollup or the maintenance failed.
@@ -528,193 +531,193 @@ class Registro:
                 back to the queue only when its own transaction failed: after the commit, a later failure must not
                 write it twice. The seconds still to roll up are kept until a rollup succeeds.
         """
-        with self._trava_memoria:
-            amostras = self._pendentes_amostras
-            requisicoes = self._pendentes_requisicoes
-            self._pendentes_amostras = {}
-            self._pendentes_requisicoes = []
-        agora = float(self._relogio())
-        c = self._conexao
+        with self._memory_lock:
+            samples = self._pending_samples
+            requests = self._pending_requests
+            self._pending_samples = {}
+            self._pending_requests = []
+        now = float(self._clock())
+        c = self._connection
         try:
-            if amostras or requisicoes:
+            if samples or requests:
                 c.execute("BEGIN")
                 c.executemany(
-                    "INSERT INTO amostras_segundo (nome, t, soma, contagem, maximo) VALUES (?, ?, ?, ?, ?) "
-                    "ON CONFLICT(nome, t) DO UPDATE SET soma = soma + excluded.soma, "
-                    "contagem = contagem + excluded.contagem, maximo = MAX(maximo, excluded.maximo)",
-                    [(n, t, b[0], b[1], b[2]) for (n, t), b in amostras.items()],
+                    "INSERT INTO samples_second (name, t, total, count, maximum) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(name, t) DO UPDATE SET total = total + excluded.total, "
+                    "count = count + excluded.count, maximum = MAX(maximum, excluded.maximum)",
+                    [(n, t, b[0], b[1], b[2]) for (n, t), b in samples.items()],
                 )
                 c.executemany(
-                    "INSERT INTO requisicoes (hora, status, prompt, reaproveitado, saida, tok_s, duracao_ms, "
-                    "ttft_ms, mtp_aceitacao, extras) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    [self._linha_banco(r) for r in requisicoes],
+                    "INSERT INTO requests (time, status, prompt, reused, output, tok_s, duration_ms, "
+                    "ttft_ms, mtp_acceptance, extras) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [self._database_row(r) for r in requests],
                 )
                 c.execute("COMMIT")
-                self._segundos_a_rolar.update(t for (_, t) in amostras)
-                amostras, requisicoes = {}, []
-            self._rolar(agora, self._segundos_a_rolar)
-            self._segundos_a_rolar.clear()
-            if agora - self._ultima_manutencao >= _INTERVALO_MANUTENCAO_S:
-                self._manter(agora)
-                self._ultima_manutencao = agora
-        except sqlite3.Error as erro:
+                self._seconds_to_roll.update(t for (_, t) in samples)
+                samples, requests = {}, []
+            self._roll_up(now, self._seconds_to_roll)
+            self._seconds_to_roll.clear()
+            if now - self._last_maintenance >= _MAINTENANCE_INTERVAL_S:
+                self._keep(now)
+                self._last_maintenance = now
+        except sqlite3.Error as error:
             if c.in_transaction:
                 c.execute("ROLLBACK")
-            with self._trava_memoria:
-                for chave, balde in amostras.items():
-                    atual = self._pendentes_amostras.get(chave)
-                    if atual is None:
-                        self._pendentes_amostras[chave] = balde
+            with self._memory_lock:
+                for key, bucket in samples.items():
+                    current = self._pending_samples.get(key)
+                    if current is None:
+                        self._pending_samples[key] = bucket
                     else:
-                        atual[0] += balde[0]
-                        atual[1] += balde[1]
-                        atual[2] = max(atual[2], balde[2])
-                self._pendentes_requisicoes[:0] = requisicoes
-                self._ultimo_erro = f"{type(erro).__name__}: {erro}"
+                        current[0] += bucket[0]
+                        current[1] += bucket[1]
+                        current[2] = max(current[2], bucket[2])
+                self._pending_requests[:0] = requests
+                self._last_error = f"{type(error).__name__}: {error}"
             raise
-        with self._trava_memoria:
-            self._ultimo_erro = None
+        with self._memory_lock:
+            self._last_error = None
 
     @staticmethod
-    def _linha_banco(r: dict) -> tuple:
+    def _database_row(r: dict) -> tuple:
         """Convert a normalized request into the tuple of the INSERT.
 
         @param r Normalized request.
         @return Tuple in column order, with the extra keys as JSON (or None).
         """
-        extras = {k: v for k, v in r.items() if k not in _CAMPOS_REQUISICAO}
-        return tuple(r[c] for c in _CAMPOS_REQUISICAO) + (json.dumps(extras, ensure_ascii=False) if extras else None,)
+        extras = {k: v for k, v in r.items() if k not in _REQUEST_FIELDS}
+        return tuple(r[c] for c in _REQUEST_FIELDS) + (json.dumps(extras, ensure_ascii=False) if extras else None,)
 
-    def _rolar(self, agora: float, segundos_gravados: set[int]) -> None:
+    def _roll_up(self, now: float, written_seconds: set[int]) -> None:
         """Close the 1 min and 1 h rollups that are due and redo the buckets hit by late samples.
 
-        @param agora Current time.
-        @param segundos_gravados Seconds of the samples written since the last rollup that succeeded.
-        @llmdoc A minute closes when `agora` passes its end plus a slack of 2 s; an hour closes when all of its minutes
+        @param now Current time.
+        @param written_seconds Seconds of the samples written since the last rollup that succeeded.
+        @llmdoc A minute closes when `now` passes its end plus a slack of 2 s; an hour closes when all of its minutes
                 did. A late sample (before the closed point, within the raw retention) recomputes its minute and hour.
         """
-        c = self._conexao
-        limite_minuto = (int(math.floor(agora - _FOLGA_ROLLUP_S)) // 60) * 60
-        if self._minuto_feito is None:
-            (primeiro,) = c.execute("SELECT MIN(t) FROM amostras_segundo").fetchone()
-            self._minuto_feito = limite_minuto if primeiro is None else min((int(primeiro) // 60) * 60, limite_minuto)
-        piso_bruto = agora - self._retencao["amostras_segundo"]
-        minutos_refazer = sorted({
-            (t // 60) * 60 for t in segundos_gravados if t < self._minuto_feito and t >= piso_bruto
+        c = self._connection
+        minute_limit = (int(math.floor(now - _ROLLUP_MARGIN_S)) // 60) * 60
+        if self._minute_done is None:
+            (first,) = c.execute("SELECT MIN(t) FROM samples_second").fetchone()
+            self._minute_done = minute_limit if first is None else min((int(first) // 60) * 60, minute_limit)
+        raw_floor = now - self._retention["samples_second"]
+        minutes_to_redo = sorted({
+            (t // 60) * 60 for t in written_seconds if t < self._minute_done and t >= raw_floor
         })
         c.execute("BEGIN")
         try:
-            sql_minuto = (
-                "INSERT OR REPLACE INTO amostras_minuto (nome, t, soma, contagem, maximo) "
-                "SELECT nome, (t / 60) * 60, SUM(soma), SUM(contagem), MAX(maximo) FROM amostras_segundo "
-                "WHERE t >= ? AND t < ? GROUP BY nome, (t / 60) * 60"
+            minute_sql = (
+                "INSERT OR REPLACE INTO samples_minute (name, t, total, count, maximum) "
+                "SELECT name, (t / 60) * 60, SUM(total), SUM(count), MAX(maximum) FROM samples_second "
+                "WHERE t >= ? AND t < ? GROUP BY name, (t / 60) * 60"
             )
-            for m in minutos_refazer:
-                c.execute(sql_minuto, (m, m + 60))
-            if limite_minuto > self._minuto_feito:
-                c.execute(sql_minuto, (self._minuto_feito, limite_minuto))
-                self._minuto_feito = limite_minuto
+            for m in minutes_to_redo:
+                c.execute(minute_sql, (m, m + 60))
+            if minute_limit > self._minute_done:
+                c.execute(minute_sql, (self._minute_done, minute_limit))
+                self._minute_done = minute_limit
 
-            limite_hora = (self._minuto_feito // 3600) * 3600
-            if self._hora_feita is None:
-                (primeiro,) = c.execute("SELECT MIN(t) FROM amostras_minuto").fetchone()
-                self._hora_feita = limite_hora if primeiro is None else min((int(primeiro) // 3600) * 3600, limite_hora)
-            horas_refazer = sorted({(m // 3600) * 3600 for m in minutos_refazer if m < self._hora_feita})
-            sql_hora = (
-                "INSERT OR REPLACE INTO amostras_hora (nome, t, soma, contagem, maximo) "
-                "SELECT nome, (t / 3600) * 3600, SUM(soma), SUM(contagem), MAX(maximo) FROM amostras_minuto "
-                "WHERE t >= ? AND t < ? GROUP BY nome, (t / 3600) * 3600"
+            hour_limit = (self._minute_done // 3600) * 3600
+            if self._hour_done is None:
+                (first,) = c.execute("SELECT MIN(t) FROM samples_minute").fetchone()
+                self._hour_done = hour_limit if first is None else min((int(first) // 3600) * 3600, hour_limit)
+            hours_to_redo = sorted({(m // 3600) * 3600 for m in minutes_to_redo if m < self._hour_done})
+            hour_sql = (
+                "INSERT OR REPLACE INTO samples_hour (name, t, total, count, maximum) "
+                "SELECT name, (t / 3600) * 3600, SUM(total), SUM(count), MAX(maximum) FROM samples_minute "
+                "WHERE t >= ? AND t < ? GROUP BY name, (t / 3600) * 3600"
             )
-            for h in horas_refazer:
-                c.execute(sql_hora, (h, h + 3600))
-            if limite_hora > self._hora_feita:
-                c.execute(sql_hora, (self._hora_feita, limite_hora))
-                self._hora_feita = limite_hora
+            for h in hours_to_redo:
+                c.execute(hour_sql, (h, h + 3600))
+            if hour_limit > self._hour_done:
+                c.execute(hour_sql, (self._hour_done, hour_limit))
+                self._hour_done = hour_limit
             c.execute("COMMIT")
         except sqlite3.Error:
             c.execute("ROLLBACK")
             raise
 
-    def _manter(self, agora: float) -> None:
+    def _keep(self, now: float) -> None:
         """Apply the retention of each table, sample the file size and renew the storage measurement.
 
-        @param agora Current time.
+        @param now Current time.
         @llmdoc Runs at most once per minute. The file size is stored once per hour and kept for the longest retention.
         """
-        c = self._conexao
+        c = self._connection
         c.execute("BEGIN")
         try:
-            for tabela in ("amostras_segundo", "amostras_minuto", "amostras_hora"):
-                c.execute(f"DELETE FROM {tabela} WHERE t < ?", (int(agora - self._retencao[tabela]),))
-            c.execute("DELETE FROM requisicoes WHERE hora < ?", (agora - self._retencao["requisicoes"],))
-            c.execute("DELETE FROM tamanho_banco WHERE t < ?", (int(agora - max(self._retencao.values())),))
-            if agora - self._ultima_amostra_tamanho >= _INTERVALO_TAMANHO_S:
+            for table in ("samples_second", "samples_minute", "samples_hour"):
+                c.execute(f"DELETE FROM {table} WHERE t < ?", (int(now - self._retention[table]),))
+            c.execute("DELETE FROM requests WHERE time < ?", (now - self._retention["requests"],))
+            c.execute("DELETE FROM database_size WHERE t < ?", (int(now - max(self._retention.values())),))
+            if now - self._last_size_sample >= _SIZE_INTERVAL_S:
                 c.execute(
-                    "INSERT OR REPLACE INTO tamanho_banco (t, bytes) VALUES (?, ?)",
-                    (int(agora), self._bytes_arquivo()),
+                    "INSERT OR REPLACE INTO database_size (t, bytes) VALUES (?, ?)",
+                    (int(now), self._file_bytes()),
                 )
-                self._ultima_amostra_tamanho = agora
+                self._last_size_sample = now
             c.execute("COMMIT")
         except sqlite3.Error:
             c.execute("ROLLBACK")
             raise
-        medida = self._medir_armazenamento(agora)
-        with self._trava_memoria:
-            self._armazenamento = medida
+        measure = self._measure_storage(now)
+        with self._memory_lock:
+            self._storage = measure
 
-    def _bytes_arquivo(self) -> int:
+    def _file_bytes(self) -> int:
         """Add the sizes of the database file and of its WAL, which holds part of the data between checkpoints.
 
         @return Size in bytes.
         """
         total = 0
-        for sufixo in ("", "-wal"):
-            caminho = self._caminho + sufixo
-            if os.path.exists(caminho):
-                total += os.path.getsize(caminho)
+        for suffix in ("", "-wal"):
+            path = self._path + suffix
+            if os.path.exists(path):
+                total += os.path.getsize(path)
         return total
 
-    def _medir_armazenamento(self, agora: float) -> dict:
+    def _measure_storage(self, now: float) -> dict:
         """Measure size, rows per table and growth per day (the caller holds the database lock).
 
-        @param agora Current time.
-        @return Dictionary described in `armazenamento()`.
+        @param now Current time.
+        @return Dictionary described in `storage()`.
         @llmdoc The growth compares the current size with the oldest sample of the last 7 days; with less than 1 h
                 between them it is None instead of an extrapolation.
         """
-        c = self._conexao
-        linhas = {}
-        ultimas_24h = {}
-        for tabela in _TABELAS:
-            coluna = "hora" if tabela == "requisicoes" else "t"
-            (linhas[tabela],) = c.execute(f"SELECT COUNT(*) FROM {tabela}").fetchone()
-            (ultimas_24h[tabela],) = c.execute(
-                f"SELECT COUNT(*) FROM {tabela} WHERE {coluna} >= ?", (agora - 86400,)
+        c = self._connection
+        rows = {}
+        last_24h = {}
+        for table in _TABLES:
+            column = "time" if table == "requests" else "t"
+            (rows[table],) = c.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+            (last_24h[table],) = c.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE {column} >= ?", (now - 86400,)
             ).fetchone()
-        bytes_agora = self._bytes_arquivo()
-        crescimento = None
-        antiga = c.execute(
-            "SELECT t, bytes FROM tamanho_banco WHERE t >= ? ORDER BY t LIMIT 1", (int(agora - 7 * 86400),)
+        bytes_now = self._file_bytes()
+        growth = None
+        old = c.execute(
+            "SELECT t, bytes FROM database_size WHERE t >= ? ORDER BY t LIMIT 1", (int(now - 7 * 86400),)
         ).fetchone()
-        if antiga is not None and agora - antiga[0] >= 3600:
-            crescimento = (bytes_agora - antiga[1]) * 86400.0 / (agora - antiga[0])
+        if old is not None and now - old[0] >= 3600:
+            growth = (bytes_now - old[1]) * 86400.0 / (now - old[0])
         return {
-            "bytes": bytes_agora,
-            "linhas": linhas,
-            "linhas_ultimas_24h": ultimas_24h,
-            "crescimento_bytes_dia": crescimento,
-            "retencao_s": dict(self._retencao),
-            "medido_em": agora,
+            "bytes": bytes_now,
+            "rows": rows,
+            "rows_last_24h": last_24h,
+            "growth_bytes_per_day": growth,
+            "retention_s": dict(self._retention),
+            "measured_at": now,
         }
 
 
-def _p95(valores: list[float]) -> float | None:
+def _p95(values: list[float]) -> float | None:
     """Compute the 95th percentile by the nearest-rank method.
 
-    @param valores Numeric values.
+    @param values Numeric values.
     @return The P95, or None for an empty list.
     """
-    if not valores:
+    if not values:
         return None
-    ordenados = sorted(valores)
-    return ordenados[max(0, math.ceil(0.95 * len(ordenados)) - 1)]
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]

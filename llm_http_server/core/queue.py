@@ -1,17 +1,17 @@
 """FIFO queue in front of the engine, with one generation per slot.
 
 Responsibilities:
-- Admit up to `capacidades.vagas` simultaneous generations; the others wait in arrival order and are never refused.
-- Publish the `fila` metric and complete the engine state with the queue, the slots and the engine start.
+- Admit up to `capabilities.slots` simultaneous generations; the others wait in arrival order and are never refused.
+- Publish the `queue` metric and complete the engine state with the queue, the slots and the engine start.
 - Record one registry line per request, also when it fails (500), is refused by the engine (400), is blocked by a
-  model switch (503) or is cancelled by the client (499), and publish the metrics of the `fim` event.
+  model switch (503) or is cancelled by the client (499), and publish the metrics of the `end` event.
 - Pass request checks and token counts to the engine without taking a slot.
 - Add to a context refusal the hint of the switch controller about a profile that would fit.
 - Block new generations while a model switch is being started, and for good when the server stops.
 
 @package llm_http_server.core.queue
-@llmdoc A streamed generation takes its place with `admitir`, before the HTTP status is sent, so a refusal still has its
-        own status. `gerar` takes it on the first `next()`. Closing either one closes the generator of the engine and
+@llmdoc A streamed generation takes its place with `admit`, before the HTTP status is sent, so a refusal still has its
+        own status. `generate` takes it on the first `next()`. Closing either one closes the generator of the engine and
         gives the place back, also while it waits.
 """
 
@@ -24,536 +24,536 @@ import time
 import traceback
 from typing import Any, Callable, Iterator
 
-from ..contract import (RECUSA_CONTEXTO_EXCEDIDO, Capacidades, ErroServidorEncerrando, ErroTrocaModeloEmAndamento,
-                        Estado, Evento, Midia, Motor, OrcamentoMidia, PedidoInvalido, Pedido, tokens_do_prompt)
+from ..contract import (REFUSAL_CONTEXT_EXCEEDED, Capabilities, ServerStopping, ModelSwitchInProgress,
+                        State, Event, Media, Engine, MediaBudget, InvalidRequest, Request, resolve_prompt_tokens)
 
 STATUS_OK = 200
-STATUS_ERRO = 500
-STATUS_PEDIDO_INVALIDO = 400
-STATUS_CANCELADA = 499
-STATUS_TROCA_MODELO = 503
-MENSAGEM_TROCA = "A model switch is in progress; new generations are blocked until it finishes."
-MENSAGEM_ENCERRANDO = "The server is shutting down."
-INTERVALO_CONFERENCIA_CLIENTE_S = 1.0
+STATUS_ERROR = 500
+STATUS_INVALID_REQUEST = 400
+CANCELLED_STATUS = 499
+STATUS_MODEL_SWITCH = 503
+SWITCH_MESSAGE = "A model switch is in progress; new generations are blocked until it finishes."
+STOPPING_MESSAGE = "The server is shutting down."
+CLIENT_CHECK_INTERVAL_S = 1.0
 """Time between checks of the connection of a request without a stream, while it waits."""
-PARAMETROS_REGISTRADOS = ("temperatura", "top_p", "top_k", "presence_penalty")
-METRICAS_OPCIONAIS_LINHA = ("prefill_tok_s", "engram_faltas", "engram_espera_ms", "tempo_por_token_ms", "preparo_ms",
-                            "ttft_com_preparo_ms")
+RECORDED_PARAMETERS = ("temperature", "top_p", "top_k", "presence_penalty")
+OPTIONAL_ROW_METRICS = ("prefill_tok_s", "engram_misses", "engram_wait_ms", "time_per_token_ms", "setup_ms",
+                        "ttft_with_setup_ms")
 
 
-def _resumo_vazio(pedido: Pedido) -> dict[str, Any]:
+def _empty_summary(request: Request) -> dict[str, Any]:
     """Start the summary of a request for the registry line.
 
-    @param pedido Request.
+    @param request Request.
     @return Identifier, sampling values and zeroed counters.
     """
-    return {"id": pedido.get("id"), "tokens_prompt": 0, "tokens_reaproveitados": 0,
-            "amostragem": {chave: pedido[chave] for chave in PARAMETROS_REGISTRADOS if pedido.get(chave) is not None}}
+    return {"id": request.get("id"), "prompt_tokens": 0, "reused_tokens": 0,
+            "sampling": {key: request[key] for key in RECORDED_PARAMETERS if request.get(key) is not None}}
 
 
-def _inteiro(valor: Any) -> int | None:
+def _integer(value: Any) -> int | None:
     """Return an integer, or None for anything else (booleans included)."""
-    return valor if isinstance(valor, int) and not isinstance(valor, bool) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-class _Lugar:
-    """Place of one generation: waiting in the queue, or holding a slot (`admitido`).
+class _Place:
+    """Place of one generation: waiting in the queue, or holding a slot (`admitted`).
 
-    @llmdoc `esperou` stays true after the wait.
+    @llmdoc `waited` stays true after the wait.
     """
 
-    __slots__ = ("admitido", "cancelado", "devolvido", "esperou")
+    __slots__ = ("admitted", "cancelled", "returned", "waited")
 
     def __init__(self) -> None:
         """Start as a waiting place."""
-        self.admitido = self.cancelado = self.devolvido = self.esperou = False
+        self.admitted = self.cancelled = self.returned = self.waited = False
 
 
-class GeracaoAdmitida:
+class AdmittedGeneration:
     """Events of a generation that already has its place in the queue.
 
     @llmdoc Whoever receives it must close it, even without reading any event: a generator that never started would not
             run its `finally`, and the place would be lost.
     """
 
-    def __init__(self, fila: "FilaMultiplexada", lugar: _Lugar, eventos: Iterator[Evento]) -> None:
+    def __init__(self, queue: "MultiplexedQueue", place: _Place, events: Iterator[Event]) -> None:
         """Bind the events to the place.
 
-        @param fila Queue that gave the place.
-        @param lugar Place of the generation.
-        @param eventos Generator that waits for the slot and runs the engine.
+        @param queue Queue that gave the place.
+        @param place Place of the generation.
+        @param events Generator that waits for the slot and runs the engine.
         """
-        self._fila = fila
-        self._lugar = lugar
-        self._eventos = eventos
+        self._queue = queue
+        self._place = place
+        self._events = events
 
-    def __iter__(self) -> "GeracaoAdmitida":
+    def __iter__(self) -> "AdmittedGeneration":
         """Return the object itself."""
         return self
 
-    def __next__(self) -> Evento:
+    def __next__(self) -> Event:
         """Return the next event, waiting for the slot before the first one."""
-        return next(self._eventos)
+        return next(self._events)
 
-    def cancelar(self) -> None:
+    def cancel(self) -> None:
         """Leave the queue if still waiting. May be called from any thread."""
-        self._fila._cancelar(self._lugar)
+        self._queue._cancel(self._place)
 
     def close(self) -> None:
         """End the generation and give the place back. Never call it while another thread reads the events."""
         try:
-            self._eventos.close()
+            self._events.close()
         finally:
-            self._fila._deixar(self._lugar)
+            self._queue._leave(self._place)
 
 
-class FilaMultiplexada(Motor):
-    """Engine wrapper handed to the routes: same interface, with the queue in front of `gerar`."""
+class MultiplexedQueue(Engine):
+    """Engine wrapper handed to the routes: same interface, with the queue in front of `generate`."""
 
-    def __init__(self, motor: Motor, registro) -> None:
+    def __init__(self, engine: Engine, registry) -> None:
         """Store the engine and the registry.
 
-        @param motor Engine.
-        @param registro Metrics registry.
+        @param engine Engine.
+        @param registry Metrics registry.
         """
-        self._motor = motor
-        self._registro = registro
-        self.vagas = motor.capacidades.vagas
-        self._condicao = threading.Condition()
-        self._em_curso = 0
-        self._espera: collections.deque[_Lugar] = collections.deque()
-        self._reservada = False
-        self._fechada = False
-        self._interrompida = False
-        self._partida: dict[str, Any] | None = None
-        self._dica_contexto: Callable[[Estado, int], str] | None = None
-        self._ao_concluir: Callable[..., None] | None = None
+        self._engine = engine
+        self._registry = registry
+        self.slots = engine.capabilities.slots
+        self._condition = threading.Condition()
+        self._running = 0
+        self._waiting: collections.deque[_Place] = collections.deque()
+        self._reserved = False
+        self._closed = False
+        self._interrupted = False
+        self._engine_start: dict[str, Any] | None = None
+        self._context_hint: Callable[[State, int], str] | None = None
+        self._on_finish: Callable[..., None] | None = None
 
     @property
-    def capacidades(self) -> Capacidades:  # type: ignore[override]
+    def capabilities(self) -> Capabilities:  # type: ignore[override]
         """Capabilities of the engine."""
-        return self._motor.capacidades
+        return self._engine.capabilities
 
-    def definir_dica_contexto(self, dica: Callable[[Estado, int], str] | None) -> None:
+    def set_context_hint(self, hint: Callable[[State, int], str] | None) -> None:
         """Set the function that explains a context refusal.
 
-        @param dica `(state, tokens needed) -> English text`, or None.
+        @param hint `(state, tokens needed) -> English text`, or None.
         """
-        self._dica_contexto = dica
+        self._context_hint = hint
 
-    def definir_ao_concluir(self, ao_concluir: Callable[..., None] | None) -> None:
+    def set_on_finish(self, on_finish: Callable[..., None] | None) -> None:
         """Set the function told about each finished request.
 
-        @param ao_concluir `AmostradorVazao.registrar_conclusao`, or None.
+        @param on_finish `ThroughputSampler.record_finish`, or None.
         """
-        self._ao_concluir = ao_concluir
+        self._on_finish = on_finish
 
     # Engine start.
 
-    def iniciar_motor(self) -> dict[str, Any]:
+    def start_engine(self) -> dict[str, Any]:
         """Start the engine session taking one turn in the queue, so requests that arrive meanwhile wait behind it.
 
-        @return Result of `Motor.iniciar_motor`; `switch_in_progress` when the queue is reserved; `failed` with the
+        @return Result of `Engine.start_engine`; `switch_in_progress` when the queue is reserved; `failed` with the
                 message when the engine raises.
-        @llmdoc The phase is published in `estado()["partida_motor"]`, `starting` included.
+        @llmdoc The phase is published in `state()["engine_start"]`, `starting` included.
         """
-        self._partida = {"fase": "starting", "instante": time.time()}
+        self._engine_start = {"phase": "starting", "timestamp": time.time()}
         try:
-            lugar = self._tomar_lugar()
-        except ErroTrocaModeloEmAndamento as erro:
-            resultado = {"fase": "switch_in_progress", "motivo": str(erro)}
+            place = self._take_place()
+        except ModelSwitchInProgress as error:
+            result = {"phase": "switch_in_progress", "reason": str(error)}
         else:
             try:
-                resultado = (dict(self._motor.iniciar_motor()) if self._esperar(lugar)
-                             else {"fase": "failed", "erro": MENSAGEM_ENCERRANDO})
-            except Exception as erro:
+                result = (dict(self._engine.start_engine()) if self._wait(place)
+                          else {"phase": "failed", "error": STOPPING_MESSAGE})
+            except Exception as error:
                 traceback.print_exc(file=sys.stderr)
-                resultado = {"fase": "failed", "erro": f"{type(erro).__name__}: {erro}"}
+                result = {"phase": "failed", "error": f"{type(error).__name__}: {error}"}
             finally:
-                self._deixar(lugar)
-        self._partida = dict(resultado, instante=time.time())
-        return resultado
+                self._leave(place)
+        self._engine_start = dict(result, timestamp=time.time())
+        return result
 
-    def desligar(self) -> None:
+    def shut_down(self) -> None:
         """Release the engine."""
-        self._motor.desligar()
+        self._engine.shut_down()
 
     # Model switch and stop.
 
-    def reservar_troca(self) -> bool:
+    def reserve_switch(self) -> bool:
         """Block new generations, atomically, when the queue is idle.
 
         @return True when reserved; False when a request is running or waiting, or the queue is already reserved.
         """
-        with self._condicao:
-            if self._em_curso > 0 or self._espera or self._reservada:
+        with self._condition:
+            if self._running > 0 or self._waiting or self._reserved:
                 return False
-            self._reservada = True
+            self._reserved = True
             return True
 
-    def liberar_troca(self) -> None:
+    def release_switch(self) -> None:
         """Accept generations again."""
-        with self._condicao:
-            self._reservada = False
+        with self._condition:
+            self._reserved = False
 
-    def fechar_entrada(self) -> None:
+    def close_entry(self) -> None:
         """Refuse new generations for good, because the server is stopping. The accepted ones go on."""
-        with self._condicao:
-            self._fechada = True
+        with self._condition:
+            self._closed = True
 
-    def interromper(self) -> None:
+    def interrupt(self) -> None:
         """End the accepted generations: the waiting ones now, the running ones at their next event."""
-        with self._condicao:
-            self._fechada = self._interrompida = True
-            self._condicao.notify_all()
+        with self._condition:
+            self._closed = self._interrupted = True
+            self._condition.notify_all()
 
     # Places.
 
-    def _publicar_fila(self) -> None:
+    def _publish_queue(self) -> None:
         """Publish the number of waiting requests. A registry failure goes to stderr and never stops the queue."""
         try:
-            self._registro.publicar("fila", float(len(self._espera)))
+            self._registry.publish("queue", float(len(self._waiting)))
         except Exception:
             traceback.print_exc(file=sys.stderr)
 
-    def _conferir_entrada(self) -> None:
+    def _check_entry(self) -> None:
         """Refuse a new generation when the queue is closed or reserved. Called with the condition held.
 
-        @throws ErroServidorEncerrando The server is stopping. ErroTrocaModeloEmAndamento A switch is being started.
+        @throws ServerStopping The server is stopping. ModelSwitchInProgress A switch is being started.
         """
-        if self._fechada:
-            raise ErroServidorEncerrando(MENSAGEM_ENCERRANDO)
-        if self._reservada:
-            raise ErroTrocaModeloEmAndamento(MENSAGEM_TROCA)
+        if self._closed:
+            raise ServerStopping(STOPPING_MESSAGE)
+        if self._reserved:
+            raise ModelSwitchInProgress(SWITCH_MESSAGE)
 
-    def _tomar_lugar(self) -> _Lugar:
+    def _take_place(self) -> _Place:
         """Take a slot, or a place at the end of the queue, without waiting.
 
-        @return Place, to give back with `_deixar`.
-        @throws ErroServidorEncerrando or ErroTrocaModeloEmAndamento, as in `_conferir_entrada`.
+        @return Place, to give back with `_leave`.
+        @throws ServerStopping or ModelSwitchInProgress, as in `_check_entry`.
         """
-        with self._condicao:
-            self._conferir_entrada()
-            lugar = _Lugar()
-            if self._em_curso < self.vagas and not self._espera:
-                lugar.admitido = True
-                self._em_curso += 1
+        with self._condition:
+            self._check_entry()
+            place = _Place()
+            if self._running < self.slots and not self._waiting:
+                place.admitted = True
+                self._running += 1
             else:
-                lugar.esperou = True
-                self._espera.append(lugar)
-                self._publicar_fila()
-            return lugar
+                place.waited = True
+                self._waiting.append(place)
+                self._publish_queue()
+            return place
 
-    def _esperar(self, lugar: _Lugar, desistiu: Callable[[], bool] | None = None) -> bool:
+    def _wait(self, place: _Place, gave_up: Callable[[], bool] | None = None) -> bool:
         """Wait for the slot of a place.
 
-        @param lugar Place taken with `_tomar_lugar`.
-        @param desistiu Says whether the client has left; None when someone else calls `_cancelar`.
+        @param place Place taken with `_take_place`.
+        @param gave_up Says whether the client has left; None when someone else calls `_cancel`.
         @return True with the slot; False when the wait was cancelled, the client left or the server is stopping.
-        @llmdoc `desistiu` runs without the lock. It is asked once more when the slot arrives, so a client that has just
+        @llmdoc `gave_up` runs without the lock. It is asked once more when the slot arrives, so a client that has just
                 left does not reach the engine.
         """
-        intervalo = None if desistiu is None else INTERVALO_CONFERENCIA_CLIENTE_S
+        interval = None if gave_up is None else CLIENT_CHECK_INTERVAL_S
         while True:
-            with self._condicao:
-                pronto = self._condicao.wait_for(
-                    lambda: lugar.admitido or lugar.cancelado or self._interrompida, timeout=intervalo)
-            if pronto:
+            with self._condition:
+                ready = self._condition.wait_for(
+                    lambda: place.admitted or place.cancelled or self._interrupted, timeout=interval)
+            if ready:
                 break
-            if desistiu():
-                self._cancelar(lugar)
-        if lugar.admitido and lugar.esperou and desistiu is not None and desistiu():
-            lugar.cancelado = True
-        with self._condicao:
-            return lugar.admitido and not lugar.cancelado and not self._interrompida
+            if gave_up():
+                self._cancel(place)
+        if place.admitted and place.waited and gave_up is not None and gave_up():
+            place.cancelled = True
+        with self._condition:
+            return place.admitted and not place.cancelled and not self._interrupted
 
-    def _cancelar(self, lugar: _Lugar) -> None:
+    def _cancel(self, place: _Place) -> None:
         """Take a waiting place out of the queue and wake its thread. A place with a slot is left alone.
 
-        @param lugar Place taken with `_tomar_lugar`.
+        @param place Place taken with `_take_place`.
         """
-        with self._condicao:
-            if lugar in self._espera:
-                lugar.cancelado = True
-                self._espera.remove(lugar)
-                self._publicar_fila()
-                self._condicao.notify_all()
+        with self._condition:
+            if place in self._waiting:
+                place.cancelled = True
+                self._waiting.remove(place)
+                self._publish_queue()
+                self._condition.notify_all()
 
-    def _deixar(self, lugar: _Lugar) -> None:
+    def _leave(self, place: _Place) -> None:
         """Give a place back, passing its slot to the next in line. Safe to call twice.
 
-        @param lugar Place taken with `_tomar_lugar`.
+        @param place Place taken with `_take_place`.
         """
-        with self._condicao:
-            if lugar.devolvido:
+        with self._condition:
+            if place.returned:
                 return
-            lugar.devolvido = True
-            if lugar.admitido:
-                self._em_curso -= 1
-            elif lugar in self._espera:
-                self._espera.remove(lugar)
-                self._publicar_fila()
-            chamados = 0
-            while self._espera and self._em_curso < self.vagas and not self._interrompida:
-                self._espera.popleft().admitido = True
-                self._em_curso += 1
-                chamados += 1
-            if chamados:
-                self._publicar_fila()
-                self._condicao.notify_all()
+            place.returned = True
+            if place.admitted:
+                self._running -= 1
+            elif place in self._waiting:
+                self._waiting.remove(place)
+                self._publish_queue()
+            called = 0
+            while self._waiting and self._running < self.slots and not self._interrupted:
+                self._waiting.popleft().admitted = True
+                self._running += 1
+                called += 1
+            if called:
+                self._publish_queue()
+                self._condition.notify_all()
 
     # Requests.
 
-    def _explicar_recusa(self, mensagem: str, tokens: Any) -> str:
+    def _explain_refusal(self, message: str, tokens: Any) -> str:
         """Add the hint of the switch controller to a context refusal.
 
-        @param mensagem Message of the engine.
+        @param message Message of the engine.
         @param tokens Context the request needs, or None.
         @return Message with the hint, or the original one. A hint that fails goes to stderr.
         """
-        if self._dica_contexto is None or _inteiro(tokens) is None:
-            return mensagem
+        if self._context_hint is None or _integer(tokens) is None:
+            return message
         try:
-            dica = self._dica_contexto(self.estado(), tokens)
+            hint = self._context_hint(self.state(), tokens)
         except Exception:
             traceback.print_exc(file=sys.stderr)
-            return mensagem
-        return f"{mensagem}. {dica}" if dica else mensagem
+            return message
+        return f"{message}. {hint}" if hint else message
 
-    def conferir_pedido(self, pedido: Pedido) -> None:
+    def check_request(self, request: Request) -> None:
         """Check a request in the engine without waiting for a turn, recording a refusal.
 
-        @param pedido Request.
-        @throws ErroTrocaModeloEmAndamento The queue is reserved or closed. PedidoInvalido and ValueError come from the
+        @param request Request.
+        @throws ModelSwitchInProgress The queue is reserved or closed. InvalidRequest and ValueError come from the
                 engine.
         """
         try:
-            with self._condicao:
-                self._conferir_entrada()
-            self._motor.conferir_pedido(pedido)
-        except ErroTrocaModeloEmAndamento:
-            self._registrar_linha(STATUS_TROCA_MODELO, "erro", _resumo_vazio(pedido), {}, 0, time.time())
+            with self._condition:
+                self._check_entry()
+            self._engine.check_request(request)
+        except ModelSwitchInProgress:
+            self._record_row(STATUS_MODEL_SWITCH, "error", _empty_summary(request), {}, 0, time.time())
             raise
-        except ValueError as recusa:
-            self._registrar_linha(STATUS_PEDIDO_INVALIDO, "erro", _resumo_vazio(pedido), {}, 0, time.time())
-            if not isinstance(recusa, PedidoInvalido) or recusa.recusa != RECUSA_CONTEXTO_EXCEDIDO:
+        except ValueError as refusal:
+            self._record_row(STATUS_INVALID_REQUEST, "error", _empty_summary(request), {}, 0, time.time())
+            if not isinstance(refusal, InvalidRequest) or refusal.refusal != REFUSAL_CONTEXT_EXCEEDED:
                 raise
-            raise PedidoInvalido(recusa.recusa, self._explicar_recusa(str(recusa), recusa.tokens_necessarios),
-                                 recusa.tokens_necessarios) from recusa
+            raise InvalidRequest(refusal.refusal, self._explain_refusal(str(refusal), refusal.tokens_needed),
+                                 refusal.tokens_needed) from refusal
 
-    def contar_tokens(self, pedido: Pedido) -> int:
+    def count_tokens(self, request: Request) -> int:
         """Count the prompt tokens without waiting for a turn."""
-        return self._motor.contar_tokens(pedido)
+        return self._engine.count_tokens(request)
 
-    def padroes_amostragem(self, raciocinio: bool) -> dict[str, float | int]:
+    def sampling_defaults(self, thinking: bool) -> dict[str, float | int]:
         """Return the sampling defaults of the engine."""
-        return self._motor.padroes_amostragem(raciocinio)
+        return self._engine.sampling_defaults(thinking)
 
-    def preparar_midia(self, midia: Midia, orcamento: OrcamentoMidia) -> object:
+    def prepare_media(self, media_item: Media, budget: MediaBudget) -> object:
         """Prepare a media item in the engine."""
-        return self._motor.preparar_midia(midia, orcamento)
+        return self._engine.prepare_media(media_item, budget)
 
-    def admitir(self, pedido: Pedido, desistiu: Callable[[], bool] | None = None) -> GeracaoAdmitida:
+    def admit(self, request: Request, gave_up: Callable[[], bool] | None = None) -> AdmittedGeneration:
         """Take the place of a request now, so a refusal comes before the HTTP response is opened.
 
-        @param pedido Checked request.
-        @param desistiu As in `_esperar`.
+        @param request Checked request.
+        @param gave_up As in `_wait`.
         @return Events of the generation, to be closed by the caller.
-        @throws ErroTrocaModeloEmAndamento The queue is reserved or closed.
+        @throws ModelSwitchInProgress The queue is reserved or closed.
         """
         try:
-            lugar = self._tomar_lugar()
-        except ErroTrocaModeloEmAndamento:
-            self._registrar_linha(STATUS_TROCA_MODELO, "erro", _resumo_vazio(pedido), {}, 0, time.time())
+            place = self._take_place()
+        except ModelSwitchInProgress:
+            self._record_row(STATUS_MODEL_SWITCH, "error", _empty_summary(request), {}, 0, time.time())
             raise
-        return GeracaoAdmitida(self, lugar, self._gerar_no_lugar(pedido, lugar, desistiu))
+        return AdmittedGeneration(self, place, self._generate_in_place(request, place, gave_up))
 
-    def gerar(self, pedido: Pedido) -> Iterator[Evento]:
+    def generate(self, request: Request) -> Iterator[Event]:
         """Generate the events of a request when it gets a slot.
 
-        @param pedido Request.
+        @param request Request.
         @return Events of the engine; a context refusal gets the hint added to its message.
-        @llmdoc With the queue reserved or closed, the only event is an `erro` with `troca_modelo` true (503).
+        @llmdoc With the queue reserved or closed, the only event is an `error` with `model_switch` true (503).
         """
         try:
-            geracao = self.admitir(pedido)
-        except ErroTrocaModeloEmAndamento as erro:
-            yield self._evento_bloqueio(erro)
+            generation = self.admit(request)
+        except ModelSwitchInProgress as error:
+            yield self._blocked_event(error)
             return
         try:
-            yield from geracao
+            yield from generation
         finally:
-            geracao.close()
+            generation.close()
 
     @staticmethod
-    def _evento_bloqueio(erro: ErroTrocaModeloEmAndamento) -> Evento:
-        """Build the `erro` event of a generation blocked by a switch or by the stop of the server."""
-        return {"tipo": "erro", "mensagem": str(erro), "troca_modelo": True,
-                "encerrando": isinstance(erro, ErroServidorEncerrando)}
+    def _blocked_event(error: ModelSwitchInProgress) -> Event:
+        """Build the `error` event of a generation blocked by a switch or by the stop of the server."""
+        return {"type": "error", "message": str(error), "model_switch": True,
+                "closing": isinstance(error, ServerStopping)}
 
-    def _gerar_no_lugar(self, pedido: Pedido, lugar: _Lugar, desistiu: Callable[[], bool] | None) -> Iterator[Evento]:
+    def _generate_in_place(self, request: Request, place: _Place, gave_up: Callable[[], bool] | None) -> Iterator[Event]:
         """Wait for the slot of a place and run the engine.
 
-        @param pedido Request.
-        @param lugar Place already taken; given back at the end.
-        @param desistiu As in `_esperar`.
-        @return Events of the engine. A generation cut by the stop of the server ends with an `erro` event.
+        @param request Request.
+        @param place Place already taken; given back at the end.
+        @param gave_up As in `_wait`.
+        @return Events of the engine. A generation cut by the stop of the server ends with an `error` event.
         """
-        resumo = _resumo_vazio(pedido)
-        inicio = time.time()
-        fechado = False
-        gerador = None
+        summary = _empty_summary(request)
+        start_time = time.time()
+        closed = False
+        generator = None
         try:
-            if not self._esperar(lugar, desistiu):
-                self._registrar_linha(STATUS_CANCELADA, "cancelada", resumo, {}, 0, inicio)
-                fechado = True
-                if not lugar.cancelado:
-                    yield self._evento_bloqueio(ErroServidorEncerrando(MENSAGEM_ENCERRANDO))
+            if not self._wait(place, gave_up):
+                self._record_row(CANCELLED_STATUS, "cancelled", summary, {}, 0, start_time)
+                closed = True
+                if not place.cancelled:
+                    yield self._blocked_event(ServerStopping(STOPPING_MESSAGE))
                 return
-            inicio = time.time()
-            gerador = self._motor.gerar(pedido)
-            for evento in gerador:
-                tipo = evento.get("tipo")
-                if self._interrompida and tipo not in ("fim", "erro"):
-                    self._registrar_linha(STATUS_CANCELADA, "cancelada", resumo, {}, 0, inicio)
-                    fechado = True
-                    yield self._evento_bloqueio(ErroServidorEncerrando(MENSAGEM_ENCERRANDO))
+            start_time = time.time()
+            generator = self._engine.generate(request)
+            for event in generator:
+                kind = event.get("type")
+                if self._interrupted and kind not in ("end", "error"):
+                    self._record_row(CANCELLED_STATUS, "cancelled", summary, {}, 0, start_time)
+                    closed = True
+                    yield self._blocked_event(ServerStopping(STOPPING_MESSAGE))
                     return
-                if tipo == "inicio":
-                    resumo["tokens_prompt"] = evento.get("tokens_prompt", 0)
-                    resumo["tokens_reaproveitados"] = evento.get("tokens_reaproveitados", 0)
-                elif tipo == "fim":
-                    self._concluir(resumo, evento, inicio)
-                    fechado = True
-                elif tipo == "erro":
-                    if evento.get("recusa") == RECUSA_CONTEXTO_EXCEDIDO:
-                        evento = dict(evento, mensagem=self._explicar_recusa(evento.get("mensagem", ""),
-                                                                             evento.get("tokens_necessarios")))
-                    status = STATUS_PEDIDO_INVALIDO if evento.get("pedido_invalido") is True else STATUS_ERRO
-                    self._registrar_linha(status, "erro", resumo, {}, 0, inicio)
-                    fechado = True
-                yield evento
+                if kind == "start":
+                    summary["prompt_tokens"] = event.get("prompt_tokens", 0)
+                    summary["reused_tokens"] = event.get("reused_tokens", 0)
+                elif kind == "end":
+                    self._finish(summary, event, start_time)
+                    closed = True
+                elif kind == "error":
+                    if event.get("refusal") == REFUSAL_CONTEXT_EXCEEDED:
+                        event = dict(event, message=self._explain_refusal(event.get("message", ""),
+                                                                          event.get("tokens_needed")))
+                    status = STATUS_INVALID_REQUEST if event.get("invalid_request") is True else STATUS_ERROR
+                    self._record_row(status, "error", summary, {}, 0, start_time)
+                    closed = True
+                yield event
         except GeneratorExit:
-            if not fechado:
-                self._registrar_linha(STATUS_CANCELADA, "cancelada", resumo, {}, 0, inicio)
+            if not closed:
+                self._record_row(CANCELLED_STATUS, "cancelled", summary, {}, 0, start_time)
             raise
         except Exception:
-            if not fechado:
-                self._registrar_linha(STATUS_ERRO, "erro", resumo, {}, 0, inicio)
+            if not closed:
+                self._record_row(STATUS_ERROR, "error", summary, {}, 0, start_time)
             raise
         finally:
             try:
-                fechar = getattr(gerador, "close", None)
-                if fechar is not None:
-                    fechar()
+                close = getattr(generator, "close", None)
+                if close is not None:
+                    close()
             finally:
-                self._deixar(lugar)
+                self._leave(place)
 
-    def _concluir(self, resumo: dict[str, Any], evento: Evento, inicio: float) -> None:
-        """Publish the metrics of a `fim` event and record the request.
+    def _finish(self, summary: dict[str, Any], event: Event, start_time: float) -> None:
+        """Publish the metrics of an `end` event and record the request.
 
-        @param resumo Summary of the request.
-        @param evento `fim` event.
-        @param inicio Instant (epoch) the request got its slot.
+        @param summary Summary of the request.
+        @param event `end` event.
+        @param start_time Instant (epoch) the request got its slot.
         @llmdoc Only numbers that are present are published: a missing metric never becomes zero. The reused tokens of
-                the line are the effective ones when the engine reports them, since `inicio` only has the estimate.
+                the line are the effective ones when the engine reports them, since `start` only has the estimate.
                 A registry failure goes to stderr and does not break the answer.
         """
-        metricas = dict(evento.get("metricas") or {})
-        detalhe = evento.get("motor_real") or {}
-        prompt, reaproveitados = tokens_do_prompt(resumo["tokens_prompt"], resumo["tokens_reaproveitados"], evento)
-        resumo = dict(resumo, tokens_prompt=prompt, tokens_reaproveitados=reaproveitados)
-        for nome in ("preparo_ms", "ttft_com_preparo_ms"):
-            if detalhe.get(nome) is not None:
-                metricas[nome] = detalhe[nome]
-        lote = evento.get("lote") or {}
-        extras = {nome: lote[nome] for nome in ("vaga", "espera_entrada_ms") if lote.get(nome) is not None}
-        if evento.get("diagnostico_ferramentas"):
-            extras["diagnostico_ferramentas"] = evento["diagnostico_ferramentas"]
-        if detalhe.get("preaquecimento_engram") is not None:
-            extras["preaquecimento_engram"] = detalhe["preaquecimento_engram"]
-        agora = time.time()
-        for nome, valor in metricas.items():
-            if isinstance(valor, (int, float)) and not isinstance(valor, bool):
+        metrics = dict(event.get("metrics") or {})
+        detail = event.get("real_engine") or {}
+        prompt, reused = resolve_prompt_tokens(summary["prompt_tokens"], summary["reused_tokens"], event)
+        summary = dict(summary, prompt_tokens=prompt, reused_tokens=reused)
+        for name in ("setup_ms", "ttft_with_setup_ms"):
+            if detail.get(name) is not None:
+                metrics[name] = detail[name]
+        batch = event.get("batch") or {}
+        extras = {name: batch[name] for name in ("slot", "entry_wait_ms") if batch.get(name) is not None}
+        if event.get("tool_diagnostics"):
+            extras["tool_diagnostics"] = event["tool_diagnostics"]
+        if detail.get("engram_prewarm") is not None:
+            extras["engram_prewarm"] = detail["engram_prewarm"]
+        now = time.time()
+        for name, value in metrics.items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
                 try:
-                    self._registro.publicar(nome, float(valor), agora)
+                    self._registry.publish(name, float(value), now)
                 except Exception:
                     traceback.print_exc(file=sys.stderr)
-        self._registrar_linha(STATUS_OK, evento.get("motivo", "fim_turno"), resumo, metricas,
-                              evento.get("tokens_saida", 0), inicio, extras)
-        if self._ao_concluir is None:
+        self._record_row(STATUS_OK, event.get("reason", "end_turn"), summary, metrics,
+                         event.get("output_tokens", 0), start_time, extras)
+        if self._on_finish is None:
             return
-        prompt, reaproveitados = _inteiro(resumo["tokens_prompt"]), _inteiro(resumo["tokens_reaproveitados"])
-        calculados = max(0, prompt - reaproveitados) if prompt is not None and reaproveitados is not None else None
+        prompt, reused = _integer(summary["prompt_tokens"]), _integer(summary["reused_tokens"])
+        computed = max(0, prompt - reused) if prompt is not None and reused is not None else None
         try:
-            self._ao_concluir(resumo["id"], vaga=lote.get("vaga"), inicio=inicio, fim=agora, prefill_tokens=calculados,
-                              decode_tokens=evento.get("tokens_saida"), prefill_tok_s=metricas.get("prefill_tok_s"),
-                              decode_tok_s=metricas.get("decode_tok_s"))
+            self._on_finish(summary["id"], slot=batch.get("slot"), start_time=start_time, end=now, prefill_tokens=computed,
+                            decode_tokens=event.get("output_tokens"), prefill_tok_s=metrics.get("prefill_tok_s"),
+                            decode_tok_s=metrics.get("decode_tok_s"))
         except Exception:
             traceback.print_exc(file=sys.stderr)
 
-    def _registrar_linha(self, status: int, motivo: str, resumo: dict[str, Any], metricas: dict[str, Any], saida: int,
-                         inicio: float, extras: dict[str, Any] | None = None) -> None:
+    def _record_row(self, status: int, reason: str, summary: dict[str, Any], metrics: dict[str, Any], output: int,
+                    start_time: float, extras: dict[str, Any] | None = None) -> None:
         """Write the registry line of a request.
 
         @param status HTTP-like status.
-        @param motivo End reason, `erro` or `cancelada`.
-        @param resumo Summary of the request.
-        @param metricas Metrics of the `fim` event; empty otherwise.
-        @param saida Generated tokens.
-        @param inicio Instant (epoch) the request got its slot.
+        @param reason End reason, `error` or `cancelled`.
+        @param summary Summary of the request.
+        @param metrics Metrics of the `end` event; empty otherwise.
+        @param output Generated tokens.
+        @param start_time Instant (epoch) the request got its slot.
         @param extras Extra fields of the line, or None.
-        @llmdoc Without `duracao_ms` from the engine, the wall time measured here is used.
+        @llmdoc Without `duration_ms` from the engine, the wall time measured here is used.
         """
-        duracao = metricas.get("duracao_ms")
-        if duracao is None:
-            duracao = (time.time() - inicio) * 1000.0
+        duration = metrics.get("duration_ms")
+        if duration is None:
+            duration = (time.time() - start_time) * 1000.0
         try:
-            self._registro.registrar_requisicao({
-                "hora": inicio, "status": status, "prompt": resumo["tokens_prompt"],
-                "reaproveitado": resumo["tokens_reaproveitados"], "saida": saida,
-                "tok_s": metricas.get("decode_tok_s"), "duracao_ms": duracao, "ttft_ms": metricas.get("ttft_ms"),
-                "mtp_aceitacao": metricas.get("mtp_aceitacao"),
-                **{nome: metricas[nome] for nome in METRICAS_OPCIONAIS_LINHA if metricas.get(nome) is not None},
-                **resumo["amostragem"], **(extras or {}), "id": resumo["id"], "motivo": motivo,
+            self._registry.record_request({
+                "time": start_time, "status": status, "prompt": summary["prompt_tokens"],
+                "reused": summary["reused_tokens"], "output": output,
+                "tok_s": metrics.get("decode_tok_s"), "duration_ms": duration, "ttft_ms": metrics.get("ttft_ms"),
+                "mtp_acceptance": metrics.get("mtp_acceptance"),
+                **{name: metrics[name] for name in OPTIONAL_ROW_METRICS if metrics.get(name) is not None},
+                **summary["sampling"], **(extras or {}), "id": summary["id"], "reason": reason,
             })
         except Exception:
             traceback.print_exc(file=sys.stderr)
 
     # State.
 
-    def estado(self) -> Estado:
+    def state(self) -> State:
         """Return the engine state with the queue.
 
-        @return State with `fila`, `em_curso`, `vagas` and `partida_motor`, and the model fields always filled.
+        @return State with `queue`, `in_flight`, `slots` and `engine_start`, and the model fields always filled.
         """
-        estado = dict(self._motor.estado())
-        with self._condicao:
-            estado["fila"] = len(self._espera)
-            estado["em_curso"] = self._em_curso
-        estado["partida_motor"] = dict(self._partida) if self._partida is not None else None
-        return self._completar_modelo(estado)
+        state = dict(self._engine.state())
+        with self._condition:
+            state["queue"] = len(self._waiting)
+            state["in_flight"] = self._running
+        state["engine_start"] = dict(self._engine_start) if self._engine_start is not None else None
+        return self._fill_model(state)
 
-    def metadados_modelo(self) -> Estado:
-        """Return the model fields of `estado()`, without building the whole state."""
-        return self._completar_modelo(dict(self._motor.metadados_modelo()))
+    def model_metadata(self) -> State:
+        """Return the model fields of `state()`, without building the whole state."""
+        return self._fill_model(dict(self._engine.model_metadata()))
 
-    def _completar_modelo(self, estado: Estado) -> Estado:
-        """Fill `vagas`, `contexto_max`, `modelo_nome` and `modelo_ativo` when the engine left them out.
+    def _fill_model(self, state: State) -> State:
+        """Fill `slots`, `max_context`, `model_name` and `active_model` when the engine left them out.
 
-        @param estado Copy of the engine state; changed in place.
+        @param state Copy of the engine state; changed in place.
         @return The same dictionary.
         """
-        estado["vagas"] = self.vagas
-        if estado.get("contexto_max") is None:
-            estado["contexto_max"] = self.capacidades.contexto_max
-        ativo = estado.get("modelo_ativo")
-        ativo = dict(ativo) if isinstance(ativo, dict) else {}
-        estado["modelo"] = estado.get("modelo") or ativo.get("id")
-        estado["modelo_nome"] = estado.get("modelo_nome") or ativo.get("nome") or estado["modelo"]
-        for chave, valor in (("id", estado["modelo"]), ("nome", estado["modelo_nome"]), ("vagas", self.vagas),
-                             ("contexto_max", estado["contexto_max"])):
-            if ativo.get(chave) is None:
-                ativo[chave] = valor
-        estado["modelo_ativo"] = ativo
-        return estado
+        state["slots"] = self.slots
+        if state.get("max_context") is None:
+            state["max_context"] = self.capabilities.max_context
+        active = state.get("active_model")
+        active = dict(active) if isinstance(active, dict) else {}
+        state["model"] = state.get("model") or active.get("id")
+        state["model_name"] = state.get("model_name") or active.get("name") or state["model"]
+        for key, value in (("id", state["model"]), ("name", state["model_name"]), ("slots", self.slots),
+                           ("max_context", state["max_context"])):
+            if active.get(key) is None:
+                active[key] = value
+        state["active_model"] = active
+        return state

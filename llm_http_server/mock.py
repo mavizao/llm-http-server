@@ -1,24 +1,24 @@
 """Simulated engine, to develop, demonstrate and test the server without a GPU.
 
 Responsibilities:
-- Implement `Motor` with realistic timing: prefill at `taxa_prefill` tok/s with progress events, and decode at
-  `taxa_decode` tok/s with a variation per token.
-- Generate deterministic text from the seed and the prompt, or exactly `resposta_fixa` (3 characters per token), which
+- Implement `Engine` with realistic timing: prefill at `prefill_rate` tok/s with progress events, and decode at
+  `decode_rate` tok/s with a variation per token.
+- Generate deterministic text from the seed and the prompt, or exactly `fixed_answer` (3 characters per token), which
   lets a test emit `<tool_call>` or `</think>` split between events.
-- Run up to `capacidades.vagas` generations at the same time. With more than one slot, `estado()` publishes `sequencias`.
+- Run up to `capabilities.slots` generations at the same time. With more than one slot, `state()` publishes `sequences`.
 - Keep a prefix cache per slot: the beginning shared with the last context of the slot (prompt and answer) becomes
-  `tokens_reaproveitados` and costs no prefill.
-- Read the media types declared in `capacidades.midias`, each item counting a fixed number of tokens.
-- Interpret thinking and tool calls through `tools.interpretar_eventos`, like a real engine.
+  `reused_tokens` and costs no prefill.
+- Read the media types declared in `capabilities.media`, each item counting a fixed number of tokens.
+- Interpret thinking and tool calls through `tools.parse_events`, like a real engine.
 - Fail on purpose in a chosen phase, to test the failure path.
 
-Time: every duration is computed in simulated time and the engine really sleeps `duration × escala_tempo`. With 1.0 the
+Time: every duration is computed in simulated time and the engine really sleeps `duration × time_scale`. With 1.0 the
 wall clock follows the metrics; with 0.0 the generation is instantaneous and the metrics stay the same.
 
 Tokens: about 4 characters per token over the serialized prompt. It is an approximation, not a tokenizer.
 
 @package llm_http_server.mock
-@llmdoc Reference implementation of `contract.Motor`; the core and the translators are tested against it.
+@llmdoc Reference implementation of `contract.Engine`; the core and the translators are tested against it.
 """
 
 from __future__ import annotations
@@ -32,18 +32,18 @@ import time
 from dataclasses import dataclass
 from typing import Any, Iterator
 
-from .contract import (FASES, PAPEIS, Capacidades, Estado, Evento, Midia, Motor, OrcamentoMidia, Pedido, PedidoInvalido,
-                       orcamento_saida, raciocinio_ativo, recusa_midia)
-from .tools import PreparoFerramentas, interpretar_eventos, preparar_ferramentas, validar_historico
+from .contract import (PHASES, ROLES, Capabilities, State, Event, Media, Engine, MediaBudget, Request, InvalidRequest,
+                       output_budget, thinking_active, media_refusal)
+from .tools import PreparedTools, parse_events, prepare_tools, validate_history
 
-CAPACIDADES_PADRAO = Capacidades(vagas=1, contexto_max=131072)
-MODELO_SIMULADO = "simulated-model"
-CARACTERES_POR_TOKEN = 4
-CARACTERES_POR_PEDACO_FIXO = 3
-TOKENS_POR_MIDIA = 256
-FASES_ERRO = ("inicio",) + FASES
+DEFAULT_CAPABILITIES = Capabilities(slots=1, max_context=131072)
+SIMULATED_MODEL = "simulated-model"
+CHARS_PER_TOKEN = 4
+CHARS_PER_FIXED_CHUNK = 3
+TOKENS_PER_MEDIA = 256
+ERROR_PHASES = ("start",) + PHASES
 
-FRASES_EXEMPLO = (
+SAMPLE_SENTENCES = (
     "Sure, I can help with that.",
     "Let's take it step by step to make the explanation clearer.",
     "The first step is to understand what the result should look like.",
@@ -64,522 +64,522 @@ FRASES_EXEMPLO = (
 
 
 @dataclass(frozen=True)
-class MidiaSimulada:
+class SimulatedMedia:
     """Media item as the simulated engine wants it inside the message parts.
 
-    @llmdoc `resumo` is the SHA-256 of the data: two different items never share a prompt prefix.
+    @llmdoc `summary` is the SHA-256 of the data: two different items never share a prompt prefix.
     """
 
-    tipo: str
-    resumo: str
+    kind: str
+    summary: str
     tokens: int
 
 
-def _texto_do_conteudo(conteudo: str | list[dict]) -> str:
+def _content_text(content: str | list[dict]) -> str:
     """Serialize the content of a message.
 
-    @param conteudo Text or the list of parts.
+    @param content Text or the list of parts.
     @return Text in which each media item takes exactly the characters of its tokens, so the count and the prefix cache
             treat text and media alike.
     """
-    if isinstance(conteudo, str):
-        return conteudo
-    partes = []
-    for parte in conteudo:
-        if parte["tipo"] == "texto":
-            partes.append(parte["texto"])
+    if isinstance(content, str):
+        return content
+    parts = []
+    for part in content:
+        if part["type"] == "text":
+            parts.append(part["text"])
         else:
-            midia = parte["midia"]
-            tamanho = midia.tokens * CARACTERES_POR_TOKEN
-            partes.append((midia.resumo * math.ceil(tamanho / len(midia.resumo)))[:tamanho])
-    return "".join(partes)
+            media_item = part["media"]
+            size = media_item.tokens * CHARS_PER_TOKEN
+            parts.append((media_item.summary * math.ceil(size / len(media_item.summary)))[:size])
+    return "".join(parts)
 
 
-def serializar_prompt(mensagens: list[dict], sistema: str = "", ferramentas: list | None = None,
-                      prefixo: str = "") -> str:
+def serialize_prompt(messages: list[dict], system: str = "", tools: list | None = None,
+                     prefix: str = "") -> str:
     """Build the continuous text the simulated engine "tokenizes".
 
-    @param mensagens Contract messages.
-    @param sistema System text, or empty.
-    @param ferramentas `ferramentas` of the request, or None.
-    @param prefixo Forced beginning of the answer, or empty.
+    @param messages Contract messages.
+    @param system System text, or empty.
+    @param tools `tools` of the request, or None.
+    @param prefix Forced beginning of the answer, or empty.
     @return Prompt with role markers, the forced prefix at the end.
     @llmdoc The answer is appended in the same form as an assistant message, so the next turn of the conversation matches
             the prefix. Generation and counting share this function.
     """
-    partes = []
-    if ferramentas:
-        partes.append("<tools>" + "\n".join(json.dumps(f, ensure_ascii=False) for f in ferramentas) + "</tools>\n")
-    if sistema:
-        partes.append(f"<system>{sistema}\n")
-    for mensagem in mensagens:
-        chamadas = "".join(
-            "<tool_call>" + json.dumps({"name": c["nome"], "arguments": c["argumentos"]}, ensure_ascii=False)
-            + "</tool_call>" for c in mensagem.get("chamadas") or [])
-        partes.append(f"<{mensagem['papel']}>{_texto_do_conteudo(mensagem['conteudo'])}{chamadas}\n")
-    return "".join(partes) + prefixo
+    parts = []
+    if tools:
+        parts.append("<tools>" + "\n".join(json.dumps(f, ensure_ascii=False) for f in tools) + "</tools>\n")
+    if system:
+        parts.append(f"<system>{system}\n")
+    for message in messages:
+        calls = "".join(
+            "<tool_call>" + json.dumps({"name": c["name"], "arguments": c["arguments"]}, ensure_ascii=False)
+            + "</tool_call>" for c in message.get("tool_calls") or [])
+        parts.append(f"<{message['role']}>{_content_text(message['content'])}{calls}\n")
+    return "".join(parts) + prefix
 
 
-def tokens_de_texto(texto: str) -> int:
+def text_tokens(text: str) -> int:
     """Approximate the number of tokens of a text.
 
-    @param texto Any text.
-    @return Ceiling of len(texto) / 4.
+    @param text Any text.
+    @return Ceiling of len(text) / 4.
     """
-    return math.ceil(len(texto) / CARACTERES_POR_TOKEN)
+    return math.ceil(len(text) / CHARS_PER_TOKEN)
 
 
-def _prefixo_comum(a: str, b: str) -> int:
+def _common_prefix(a: str, b: str) -> int:
     """Measure the shared beginning of two texts.
 
     @param a First text.
     @param b Second text.
     @return Number of equal characters from the start.
     """
-    limite = min(len(a), len(b))
+    limit = min(len(a), len(b))
     i = 0
-    while i < limite and a[i] == b[i]:
+    while i < limit and a[i] == b[i]:
         i += 1
     return i
 
 
-class MotorSimulado(Motor):
+class SimulatedEngine(Engine):
     """Deterministic engine without a GPU, with realistic timing."""
 
     def __init__(
         self,
-        capacidades: Capacidades = CAPACIDADES_PADRAO,
-        taxa_prefill: float = 1500.0,
-        taxa_decode: float = 45.0,
-        variacao_decode: float = 0.15,
-        semente: int = 0,
-        escala_tempo: float = 1.0,
-        modelo: str = MODELO_SIMULADO,
-        mtp_aceitacao: float = 0.69,
-        tokens_resposta: tuple[int, int] = (40, 220),
-        tokens_midia: int = TOKENS_POR_MIDIA,
-        erro_fase: str | None = None,
-        erro_mensagem: str = "error injected into the simulated engine",
-        resposta_fixa: str | None = None,
+        capabilities: Capabilities = DEFAULT_CAPABILITIES,
+        prefill_rate: float = 1500.0,
+        decode_rate: float = 45.0,
+        decode_variation: float = 0.15,
+        seed: int = 0,
+        time_scale: float = 1.0,
+        model: str = SIMULATED_MODEL,
+        mtp_acceptance: float = 0.69,
+        answer_tokens: tuple[int, int] = (40, 220),
+        media_tokens: int = TOKENS_PER_MEDIA,
+        error_phase: str | None = None,
+        error_message: str = "error injected into the simulated engine",
+        fixed_answer: str | None = None,
     ) -> None:
         """Configure the simulated engine.
 
-        @param capacidades What the engine declares: slots, context, media types, parameters and default thinking.
-        @param taxa_prefill Prefill tok/s.
-        @param taxa_decode Average decode tok/s of each generation.
-        @param variacao_decode Random variation of the interval between tokens (0.15 = ±15%).
-        @param semente Seed of the text and of the variations.
-        @param escala_tempo Multiplier of the real sleep (1.0 = wall clock, 0.0 = instantaneous).
-        @param modelo Model id shown in `estado()`.
-        @param mtp_aceitacao Average draft acceptance shown in the metrics.
-        @param tokens_resposta Range (minimum, maximum) of the natural answer length, which defines `fim_turno`.
-        @param tokens_midia Tokens of each media item.
-        @param erro_fase When set (`inicio`, `lendo` or `gerando`), every request fails in that phase.
-        @param erro_mensagem Message of the injected error.
-        @param resposta_fixa When set, every answer is exactly this text. With an open thinking block it starts inside the
+        @param capabilities What the engine declares: slots, context, media types, parameters and default thinking.
+        @param prefill_rate Prefill tok/s.
+        @param decode_rate Average decode tok/s of each generation.
+        @param decode_variation Random variation of the interval between tokens (0.15 = ±15%).
+        @param seed Seed of the text and of the variations.
+        @param time_scale Multiplier of the real sleep (1.0 = wall clock, 0.0 = instantaneous).
+        @param model Model id shown in `state()`.
+        @param mtp_acceptance Average draft acceptance shown in the metrics.
+        @param answer_tokens Range (minimum, maximum) of the natural answer length, which defines `end_turn`.
+        @param media_tokens Tokens of each media item.
+        @param error_phase When set (`start`, `reading` or `generating`), every request fails in that phase.
+        @param error_message Message of the injected error.
+        @param fixed_answer When set, every answer is exactly this text. With an open thinking block it starts inside the
                thinking; with a forced call it continues the forced prefix.
         @throws ValueError Invalid configuration.
         """
-        if resposta_fixa is not None and (not isinstance(resposta_fixa, str) or not resposta_fixa):
-            raise ValueError("resposta_fixa must be a non-empty string")
-        if taxa_prefill <= 0 or taxa_decode <= 0:
-            raise ValueError("taxa_prefill and taxa_decode must be positive")
-        if escala_tempo < 0:
-            raise ValueError("escala_tempo cannot be negative")
-        if not 0 <= variacao_decode < 1:
-            raise ValueError("variacao_decode must be in [0, 1)")
-        if tokens_resposta[0] < 1 or tokens_resposta[1] < tokens_resposta[0]:
-            raise ValueError("tokens_resposta must be (minimum >= 1, maximum >= minimum)")
-        if tokens_midia < 1:
-            raise ValueError("tokens_midia must be >= 1")
-        self._validar_fase_erro(erro_fase)
-        self.capacidades = capacidades
-        self.taxa_prefill = float(taxa_prefill)
-        self.taxa_decode = float(taxa_decode)
-        self.variacao_decode = float(variacao_decode)
-        self.semente = semente
-        self.escala_tempo = float(escala_tempo)
-        self.modelo = modelo
-        self.mtp_aceitacao = float(mtp_aceitacao)
-        self.tokens_resposta = tokens_resposta
-        self.tokens_midia = tokens_midia
-        self.erro_fase = erro_fase
-        self.erro_mensagem = erro_mensagem
-        self.resposta_fixa = resposta_fixa
-        self._erro_unico: tuple[str, str] | None = None
-        self._trava = threading.Lock()
-        # Under `_trava`: running request of each slot (None = free), its cached text, and whether the last one failed.
-        self._sequencias: list[dict[str, Any] | None] = [None] * capacidades.vagas
-        self._caches = [""] * capacidades.vagas
-        self._ordem = 0
-        self._falhou = False
+        if fixed_answer is not None and (not isinstance(fixed_answer, str) or not fixed_answer):
+            raise ValueError("fixed_answer must be a non-empty string")
+        if prefill_rate <= 0 or decode_rate <= 0:
+            raise ValueError("prefill_rate and decode_rate must be positive")
+        if time_scale < 0:
+            raise ValueError("time_scale cannot be negative")
+        if not 0 <= decode_variation < 1:
+            raise ValueError("decode_variation must be in [0, 1)")
+        if answer_tokens[0] < 1 or answer_tokens[1] < answer_tokens[0]:
+            raise ValueError("answer_tokens must be (minimum >= 1, maximum >= minimum)")
+        if media_tokens < 1:
+            raise ValueError("media_tokens must be >= 1")
+        self._validate_error_phase(error_phase)
+        self.capabilities = capabilities
+        self.prefill_rate = float(prefill_rate)
+        self.decode_rate = float(decode_rate)
+        self.decode_variation = float(decode_variation)
+        self.seed = seed
+        self.time_scale = float(time_scale)
+        self.model = model
+        self.mtp_acceptance = float(mtp_acceptance)
+        self.answer_tokens = answer_tokens
+        self.media_tokens = media_tokens
+        self.error_phase = error_phase
+        self.error_message = error_message
+        self.fixed_answer = fixed_answer
+        self._one_time_error: tuple[str, str] | None = None
+        self._lock = threading.Lock()
+        # Under `_lock`: running request of each slot (None = free), its cached text, and whether the last one failed.
+        self._sequences: list[dict[str, Any] | None] = [None] * capabilities.slots
+        self._caches = [""] * capabilities.slots
+        self._order = 0
+        self._failed = False
 
     @staticmethod
-    def _validar_fase_erro(fase: str | None) -> None:
+    def _validate_error_phase(phase: str | None) -> None:
         """Check the phase of an injected error.
 
-        @param fase None or one of FASES_ERRO.
+        @param phase None or one of ERROR_PHASES.
         @throws ValueError Unknown phase.
         """
-        if fase is not None and fase not in FASES_ERRO:
-            raise ValueError(f"unknown error phase: {fase!r} (use {FASES_ERRO})")
+        if phase is not None and phase not in ERROR_PHASES:
+            raise ValueError(f"unknown error phase: {phase!r} (use {ERROR_PHASES})")
 
-    def falhar_proxima(self, fase: str = "inicio", mensagem: str = "error injected into the simulated engine") -> None:
+    def fail_next(self, phase: str = "start", message: str = "error injected into the simulated engine") -> None:
         """Make only the next request fail.
 
-        @param fase `inicio` (before the `inicio` event), `lendo` (middle of the prefill) or `gerando` (middle of the
+        @param phase `start` (before the `start` event), `reading` (middle of the prefill) or `generating` (middle of the
                decode).
-        @param mensagem Message of the `erro` event.
+        @param message Message of the `error` event.
         @throws ValueError Unknown phase.
         """
-        self._validar_fase_erro(fase)
-        with self._trava:
-            self._erro_unico = (fase, mensagem)
+        self._validate_error_phase(phase)
+        with self._lock:
+            self._one_time_error = (phase, message)
 
-    def limpar_cache(self) -> None:
+    def clear_cache(self) -> None:
         """Empty the prefix cache of every slot: the next request pays the whole prefill."""
-        with self._trava:
-            self._caches = [""] * self.capacidades.vagas
+        with self._lock:
+            self._caches = [""] * self.capabilities.slots
 
-    def preparar_midia(self, midia: Midia, orcamento: OrcamentoMidia) -> MidiaSimulada:
+    def prepare_media(self, media_item: Media, budget: MediaBudget) -> SimulatedMedia:
         """Accept a media item without decoding it.
 
-        @param midia Validated item.
-        @param orcamento Budget of the request.
+        @param media_item Validated item.
+        @param budget Budget of the request.
         @return Item with the fixed number of tokens.
-        @throws PedidoInvalido Type not declared in `capacidades.midias`, or above the budget.
+        @throws InvalidRequest Type not declared in `capabilities.media`, or above the budget.
         """
-        if midia.tipo not in self.capacidades.midias:
-            raise recusa_midia(midia.tipo)
-        orcamento.reservar(self.tokens_midia)
-        return MidiaSimulada(midia.tipo, hashlib.sha256(midia.dados).hexdigest(), self.tokens_midia)
+        if media_item.kind not in self.capabilities.media:
+            raise media_refusal(media_item.kind)
+        budget.reserve(self.media_tokens)
+        return SimulatedMedia(media_item.kind, hashlib.sha256(media_item.data).hexdigest(), self.media_tokens)
 
-    def contar_tokens(self, pedido: Pedido) -> int:
+    def count_tokens(self, request: Request) -> int:
         """Count the prompt tokens by approximation, through the same path as the generation.
 
-        @param pedido Request; `max_tokens` and `parar` are not read.
+        @param request Request; `max_tokens` and `stop` are not read.
         @return Approximate tokens, with media and the forced prefix.
-        @throws ValueError Invalid messages, tools or history. PedidoInvalido Media the engine does not read.
+        @throws ValueError Invalid messages, tools or history. InvalidRequest Media the engine does not read.
         """
-        return tokens_de_texto(self._montar_prompt(pedido)[1])
+        return text_tokens(self._build_prompt(request)[1])
 
-    def conferir_pedido(self, pedido: Pedido) -> None:
+    def check_request(self, request: Request) -> None:
         """Check a request without taking a slot.
 
-        @param pedido Request in the contract format.
-        @throws ValueError Malformed request. PedidoInvalido Does not fit the context, or media the engine does not read.
+        @param request Request in the contract format.
+        @throws ValueError Malformed request. InvalidRequest Does not fit the context, or media the engine does not read.
         """
-        self._conferir(pedido)
+        self._check(request)
 
-    def _conferir(self, pedido: Pedido) -> tuple[PreparoFerramentas, str, int, int]:
+    def _check(self, request: Request) -> tuple[PreparedTools, str, int, int]:
         """Validate a request and compute its budget.
 
-        @param pedido Request in the contract format.
+        @param request Request in the contract format.
         @return Validated tools, serialized prompt, prompt tokens and output limit.
-        @throws ValueError or PedidoInvalido, as in `conferir_pedido`.
+        @throws ValueError or InvalidRequest, as in `check_request`.
         """
-        preparo, texto = self._montar_prompt(pedido)
-        max_tokens = pedido.get("max_tokens")
+        prepared, text = self._build_prompt(request)
+        max_tokens = request.get("max_tokens")
         if max_tokens is not None and (not isinstance(max_tokens, int) or isinstance(max_tokens, bool)
                                        or max_tokens < 1):
             raise ValueError("max_tokens must be a positive integer")
-        parar = pedido.get("parar") or []
-        if not isinstance(parar, list) or not all(isinstance(p, str) and p for p in parar):
+        stop = request.get("stop") or []
+        if not isinstance(stop, list) or not all(isinstance(p, str) and p for p in stop):
             raise ValueError("stop sequences must be a list of non-empty strings")
-        tokens = tokens_de_texto(texto)
-        return preparo, texto, tokens, orcamento_saida(tokens, max_tokens, self.capacidades)
+        tokens = text_tokens(text)
+        return prepared, text, tokens, output_budget(tokens, max_tokens, self.capabilities)
 
-    def _montar_prompt(self, pedido: Pedido) -> tuple[PreparoFerramentas, str]:
+    def _build_prompt(self, request: Request) -> tuple[PreparedTools, str]:
         """Validate the fields that shape the prompt and serialize it.
 
-        @param pedido Request in the contract format.
+        @param request Request in the contract format.
         @return Validated tools and serialized prompt.
-        @throws ValueError Malformed request. PedidoInvalido Media the engine does not read.
+        @throws ValueError Malformed request. InvalidRequest Media the engine does not read.
         """
-        if not isinstance(pedido, dict):
+        if not isinstance(request, dict):
             raise ValueError("request must be an object")
-        mensagens = pedido.get("mensagens")
-        if not isinstance(mensagens, list) or not mensagens:
+        messages = request.get("messages")
+        if not isinstance(messages, list) or not messages:
             raise ValueError("request without messages")
-        for mensagem in mensagens:
-            if not isinstance(mensagem, dict) or mensagem.get("papel") not in PAPEIS:
-                raise ValueError(f"message with an invalid role (use {PAPEIS})")
-            self._validar_conteudo(mensagem)
-        validar_historico(mensagens)
-        sistema = pedido.get("sistema") or ""
-        if not isinstance(sistema, str):
+        for message in messages:
+            if not isinstance(message, dict) or message.get("role") not in ROLES:
+                raise ValueError(f"message with an invalid role (use {ROLES})")
+            self._validate_content(message)
+        validate_history(messages)
+        system = request.get("system") or ""
+        if not isinstance(system, str):
             raise ValueError("the system prompt must be a string")
-        preparo = preparar_ferramentas(pedido)
-        return preparo, serializar_prompt(mensagens, sistema, preparo.ferramentas, preparo.prefixo)
+        prepared = prepare_tools(request)
+        return prepared, serialize_prompt(messages, system, prepared.tools, prepared.prefix)
 
-    def _validar_conteudo(self, mensagem: dict) -> None:
+    def _validate_content(self, message: dict) -> None:
         """Check the content of a message.
 
-        @param mensagem Contract message.
-        @throws ValueError Neither text nor valid parts. PedidoInvalido Media type the engine does not read.
+        @param message Contract message.
+        @throws ValueError Neither text nor valid parts. InvalidRequest Media type the engine does not read.
         """
-        conteudo = mensagem.get("conteudo")
-        if isinstance(conteudo, str):
+        content = message.get("content")
+        if isinstance(content, str):
             return
-        if not isinstance(conteudo, list) or mensagem["papel"] not in ("user", "tool"):
+        if not isinstance(content, list) or message["role"] not in ("user", "tool"):
             raise ValueError("message without text content")
-        for parte in conteudo:
-            tipo = parte.get("tipo") if isinstance(parte, dict) else None
-            if tipo == "texto" and isinstance(parte.get("texto"), str):
+        for part in content:
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind == "text" and isinstance(part.get("text"), str):
                 continue
-            if tipo != "midia" or not isinstance(parte.get("midia"), MidiaSimulada):
+            if kind != "media" or not isinstance(part.get("media"), SimulatedMedia):
                 raise ValueError("message with an invalid content part")
-            if parte["midia"].tipo not in self.capacidades.midias:
-                raise recusa_midia(parte["midia"].tipo)
+            if part["media"].kind not in self.capabilities.media:
+                raise media_refusal(part["media"].kind)
 
-    def estado(self) -> Estado:
+    def state(self) -> State:
         """Return a snapshot of the engine state.
 
-        @return State in the contract format. `contexto_usado` is the context of the running request, or what stayed
+        @return State in the contract format. `context_used` is the context of the running request, or what stayed
                 cached when idle, summed over the slots.
-        @llmdoc `requisicao_atual` is the oldest running request. `sequencias` only exists with more than one slot.
+        @llmdoc `current_request` is the oldest running request. `sequences` only exists with more than one slot.
         """
-        with self._trava:
-            ativas = sorted((s for s in self._sequencias if s is not None), key=lambda s: s["ordem"])
-            sequencias = [{chave: valor for chave, valor in s.items() if chave != "ordem"} for s in ativas]
-            usado = sum(tokens_de_texto(cache) if sequencia is None else sequencia["consumidos"] + sequencia["tokens_saida"]
-                        for sequencia, cache in zip(self._sequencias, self._caches))
-            falhou = self._falhou
-        fases = {s["estado"] for s in sequencias}
-        situacao = "gerando" if "gerando" in fases else "lendo" if fases else "erro" if falhou else "ocioso"
-        estado = {
-            "estado": situacao,
-            "contexto_usado": usado,
-            "contexto_max": self.capacidades.contexto_max,
-            "requisicao_atual": self._requisicao_atual(sequencias[0]) if sequencias else None,
-            **self.metadados_modelo(),
+        with self._lock:
+            active_ones = sorted((s for s in self._sequences if s is not None), key=lambda s: s["order"])
+            sequences = [{key: value for key, value in s.items() if key != "order"} for s in active_ones]
+            used = sum(text_tokens(cache) if sequence is None else sequence["consumed"] + sequence["output_tokens"]
+                       for sequence, cache in zip(self._sequences, self._caches))
+            failed = self._failed
+        phases = {s["state"] for s in sequences}
+        situation = "generating" if "generating" in phases else "reading" if phases else "error" if failed else "idle"
+        state = {
+            "state": situation,
+            "context_used": used,
+            "max_context": self.capabilities.max_context,
+            "current_request": self._current_request(sequences[0]) if sequences else None,
+            **self.model_metadata(),
         }
-        if self.capacidades.vagas > 1:
-            estado["sequencias"] = sequencias
-        return estado
+        if self.capabilities.slots > 1:
+            state["sequences"] = sequences
+        return state
 
     @staticmethod
-    def _requisicao_atual(sequencia: dict) -> dict:
-        """Build `requisicao_atual` from a running request.
+    def _current_request(sequence: dict) -> dict:
+        """Build `current_request` from a running request.
 
-        @param sequencia Item of `sequencias`.
-        @return Dictionary with `tokens_saida` only once the decode has started.
+        @param sequence Item of `sequences`.
+        @return Dictionary with `output_tokens` only once the decode has started.
         """
-        campos = ["id", "tokens", "progresso", "consumidos", "base"]
-        if sequencia["estado"] == "gerando":
-            campos.append("tokens_saida")
-        return {campo: sequencia[campo] for campo in campos}
+        fields = ["id", "tokens", "progress", "consumed", "base"]
+        if sequence["state"] == "generating":
+            fields.append("output_tokens")
+        return {field: sequence[field] for field in fields}
 
-    def metadados_modelo(self) -> Estado:
+    def model_metadata(self) -> State:
         """Return the model fields of the state.
 
-        @return `modelo`, `modelo_nome`, `modelo_ativo` and `contexto_max`.
+        @return `model`, `model_name`, `active_model` and `max_context`.
         """
-        return {"modelo": self.modelo, "modelo_nome": self.modelo,
-                "modelo_ativo": {"id": self.modelo, "nome": self.modelo}, "contexto_max": self.capacidades.contexto_max}
+        return {"model": self.model, "model_name": self.model,
+                "active_model": {"id": self.model, "name": self.model}, "max_context": self.capabilities.max_context}
 
-    def _dormir(self, segundos_simulados: float) -> None:
-        """Sleep a simulated duration, scaled by `escala_tempo`.
+    def _sleep(self, simulated_seconds: float) -> None:
+        """Sleep a simulated duration, scaled by `time_scale`.
 
-        @param segundos_simulados Duration in simulated time.
+        @param simulated_seconds Duration in simulated time.
         """
-        if self.escala_tempo > 0 and segundos_simulados > 0:
-            time.sleep(segundos_simulados * self.escala_tempo)
+        if self.time_scale > 0 and simulated_seconds > 0:
+            time.sleep(simulated_seconds * self.time_scale)
 
-    def _entrar(self, id_requisicao: str, texto_prompt: str, tokens_prompt: int) -> int | None:
+    def _enter(self, request_id: str, prompt_text: str, prompt_tokens: int) -> int | None:
         """Take the free slot whose cache shares the longest beginning with the prompt.
 
-        @param id_requisicao Request id.
-        @param texto_prompt Serialized prompt.
-        @param tokens_prompt Prompt tokens.
+        @param request_id Request id.
+        @param prompt_text Serialized prompt.
+        @param prompt_tokens Prompt tokens.
         @return Slot, or None when all are busy.
         """
-        with self._trava:
-            livres = [vaga for vaga, sequencia in enumerate(self._sequencias) if sequencia is None]
-            if not livres:
+        with self._lock:
+            free_slots = [slot for slot, sequence in enumerate(self._sequences) if sequence is None]
+            if not free_slots:
                 return None
-            vaga = max(livres, key=lambda v: _prefixo_comum(texto_prompt, self._caches[v]))
+            slot = max(free_slots, key=lambda v: _common_prefix(prompt_text, self._caches[v]))
             # At least one token is always computed.
-            base = min(_prefixo_comum(texto_prompt, self._caches[vaga]) // CARACTERES_POR_TOKEN, tokens_prompt - 1)
-            self._ordem += 1
-            self._falhou = False
-            self._sequencias[vaga] = {
-                "ordem": self._ordem, "id": id_requisicao, "vaga": vaga, "estado": "lendo", "tokens": tokens_prompt,
-                "tokens_prompt": tokens_prompt, "consumidos": base, "base": base, "progresso": 0.0, "tokens_saida": 0,
+            base = min(_common_prefix(prompt_text, self._caches[slot]) // CHARS_PER_TOKEN, prompt_tokens - 1)
+            self._order += 1
+            self._failed = False
+            self._sequences[slot] = {
+                "order": self._order, "id": request_id, "slot": slot, "state": "reading", "tokens": prompt_tokens,
+                "prompt_tokens": prompt_tokens, "consumed": base, "base": base, "progress": 0.0, "output_tokens": 0,
             }
-            return vaga
+            return slot
 
-    def _atualizar(self, vaga: int, **campos: Any) -> None:
+    def _update(self, slot: int, **fields: Any) -> None:
         """Update the running request of a slot.
 
-        @param vaga Slot.
-        @param campos Fields of the request.
+        @param slot Slot.
+        @param fields Fields of the request.
         """
-        with self._trava:
-            self._sequencias[vaga].update(campos)
+        with self._lock:
+            self._sequences[slot].update(fields)
 
-    def _erro(self, mensagem: str) -> Evento:
+    def _error(self, message: str) -> Event:
         """Record a failure and build its event.
 
-        @param mensagem Message of the error.
-        @return `erro` event. An idle engine reports `erro` until the next request takes a slot.
+        @param message Message of the error.
+        @return `error` event. An idle engine reports `error` until the next request takes a slot.
         """
-        with self._trava:
-            self._falhou = True
-        return {"tipo": "erro", "mensagem": mensagem}
+        with self._lock:
+            self._failed = True
+        return {"type": "error", "message": message}
 
-    def gerar(self, pedido: Pedido) -> Iterator[Evento]:
+    def generate(self, request: Request) -> Iterator[Event]:
         """Simulate a whole generation.
 
-        @param pedido Request in the contract format.
-        @return Contract events. Invalid request, busy engine and injected error become an `erro` event.
-        @llmdoc A `PedidoInvalido` leaves the engine idle; other failures put it in `erro`.
+        @param request Request in the contract format.
+        @return Contract events. Invalid request, busy engine and injected error become an `error` event.
+        @llmdoc A `InvalidRequest` leaves the engine idle; other failures put it in `error`.
         """
-        with self._trava:
-            erro_injetado = self._erro_unico or ((self.erro_fase, self.erro_mensagem) if self.erro_fase else None)
-            self._erro_unico = None
+        with self._lock:
+            injected_error = self._one_time_error or ((self.error_phase, self.error_message) if self.error_phase else None)
+            self._one_time_error = None
         try:
-            preparo, texto_prompt, tokens_prompt, max_tokens = self._conferir(pedido)
-        except PedidoInvalido as recusa:
-            yield recusa.evento()
+            prepared, prompt_text, prompt_tokens, max_tokens = self._check(request)
+        except InvalidRequest as refusal:
+            yield refusal.event()
             return
-        except ValueError as problema:
-            yield self._erro(str(problema))
+        except ValueError as problem:
+            yield self._error(str(problem))
             return
-        if erro_injetado and erro_injetado[0] == "inicio":
-            yield self._erro(erro_injetado[1])
+        if injected_error and injected_error[0] == "start":
+            yield self._error(injected_error[1])
             return
-        id_requisicao = str(pedido.get("id") or "req_simulated")
-        vaga = self._entrar(id_requisicao, texto_prompt, tokens_prompt)
-        if vaga is None:
-            yield {"tipo": "erro", "mensagem": "engine busy: the server core must queue requests"}
+        request_id = str(request.get("id") or "req_simulated")
+        slot = self._enter(request_id, prompt_text, prompt_tokens)
+        if slot is None:
+            yield {"type": "error", "message": "engine busy: the server core must queue requests"}
             return
         try:
-            yield from interpretar_eventos(
-                self._simular(pedido, vaga, texto_prompt, tokens_prompt, max_tokens, erro_injetado), preparo,
-                raciocinio_ativo(pedido, self.capacidades))
+            yield from parse_events(
+                self._simulate(request, slot, prompt_text, prompt_tokens, max_tokens, injected_error), prepared,
+                thinking_active(request, self.capabilities))
         finally:
-            with self._trava:
-                self._sequencias[vaga] = None
+            with self._lock:
+                self._sequences[slot] = None
 
-    def _simular(self, pedido: Pedido, vaga: int, texto_prompt: str, tokens_prompt: int, max_tokens: int,
-                 erro_injetado: tuple[str, str] | None) -> Iterator[Evento]:
+    def _simulate(self, request: Request, slot: int, prompt_text: str, prompt_tokens: int, max_tokens: int,
+                  injected_error: tuple[str, str] | None) -> Iterator[Event]:
         """Simulate prefill and decode in a slot already taken.
 
-        @param pedido Validated request.
-        @param vaga Slot.
-        @param texto_prompt Serialized prompt, with the forced prefix at the end.
-        @param tokens_prompt Prompt tokens.
+        @param request Validated request.
+        @param slot Slot.
+        @param prompt_text Serialized prompt, with the forced prefix at the end.
+        @param prompt_tokens Prompt tokens.
         @param max_tokens Output limit.
-        @param erro_injetado (phase, message) of the error to inject, or None.
-        @return `inicio`, `fase`, raw `texto` and `fim` events; the wrapper splits thinking and calls.
+        @param injected_error (phase, message) of the error to inject, or None.
+        @return `start`, `phase`, raw `text` and `end` events; the wrapper splits thinking and calls.
         """
-        parar = pedido.get("parar") or []
-        with self._trava:
-            sequencia = self._sequencias[vaga]
-            id_requisicao, reaproveitados = sequencia["id"], sequencia["base"]
-        novos = tokens_prompt - reaproveitados
-        yield {"tipo": "inicio", "id": id_requisicao, "tokens_prompt": tokens_prompt,
-               "tokens_reaproveitados": reaproveitados}
+        stop = request.get("stop") or []
+        with self._lock:
+            sequence = self._sequences[slot]
+            request_id, reused = sequence["id"], sequence["base"]
+        new_items = prompt_tokens - reused
+        yield {"type": "start", "id": request_id, "prompt_tokens": prompt_tokens,
+               "reused_tokens": reused}
 
         # Prefill in steps of up to 512 tokens, with at most 20 progress events after the initial 0.0.
-        duracao_prefill = novos / self.taxa_prefill
-        passos = max(1, min(20, math.ceil(novos / 512)))
-        yield {"tipo": "fase", "fase": "lendo", "progresso": 0.0}
-        for passo in range(1, passos + 1):
-            self._dormir(duracao_prefill / passos)
-            progresso = passo / passos
-            if erro_injetado and erro_injetado[0] == "lendo" and progresso >= 0.5:
-                yield self._erro(erro_injetado[1])
+        prefill_duration = new_items / self.prefill_rate
+        steps = max(1, min(20, math.ceil(new_items / 512)))
+        yield {"type": "phase", "phase": "reading", "progress": 0.0}
+        for step in range(1, steps + 1):
+            self._sleep(prefill_duration / steps)
+            progress = step / steps
+            if injected_error and injected_error[0] == "reading" and progress >= 0.5:
+                yield self._error(injected_error[1])
                 return
-            self._atualizar(vaga, progresso=progresso, consumidos=reaproveitados + round(novos * progresso))
-            yield {"tipo": "fase", "fase": "lendo", "progresso": progresso}
+            self._update(slot, progress=progress, consumed=reused + round(new_items * progress))
+            yield {"type": "phase", "phase": "reading", "progress": progress}
 
-        sorteio = random.Random(hashlib.sha256(f"{self.semente}\0{texto_prompt}".encode("utf-8")).hexdigest())
-        if self.resposta_fixa is not None:
-            fixos = [self.resposta_fixa[i:i + CARACTERES_POR_PEDACO_FIXO]
-                     for i in range(0, len(self.resposta_fixa), CARACTERES_POR_PEDACO_FIXO)]
-            tamanho_natural, pedacos = len(fixos), iter(fixos)
+        draw = random.Random(hashlib.sha256(f"{self.seed}\0{prompt_text}".encode("utf-8")).hexdigest())
+        if self.fixed_answer is not None:
+            fixed_ones = [self.fixed_answer[i:i + CHARS_PER_FIXED_CHUNK]
+                          for i in range(0, len(self.fixed_answer), CHARS_PER_FIXED_CHUNK)]
+            natural_length, pieces = len(fixed_ones), iter(fixed_ones)
         else:
-            tamanho_natural, pedacos = sorteio.randint(*self.tokens_resposta), self._pedacos(sorteio)
-        self._atualizar(vaga, estado="gerando", progresso=0.0)
-        yield {"tipo": "fase", "fase": "gerando"}
+            natural_length, pieces = draw.randint(*self.answer_tokens), self._pieces(draw)
+        self._update(slot, state="generating", progress=0.0)
+        yield {"type": "phase", "phase": "generating"}
 
-        acumulado = ""
-        emitido = 0
-        tokens_saida = 0
-        tempo_decode = 0.0
-        primeiro_token = 0.0
-        motivo = "fim_turno"
-        maior_parada = max((len(p) for p in parar), default=0)
+        accumulated = ""
+        emitted = 0
+        output_tokens = 0
+        decode_time = 0.0
+        first_token = 0.0
+        reason = "end_turn"
+        longest_stop = max((len(p) for p in stop), default=0)
         while True:
-            intervalo = (1.0 / self.taxa_decode) * (1.0 + sorteio.uniform(-self.variacao_decode, self.variacao_decode))
-            self._dormir(intervalo)
-            tempo_decode += intervalo
-            if tokens_saida == 0:
-                primeiro_token = intervalo
-            acumulado += next(pedacos)
-            tokens_saida += 1
-            if erro_injetado and erro_injetado[0] == "gerando" and tokens_saida * 2 >= min(tamanho_natural, max_tokens):
-                yield self._erro(erro_injetado[1])
+            interval = (1.0 / self.decode_rate) * (1.0 + draw.uniform(-self.decode_variation, self.decode_variation))
+            self._sleep(interval)
+            decode_time += interval
+            if output_tokens == 0:
+                first_token = interval
+            accumulated += next(pieces)
+            output_tokens += 1
+            if injected_error and injected_error[0] == "generating" and output_tokens * 2 >= min(natural_length, max_tokens):
+                yield self._error(injected_error[1])
                 return
-            self._atualizar(vaga, progresso=min(1.0, tokens_saida / max_tokens), tokens_saida=tokens_saida)
+            self._update(slot, progress=min(1.0, output_tokens / max_tokens), output_tokens=output_tokens)
 
-            achada = self._achar_parada(acumulado, parar, max(0, emitido - maior_parada))
-            if achada is not None:
-                posicao_parada, sequencia_parada = achada
-                if posicao_parada > emitido:
-                    yield {"tipo": "texto", "delta": acumulado[emitido:posicao_parada]}
-                acumulado = acumulado[:posicao_parada]
-                emitido = posicao_parada
-                motivo = "parada"
+            found = self._find_stop(accumulated, stop, max(0, emitted - longest_stop))
+            if found is not None:
+                stop_position, stop_sequence = found
+                if stop_position > emitted:
+                    yield {"type": "text", "delta": accumulated[emitted:stop_position]}
+                accumulated = accumulated[:stop_position]
+                emitted = stop_position
+                reason = "stop_sequence"
                 break
-            seguro = len(acumulado) - max(0, maior_parada - 1)
-            if seguro > emitido:
-                yield {"tipo": "texto", "delta": acumulado[emitido:seguro]}
-                emitido = seguro
-            if tokens_saida >= max_tokens:
-                motivo = "max_tokens"
+            safe = len(accumulated) - max(0, longest_stop - 1)
+            if safe > emitted:
+                yield {"type": "text", "delta": accumulated[emitted:safe]}
+                emitted = safe
+            if output_tokens >= max_tokens:
+                reason = "max_tokens"
                 break
-            if tokens_saida >= tamanho_natural:
+            if output_tokens >= natural_length:
                 break
-        if emitido < len(acumulado):
-            yield {"tipo": "texto", "delta": acumulado[emitido:]}
+        if emitted < len(accumulated):
+            yield {"type": "text", "delta": accumulated[emitted:]}
 
-        with self._trava:
-            self._caches[vaga] = texto_prompt + f"<assistant>{acumulado}\n"
-        yield {"tipo": "fim", "motivo": motivo, "tokens_saida": tokens_saida, "metricas": {
-            "prefill_tok_s": round(novos / duracao_prefill, 3),
-            "decode_tok_s": round(tokens_saida / tempo_decode, 3),
-            "ttft_ms": round((duracao_prefill + primeiro_token) * 1000.0, 3),
-            "tempo_por_token_ms": round(tempo_decode * 1000.0 / tokens_saida, 3),
-            "mtp_aceitacao": round(min(1.0, max(0.0, self.mtp_aceitacao + sorteio.uniform(-0.05, 0.05))), 4),
-            "engram_faltas": sorteio.randint(0, 40) * tokens_saida,
-            "engram_espera_ms": 0.0,
-            "duracao_ms": round((duracao_prefill + tempo_decode) * 1000.0, 3),
-        }, **({"sequencia_parada": sequencia_parada} if motivo == "parada" else {})}
+        with self._lock:
+            self._caches[slot] = prompt_text + f"<assistant>{accumulated}\n"
+        yield {"type": "end", "reason": reason, "output_tokens": output_tokens, "metrics": {
+            "prefill_tok_s": round(new_items / prefill_duration, 3),
+            "decode_tok_s": round(output_tokens / decode_time, 3),
+            "ttft_ms": round((prefill_duration + first_token) * 1000.0, 3),
+            "time_per_token_ms": round(decode_time * 1000.0 / output_tokens, 3),
+            "mtp_acceptance": round(min(1.0, max(0.0, self.mtp_acceptance + draw.uniform(-0.05, 0.05))), 4),
+            "engram_misses": draw.randint(0, 40) * output_tokens,
+            "engram_wait_ms": 0.0,
+            "duration_ms": round((prefill_duration + decode_time) * 1000.0, 3),
+        }, **({"matched_stop": stop_sequence} if reason == "stop_sequence" else {})}
 
     @staticmethod
-    def _pedacos(sorteio: random.Random) -> Iterator[str]:
+    def _pieces(draw: random.Random) -> Iterator[str]:
         """Generate, without end, the pieces of text emitted as tokens.
 
-        @param sorteio Generator seeded by the prompt.
-        @return Words of FRASES_EXEMPLO, each with its leading space.
+        @param draw Generator seeded by the prompt.
+        @return Words of SAMPLE_SENTENCES, each with its leading space.
         """
-        primeiro = True
+        first = True
         while True:
-            for palavra in sorteio.choice(FRASES_EXEMPLO).split(" "):
-                yield palavra if primeiro else " " + palavra
-                primeiro = False
+            for word in draw.choice(SAMPLE_SENTENCES).split(" "):
+                yield word if first else " " + word
+                first = False
 
     @staticmethod
-    def _achar_parada(texto: str, parar: list[str], inicio: int) -> tuple[int, str] | None:
+    def _find_stop(text: str, stop: list[str], start: int) -> tuple[int, str] | None:
         """Find the leftmost stop sequence.
 
-        @param texto Text generated so far.
-        @param parar Stop sequences.
-        @param inicio Position to search from; what comes before was already checked.
+        @param text Text generated so far.
+        @param stop Stop sequences.
+        @param start Position to search from; what comes before was already checked.
         @return (position, sequence), or None. At the same position, the first of the list wins.
         """
-        achadas = [(posicao, seq) for seq in parar if (posicao := texto.find(seq, inicio)) >= 0]
-        return min(achadas, key=lambda achada: achada[0]) if achadas else None
+        found_ones = [(position, seq) for seq in stop if (position := text.find(seq, start)) >= 0]
+        return min(found_ones, key=lambda found: found[0]) if found_ones else None

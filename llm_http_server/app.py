@@ -2,12 +2,12 @@
 
 Responsibilities:
 - Define the server options once, for every engine that uses the package.
-- Assemble engine, registry, metrics collector, policy and HTTP server from a `Composicao`.
+- Assemble engine, registry, metrics collector, policy and HTTP server from a `Composition`.
 - Open the engine session before accepting requests, serve until Ctrl+C, SIGTERM or a model switch, and release
   everything in order.
 
 @package llm_http_server.app
-@llmdoc An engine adds its own options to the parser, builds the `Composicao` and returns the code of `executar`.
+@llmdoc An engine adds its own options to the parser, builds the `Composition` and returns the code of `run`.
 """
 
 from __future__ import annotations
@@ -20,192 +20,192 @@ import threading
 import time
 from dataclasses import dataclass
 
-from .contract import Composicao
-from .core.security import ErroPolitica, Politica, carregar_token
-from .core.server import FASES_PARTIDA_ACEITAS, ServidorInferencia, criar_servidor
-from .metrics.collector import ColetorSistema
-from .metrics.registry import Registro
+from .contract import Composition
+from .core.security import PolicyError, Policy, load_token
+from .core.server import ACCEPTED_START_PHASES, InferenceServer, create_server
+from .metrics.collector import SystemCollector
+from .metrics.registry import Registry
 
-BANCO_PADRAO = os.path.join("data", "metrics.sqlite")
-CODIGO_CONFIGURACAO = 2
-CARENCIA_SEGUNDO_SINAL_S = 2.0
+DEFAULT_DATABASE = os.path.join("data", "metrics.sqlite")
+EXIT_CONFIGURATION = 2
+SECOND_SIGNAL_GRACE_S = 2.0
 """A second SIGTERM forces the exit only after this long: service managers sometimes repeat the first one."""
 
 
 @dataclass(frozen=True)
-class OpcoesServidor:
-    """Server options, in the form `executar` reads."""
+class ServerOptions:
+    """Server options, in the form `run` reads."""
 
-    porta: int = 8080
-    endereco: str = "127.0.0.1"
-    permitir_externo: bool = False
+    port: int = 8080
+    address: str = "127.0.0.1"
+    allow_external: bool = False
     hosts: str | None = None
-    origens: str | None = None
-    arquivo_token: str | None = None
-    permitir_sem_token: bool = False
-    banco: str = BANCO_PADRAO
-    silencioso: bool = False
+    origins: str | None = None
+    token_file: str | None = None
+    allow_no_token: bool = False
+    database: str = DEFAULT_DATABASE
+    quiet: bool = False
 
 
-def adicionar_opcoes(analisador: argparse.ArgumentParser, banco_padrao: str = BANCO_PADRAO) -> None:
+def add_options(parser: argparse.ArgumentParser, default_database: str = DEFAULT_DATABASE) -> None:
     """Add the server options to a parser.
 
-    @param analisador Parser of the engine command.
-    @param banco_padrao Default metrics file of the engine.
+    @param parser Parser of the engine command.
+    @param default_database Default metrics file of the engine.
     """
-    grupo = analisador.add_argument_group("HTTP server")
-    grupo.add_argument("--port", type=int, default=8080, metavar="N", help="TCP port (default: 8080)")
-    grupo.add_argument("--host", default="127.0.0.1", metavar="ADDRESS", help="listen address (default: 127.0.0.1)")
-    grupo.add_argument("--allow-external", action="store_true",
+    group = parser.add_argument_group("HTTP server")
+    group.add_argument("--port", type=int, default=8080, metavar="N", help="TCP port (default: 8080)")
+    group.add_argument("--host", default="127.0.0.1", metavar="ADDRESS", help="listen address (default: 127.0.0.1)")
+    group.add_argument("--allow-external", action="store_true",
                        help="allow a listen address outside loopback; also needs --allowed-hosts and a token")
-    grupo.add_argument("--allowed-hosts", metavar="LIST",
+    group.add_argument("--allowed-hosts", metavar="LIST",
                        help="comma separated names or addresses accepted in the Host header")
-    grupo.add_argument("--allowed-origins", metavar="LIST",
+    group.add_argument("--allowed-origins", metavar="LIST",
                        help="comma separated origins accepted from browsers, for example https://chat.example.com")
-    grupo.add_argument("--token-file", metavar="FILE", help="file with the API token")
-    grupo.add_argument("--allow-no-token", action="store_true",
+    group.add_argument("--token-file", metavar="FILE", help="file with the API token")
+    group.add_argument("--allow-no-token", action="store_true",
                        help="allow external access without a token, on a host isolated by a firewall")
-    grupo.add_argument("--metrics-db", default=banco_padrao, metavar="FILE",
-                       help=f"SQLite file for the metrics (default: {banco_padrao})")
-    grupo.add_argument("--quiet", action="store_true", help="turn the access log off")
+    group.add_argument("--metrics-db", default=default_database, metavar="FILE",
+                       help=f"SQLite file for the metrics (default: {default_database})")
+    group.add_argument("--quiet", action="store_true", help="turn the access log off")
 
 
-def opcoes_de(argumentos: argparse.Namespace) -> OpcoesServidor:
-    """Read the options added by `adicionar_opcoes`.
+def options_from(arguments: argparse.Namespace) -> ServerOptions:
+    """Read the options added by `add_options`.
 
-    @param argumentos Parsed command line.
+    @param arguments Parsed command line.
     @return Server options.
     """
-    return OpcoesServidor(porta=argumentos.port, endereco=argumentos.host, permitir_externo=argumentos.allow_external,
-                          hosts=argumentos.allowed_hosts, origens=argumentos.allowed_origins,
-                          arquivo_token=argumentos.token_file, permitir_sem_token=argumentos.allow_no_token,
-                          banco=argumentos.metrics_db, silencioso=argumentos.quiet)
+    return ServerOptions(port=arguments.port, address=arguments.host, allow_external=arguments.allow_external,
+                         hosts=arguments.allowed_hosts, origins=arguments.allowed_origins,
+                         token_file=arguments.token_file, allow_no_token=arguments.allow_no_token,
+                         database=arguments.metrics_db, quiet=arguments.quiet)
 
 
-class _Sinais:
+class _Signals:
     """Stop signals of the process, installed while the server runs."""
 
-    def __init__(self, servidor: ServidorInferencia) -> None:
+    def __init__(self, server: InferenceServer) -> None:
         """Prepare the handlers.
 
-        @param servidor Server to stop.
+        @param server Server to stop.
         """
-        self._servidor = servidor
-        self._primeiro: float | None = None
-        self._anteriores: dict[int, object] = {}
+        self._server = server
+        self._first: float | None = None
+        self._previous_ones: dict[int, object] = {}
 
     @property
-    def pedido(self) -> bool:
+    def request(self) -> bool:
         """True after the first SIGTERM."""
-        return self._primeiro is not None
+        return self._first is not None
 
-    def _sigterm(self, numero: int, _quadro: object) -> None:
+    def _sigterm(self, number: int, _frame: object) -> None:
         """Stop the server on the first signal; force the exit on a later one."""
-        if self._primeiro is None:
-            self._primeiro = time.monotonic()
-            threading.Thread(target=self._servidor.parar, name="sigterm-shutdown", daemon=True).start()
-        elif time.monotonic() - self._primeiro >= CARENCIA_SEGUNDO_SINAL_S:
-            signal.signal(numero, signal.SIG_DFL)
-            os.kill(os.getpid(), numero)
+        if self._first is None:
+            self._first = time.monotonic()
+            threading.Thread(target=self._server.stop, name="sigterm-shutdown", daemon=True).start()
+        elif time.monotonic() - self._first >= SECOND_SIGNAL_GRACE_S:
+            signal.signal(number, signal.SIG_DFL)
+            os.kill(os.getpid(), number)
 
-    def __enter__(self) -> "_Sinais":
+    def __enter__(self) -> "_Signals":
         """Install the handlers: SIGTERM on POSIX and Ctrl+Break on Windows."""
         if os.name == "nt":
-            self._anteriores[signal.SIGBREAK] = signal.signal(signal.SIGBREAK, signal.default_int_handler)
+            self._previous_ones[signal.SIGBREAK] = signal.signal(signal.SIGBREAK, signal.default_int_handler)
         else:
-            self._anteriores[signal.SIGTERM] = signal.signal(signal.SIGTERM, self._sigterm)
+            self._previous_ones[signal.SIGTERM] = signal.signal(signal.SIGTERM, self._sigterm)
         return self
 
-    def __exit__(self, *_erro: object) -> None:
+    def __exit__(self, *_error: object) -> None:
         """Restore the previous handlers."""
-        for numero, anterior in self._anteriores.items():
-            signal.signal(numero, anterior)
+        for number, previous in self._previous_ones.items():
+            signal.signal(number, previous)
 
 
-def _abrir_motor(servidor: ServidorInferencia, nome: str) -> bool:
+def _open_engine(server: InferenceServer, name: str) -> bool:
     """Open the engine session, so the first request does not pay for it.
 
-    @param servidor Server, not accepting connections yet.
-    @param nome Brand name, for the messages.
+    @param server Server, not accepting connections yet.
+    @param name Brand name, for the messages.
     @return False when the engine failed to start.
     """
-    inicio = time.perf_counter()
-    resultado = servidor.motor.iniciar_motor()
-    fase = resultado.get("fase")
-    if fase not in FASES_PARTIDA_ACEITAS:
-        motivo = resultado.get("erro") or resultado.get("motivo") or f"unexpected phase {fase!r}"
-        print(f"{nome}: the engine failed to start: {motivo}", file=sys.stderr, flush=True)
+    start_time = time.perf_counter()
+    result = server.engine.start_engine()
+    phase = result.get("phase")
+    if phase not in ACCEPTED_START_PHASES:
+        reason = result.get("error") or result.get("reason") or f"unexpected phase {phase!r}"
+        print(f"{name}: the engine failed to start: {reason}", file=sys.stderr, flush=True)
         return False
-    if fase == "deferred":
-        print(f"{nome}: the engine session will open on the first request ({resultado.get('motivo')})", flush=True)
+    if phase == "deferred":
+        print(f"{name}: the engine session will open on the first request ({result.get('reason')})", flush=True)
     else:
-        print(f"{nome}: engine ready in {time.perf_counter() - inicio:.1f} s", flush=True)
+        print(f"{name}: engine ready in {time.perf_counter() - start_time:.1f} s", flush=True)
     return True
 
 
-def _url(servidor: ServidorInferencia) -> str:
+def _url(server: InferenceServer) -> str:
     """Return the address shown to the operator."""
-    endereco, porta = servidor.server_address[:2]
-    return f"http://{f'[{endereco}]' if ':' in endereco else endereco}:{porta}/"
+    address, port = server.server_address[:2]
+    return f"http://{f'[{address}]' if ':' in address else address}:{port}/"
 
 
-def executar(composicao: Composicao, opcoes: OpcoesServidor) -> int:
+def run(composition: Composition, options: ServerOptions) -> int:
     """Run a server until it is told to stop.
 
-    @param composicao Brand, engine, switch controller and metric readers.
-    @param opcoes Server options.
-    @return Exit code: 0; the code of `ControleServidor.encerrar`; 1 when the engine or the socket fails; 2 when the
+    @param composition Brand, engine, switch controller and metric readers.
+    @param options Server options.
+    @return Exit code: 0; the code of `ServerControl.request_stop`; 1 when the engine or the socket fails; 2 when the
             configuration is refused.
     @llmdoc The policy is checked first, so a refused configuration opens neither the socket nor the engine. The engine
             is released even when the start fails.
     """
-    marca, motor = composicao.marca, composicao.motor
+    brand, engine = composition.brand, composition.engine
     try:
-        token = carregar_token(opcoes.arquivo_token, marca.variaveis_token)
-        politica = Politica.criar(opcoes.endereco, opcoes.permitir_externo, opcoes.hosts, opcoes.origens, token,
-                                  opcoes.permitir_sem_token, marca.variaveis_token)
-    except ErroPolitica as erro:
-        print(f"{marca.nome}: {erro}", file=sys.stderr, flush=True)
-        motor.desligar()
-        return CODIGO_CONFIGURACAO
-    registro = coletor = servidor = None
+        token = load_token(options.token_file, brand.token_variables)
+        policy = Policy.create(options.address, options.allow_external, options.hosts, options.origins, token,
+                               options.allow_no_token, brand.token_variables)
+    except PolicyError as error:
+        print(f"{brand.name}: {error}", file=sys.stderr, flush=True)
+        engine.shut_down()
+        return EXIT_CONFIGURATION
+    registry = collector = server = None
     try:
-        registro = Registro(opcoes.banco)
-        coletor = ColetorSistema(registro, composicao.leitores)
+        registry = Registry(options.database)
+        collector = SystemCollector(registry, composition.readers)
         try:
-            servidor = criar_servidor(opcoes.endereco, opcoes.porta, motor=motor, registro=registro,
-                                      troca=composicao.troca, marca=marca, politica=politica,
-                                      silencioso=opcoes.silencioso, fontes_sistema=coletor.fontes)
-        except OSError as erro:
-            print(f"{marca.nome}: cannot listen on {opcoes.endereco}:{opcoes.porta}: {erro}", file=sys.stderr,
+            server = create_server(options.address, options.port, engine=engine, registry=registry,
+                                   switch=composition.switch, brand=brand, policy=policy,
+                                   quiet=options.quiet, system_sources=collector.sources)
+        except OSError as error:
+            print(f"{brand.name}: cannot listen on {options.address}:{options.port}: {error}", file=sys.stderr,
                   flush=True)
             return 1
-        except ValueError as erro:  # the sampling defaults of the engine are read here
-            print(f"{marca.nome}: invalid engine configuration: {erro}", file=sys.stderr, flush=True)
-            return CODIGO_CONFIGURACAO
-        coletor.iniciar()
-        with _Sinais(servidor) as sinais:
+        except ValueError as error:  # the sampling defaults of the engine are read here
+            print(f"{brand.name}: invalid engine configuration: {error}", file=sys.stderr, flush=True)
+            return EXIT_CONFIGURATION
+        collector.start()
+        with _Signals(server) as signals:
             try:
-                if not _abrir_motor(servidor, marca.nome):
+                if not _open_engine(server, brand.name):
                     return 1
-                if not sinais.pedido:
-                    if politica.externo and not politica.token:
-                        print(f"{marca.nome}: WARNING: external access without a token; anyone who reaches this port "
+                if not signals.request:
+                    if policy.external and not policy.token:
+                        print(f"{brand.name}: WARNING: external access without a token; anyone who reaches this port "
                               "can use the engine", file=sys.stderr, flush=True)
-                    print(f"{marca.nome}: listening on {_url(servidor)}", flush=True)
-                    servidor.serve_forever()
+                    print(f"{brand.name}: listening on {_url(server)}", flush=True)
+                    server.serve_forever()
             except KeyboardInterrupt:
                 try:
-                    servidor.escoar()
+                    server.drain()
                 except KeyboardInterrupt:  # a second Ctrl+C stops now
                     pass
-        return servidor.codigo_saida
+        return server.exit_code
     finally:
-        for fechar in (motor.desligar, coletor.parar if coletor else None, servidor.server_close if servidor else None,
-                       registro.fechar if registro else None):
-            if fechar is not None:
+        for close in (engine.shut_down, collector.stop if collector else None, server.server_close if server else None,
+                      registry.close if registry else None):
+            if close is not None:
                 try:
-                    fechar()
-                except Exception as erro:
-                    print(f"{marca.nome}: error while stopping: {type(erro).__name__}: {erro}", file=sys.stderr,
+                    close()
+                except Exception as error:
+                    print(f"{brand.name}: error while stopping: {type(error).__name__}: {error}", file=sys.stderr,
                           flush=True)

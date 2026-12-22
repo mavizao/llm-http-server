@@ -10,8 +10,8 @@ Responsibilities:
 Messages:
 - `system` messages before the conversation join the `system` field. Later ones, such as the context a coding client adds
   in the middle of a session, keep their chronological position, so the prefix before them does not change between turns.
-- `tool_use` blocks become `chamadas`; each `tool_result` becomes a `tool` message, in block order, and the user text after
-  it a `user` message. The templates have no error field, so `is_error` puts PREFIXO_ERRO_FERRAMENTA before the result.
+- `tool_use` blocks become `tool_calls`; each `tool_result` becomes a `tool` message, in block order, and the user text after
+  it a `user` message. The templates have no error field, so `is_error` puts TOOL_ERROR_PREFIX before the result.
 - `thinking` and `redacted_thinking` of the history are dropped: the templates do not render them. The text of a
   `compaction` block stays in the assistant message.
 - `search_result`, in a user message or in a `tool_result`, becomes text. `tool_reference`, in a `tool_result`, becomes a
@@ -19,10 +19,10 @@ Messages:
 
 Media, in user messages and in `tool_result`, always inline: `image` in base64 and `document` as base64 PDF, text or
 content blocks. A PDF with a text layer becomes text in any engine; images and scanned files need the type in
-`Capacidades.midias`. Consecutive texts are joined by a line break, and nothing goes between a text and a media item.
+`Capabilities.media`. Consecutive texts are joined by a line break, and nothing goes between a text and a media item.
 
 Tools:
-- `tools` becomes `ferramentas`; tools run by Anthropic are refused. The list is validated even with `tool_choice`
+- `tools` becomes `tools`; tools run by Anthropic are refused. The list is validated even with `tool_choice`
   `none`, which then drops it. `any` and `tool` force the call; `disable_parallel_tool_use` keeps only the first one.
 - A `tool_addition` block of a `system` message adds a tool after those of `tools`. The templates have a single list, at
   the beginning of the prompt, so a new tool changes the prompt from there on, a definition cannot be replaced and
@@ -36,10 +36,10 @@ Sampling: an omitted field takes the default of the engine for the thinking mode
 does not support is validated and ignored. `max_tokens` above the engine limit is reduced by the engine, not refused.
 
 The answer echoes the requested model name. Version, beta and authentication headers are ignored here. A refusal found by
-`Motor.conferir_pedido` is a JSON 400 even with `stream: true`; one that comes after the start is an `error` event.
+`Engine.check_request` is a JSON 400 even with `stream: true`; one that comes after the start is an `error` event.
 
 @package llm_http_server.translators.anthropic
-@llmdoc Streams go through `core.keepalive.FluxoGeracao`: the `ping` depends on an event of the engine, and
+@llmdoc Streams go through `core.keepalive.GenerationStream`: the `ping` depends on an event of the engine, and
         `message_start` only leaves after the queue.
 """
 
@@ -49,19 +49,19 @@ import json
 import uuid
 from typing import Any, Iterator
 
-from ..contract import (ErroMidia, ErroTrocaModeloEmAndamento, Motor, Pedido, PedidoInvalido, raciocinio_ativo,
-                        tokens_do_prompt)
-from ..core.keepalive import FluxoGeracao
-from ..tools import (ferramenta_template, preparar_ferramentas, serializar_argumentos, validar_ferramentas,
-                     validar_historico)
-from . import ErroPadroesMotor, ParametroInvalido, abrir_geracao, ler_amostragem
-from .media import (RECUSA_AUDIO, RECUSA_URL, LeitorMidia, Pedaco, conferir_mime, decodificar_base64, juntar_partes,
-                    nome_de_arquivo)
+from ..contract import (MediaError, ModelSwitchInProgress, Engine, Request, InvalidRequest, thinking_active,
+                        resolve_prompt_tokens)
+from ..core.keepalive import GenerationStream
+from ..tools import (template_tool, prepare_tools, serialize_arguments, validate_tools,
+                     validate_history)
+from . import EngineDefaultsError, InvalidParameter, open_generation, read_sampling
+from .media import (AUDIO_REFUSAL, URL_REFUSAL, MediaReader, Piece, check_mime, decode_base64, join_parts,
+                    file_name)
 
-MOTIVOS = {"fim_turno": "end_turn", "max_tokens": "max_tokens", "parada": "stop_sequence", "chamada": "tool_use"}
+REASONS = {"end_turn": "end_turn", "max_tokens": "max_tokens", "stop_sequence": "stop_sequence", "tool_call": "tool_use"}
 """End reason of the engine to `stop_reason`."""
 
-STATUS_ERRO = {
+STATUS_ERROR = {
     "invalid_request_error": 400,
     "authentication_error": 401,
     "permission_error": 403,
@@ -73,934 +73,934 @@ STATUS_ERRO = {
 }
 """HTTP status of each error type."""
 
-TEMPERATURA_MAX = 1.0
+MAX_TEMPERATURE = 1.0
 
-PREFIXO_ID_FERRAMENTA = "toolu_"
+TOOL_ID_PREFIX = "toolu_"
 """Prefix of the emitted `tool_use` ids; the engine generates the rest."""
 
-PREFIXO_ERRO_FERRAMENTA = "[tool error]\n"
+TOOL_ERROR_PREFIX = "[tool error]\n"
 
-ESCOLHAS = {"auto": None, "any": {"tipo": "obrigatoria"}}
-"""`tool_choice.type` to `escolha_ferramenta`; `tool` and `none` are handled apart."""
+CHOICES = {"auto": None, "any": {"type": "required"}}
+"""`tool_choice.type` to `tool_choice`; `tool` and `none` are handled apart."""
 
-BLOCOS_DE_DELTA = {"texto": "text", "raciocinio": "thinking"}
+DELTA_BLOCKS = {"text": "text", "thinking": "thinking"}
 """Event of the engine to block type, which is also the name of the content field."""
 
 DELTAS_SSE = {"text": "text_delta", "thinking": "thinking_delta"}
 """Block type to the `delta` type of a stream."""
 
 
-class ErroAnthropic(Exception):
+class AnthropicError(Exception):
     """Error answered in the format of the Anthropic API."""
 
-    def __init__(self, tipo: str, mensagem: str) -> None:
+    def __init__(self, kind: str, message: str) -> None:
         """Store the type and the message.
 
-        @param tipo Key of STATUS_ERRO.
-        @param mensagem English message.
+        @param kind Key of STATUS_ERROR.
+        @param message English message.
         @throws ValueError Unknown type.
         """
-        super().__init__(mensagem)
-        if tipo not in STATUS_ERRO:
-            raise ValueError(f"unknown Anthropic error type: {tipo}")
-        self.tipo = tipo
-        self.mensagem = mensagem
+        super().__init__(message)
+        if kind not in STATUS_ERROR:
+            raise ValueError(f"unknown Anthropic error type: {kind}")
+        self.kind = kind
+        self.message = message
 
 
-def _invalido(mensagem: str) -> ErroAnthropic:
+def _invalid(message: str) -> AnthropicError:
     """Build the error of an invalid request.
 
-    @param mensagem English message, starting with the path of the field.
+    @param message English message, starting with the path of the field.
     @return `invalid_request_error`.
     """
-    return ErroAnthropic("invalid_request_error", mensagem)
+    return AnthropicError("invalid_request_error", message)
 
 
-def registrar_rotas(rotas: Any) -> None:
+def register_routes(routes: Any) -> None:
     """Register the routes of the Anthropic API.
 
-    @param rotas Router with `registrar(metodo, caminho, funcao)`.
+    @param routes Router with `register(method, path, function)`.
     """
-    rotas.registrar("POST", "/v1/messages", tratar_mensagens)
-    rotas.registrar("POST", "/v1/messages/count_tokens", tratar_contagem)
+    routes.register("POST", "/v1/messages", handle_messages)
+    routes.register("POST", "/v1/messages/count_tokens", handle_count)
 
 
-def resposta_erro(tipo: str, mensagem: str) -> dict:
+def error_response(kind: str, message: str) -> dict:
     """Build the route response of an error.
 
-    @param tipo Key of STATUS_ERRO.
-    @param mensagem English message.
+    @param kind Key of STATUS_ERROR.
+    @param message English message.
     @return Response in the format of the core.
     """
-    return {"status": STATUS_ERRO[tipo], "cabecalhos": {"Content-Type": "application/json"},
-            "json": {"type": "error", "error": {"type": tipo, "message": mensagem}}}
+    return {"status": STATUS_ERROR[kind], "headers": {"Content-Type": "application/json"},
+            "json": {"type": "error", "error": {"type": kind, "message": message}}}
 
 
-def _bloco_sse(evento: str, dados: dict) -> str:
+def _sse_block(event: str, data: dict) -> str:
     """Format a complete SSE block.
 
-    @param evento Event name.
-    @param dados Data of the event.
+    @param event Event name.
+    @param data Data of the event.
     @return `event:` and `data:` lines ended by an empty line.
     """
-    return f"event: {evento}\ndata: {json.dumps(dados, ensure_ascii=False)}\n\n"
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _tipo_do_bloco(bloco: Any, onde: str) -> Any:
+def _block_type(block: Any, where: str) -> Any:
     """Read the `type` of a block.
 
-    @param bloco Content block.
-    @param onde Path of the field, for the message.
+    @param block Content block.
+    @param where Path of the field, for the message.
     @return Value of `type`.
-    @throws ErroAnthropic Not an object.
+    @throws AnthropicError Not an object.
     """
-    if not isinstance(bloco, dict):
-        raise _invalido(f"{onde}: block must be an object")
-    return bloco.get("type")
+    if not isinstance(block, dict):
+        raise _invalid(f"{where}: block must be an object")
+    return block.get("type")
 
 
-def _texto_do_bloco(bloco: dict, onde: str) -> str:
+def _block_text(block: dict, where: str) -> str:
     """Read the text of a `text` block.
 
-    @param bloco `text` block.
-    @param onde Path of the field, for the message.
+    @param block `text` block.
+    @param where Path of the field, for the message.
     @return Text.
-    @throws ErroAnthropic No text.
+    @throws AnthropicError No text.
     """
-    if not isinstance(bloco.get("text"), str):
-        raise _invalido(f"{onde}: text block without a text field")
-    return bloco["text"]
+    if not isinstance(block.get("text"), str):
+        raise _invalid(f"{where}: text block without a text field")
+    return block["text"]
 
 
-def _recusa_de_bloco(tipo: Any, onde: str) -> ErroAnthropic:
+def _block_refusal(kind: Any, where: str) -> AnthropicError:
     """Build the refusal of a block that is not accepted there.
 
-    @param tipo `type` of the block.
-    @param onde Path of the field, for the message.
+    @param kind `type` of the block.
+    @param where Path of the field, for the message.
     @return Error ready to raise.
     """
-    if tipo in ("audio", "input_audio"):
-        return _invalido(f"{onde}: {RECUSA_AUDIO}")
-    if tipo in ("image", "document"):
-        return _invalido(f"{onde}: '{tipo}' blocks are only accepted in user messages and inside tool_result")
-    return _invalido(f"{onde}: unsupported block type: {tipo}")
+    if kind in ("audio", "input_audio"):
+        return _invalid(f"{where}: {AUDIO_REFUSAL}")
+    if kind in ("image", "document"):
+        return _invalid(f"{where}: '{kind}' blocks are only accepted in user messages and inside tool_result")
+    return _invalid(f"{where}: unsupported block type: {kind}")
 
 
-def _textos(conteudo: Any, onde: str) -> str:
+def _texts(content: Any, where: str) -> str:
     """Read content that only accepts text.
 
-    @param conteudo String, list of `text` blocks or None.
-    @param onde Path of the field, for the message.
+    @param content String, list of `text` blocks or None.
+    @param where Path of the field, for the message.
     @return Texts joined by a line break; empty for None.
-    @throws ErroAnthropic Another block type or an invalid format.
+    @throws AnthropicError Another block type or an invalid format.
     """
-    if conteudo is None:
+    if content is None:
         return ""
-    if isinstance(conteudo, str):
-        return conteudo
-    if not isinstance(conteudo, list):
-        raise _invalido(f"{onde}: expected text or a list of blocks")
-    partes = []
-    for bloco in conteudo:
-        tipo = _tipo_do_bloco(bloco, onde)
-        if tipo != "text":
-            raise _recusa_de_bloco(tipo, onde)
-        partes.append(_texto_do_bloco(bloco, onde))
-    return "\n".join(partes)
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise _invalid(f"{where}: expected text or a list of blocks")
+    parts = []
+    for block in content:
+        kind = _block_type(block, where)
+        if kind != "text":
+            raise _block_refusal(kind, where)
+        parts.append(_block_text(block, where))
+    return "\n".join(parts)
 
 
-def _fonte(bloco: dict, onde: str) -> dict:
+def _source(block: dict, where: str) -> dict:
     """Read the `source` of an `image` or `document` block.
 
-    @param bloco Block.
-    @param onde Path of the block, for the message.
+    @param block Block.
+    @param where Path of the block, for the message.
     @return Source object.
-    @throws ErroAnthropic Missing, or a URL.
+    @throws AnthropicError Missing, or a URL.
     """
-    fonte = bloco.get("source")
-    if not isinstance(fonte, dict):
-        raise _invalido(f"{onde}.source: required field (object)")
-    if fonte.get("type") == "url":
-        raise _invalido(f"{onde}.source: {RECUSA_URL}")
-    return fonte
+    source = block.get("source")
+    if not isinstance(source, dict):
+        raise _invalid(f"{where}.source: required field (object)")
+    if source.get("type") == "url":
+        raise _invalid(f"{where}.source: {URL_REFUSAL}")
+    return source
 
 
-def _ler_imagem(bloco: dict, onde: str, leitor: LeitorMidia) -> Pedaco:
+def _read_image(block: dict, where: str, reader: MediaReader) -> Piece:
     """Read an `image` block.
 
-    @param bloco `image` block.
-    @param onde Path of the block, for the message.
-    @param leitor Media of the request.
-    @return `midia` part.
-    @throws ErroAnthropic Source that is not base64. RecusaMidia, ErroMidia or PedidoInvalido From the reader.
+    @param block `image` block.
+    @param where Path of the block, for the message.
+    @param reader Media of the request.
+    @return `media` part.
+    @throws AnthropicError Source that is not base64. MediaRefusal, MediaError or InvalidRequest From the reader.
     """
-    fonte = _fonte(bloco, onde)
-    if fonte.get("type") != "base64":
-        raise _invalido(f"{onde}.source.type: only 'base64' image sources are supported (got {fonte.get('type')!r})")
-    return leitor.em_base64(fonte.get("data"), fonte.get("media_type"), "imagem")
+    source = _source(block, where)
+    if source.get("type") != "base64":
+        raise _invalid(f"{where}.source.type: only 'base64' image sources are supported (got {source.get('type')!r})")
+    return reader.to_base64(source.get("data"), source.get("media_type"), "image")
 
 
-def _ler_documento(bloco: dict, onde: str, leitor: LeitorMidia) -> list[Pedaco]:
+def _read_document(block: dict, where: str, reader: MediaReader) -> list[Piece]:
     """Read a `document` block.
 
-    @param bloco `document` block, with a `base64` PDF, `text` or `content` source.
-    @param onde Path of the block, for the message.
-    @param leitor Media of the request.
-    @return Texts and `midia` parts, in order. A titled text starts with `[Document: title]`.
-    @throws ErroAnthropic Invalid source. RecusaMidia, ErroMidia or PedidoInvalido From the reader.
+    @param block `document` block, with a `base64` PDF, `text` or `content` source.
+    @param where Path of the block, for the message.
+    @param reader Media of the request.
+    @return Texts and `media` parts, in order. A titled text starts with `[Document: title]`.
+    @throws AnthropicError Invalid source. MediaRefusal, MediaError or InvalidRequest From the reader.
     """
-    fonte = _fonte(bloco, onde)
-    titulo = nome_de_arquivo(bloco.get("title"))
-    tipo = fonte.get("type")
-    if tipo == "base64":
-        mime = conferir_mime(fonte.get("media_type"), "pdf")
-        return [leitor.pdf(mime, decodificar_base64(fonte.get("data")), titulo, "Document")]
-    if tipo == "text":
-        if not isinstance(fonte.get("data"), str):
-            raise _invalido(f"{onde}.source.data: text document requires a string")
-        pedacos: list[Pedaco] = [fonte["data"]]
-    elif tipo == "content":
-        conteudo = fonte.get("content")
-        onde = f"{onde}.source.content"
-        if isinstance(conteudo, str):
-            pedacos = [conteudo]
-        elif isinstance(conteudo, list):
-            pedacos = []
-            for posicao, subbloco in enumerate(conteudo):
-                subtipo = _tipo_do_bloco(subbloco, onde)
-                if subtipo == "text":
-                    pedacos.append(_texto_do_bloco(subbloco, onde))
-                elif subtipo == "image":
-                    pedacos.append(_ler_imagem(subbloco, f"{onde}.{posicao}", leitor))
+    source = _source(block, where)
+    title = file_name(block.get("title"))
+    kind = source.get("type")
+    if kind == "base64":
+        mime = check_mime(source.get("media_type"), "pdf")
+        return [reader.pdf(mime, decode_base64(source.get("data")), title, "Document")]
+    if kind == "text":
+        if not isinstance(source.get("data"), str):
+            raise _invalid(f"{where}.source.data: text document requires a string")
+        pieces: list[Piece] = [source["data"]]
+    elif kind == "content":
+        content = source.get("content")
+        where = f"{where}.source.content"
+        if isinstance(content, str):
+            pieces = [content]
+        elif isinstance(content, list):
+            pieces = []
+            for position, sub_block in enumerate(content):
+                subtype = _block_type(sub_block, where)
+                if subtype == "text":
+                    pieces.append(_block_text(sub_block, where))
+                elif subtype == "image":
+                    pieces.append(_read_image(sub_block, f"{where}.{position}", reader))
                 else:
-                    raise _recusa_de_bloco(subtipo, onde)
+                    raise _block_refusal(subtype, where)
         else:
-            raise _invalido(f"{onde}: content document requires a string or a list of blocks")
+            raise _invalid(f"{where}: content document requires a string or a list of blocks")
     else:
-        raise _invalido(f"{onde}.source.type: expected 'base64', 'text' or 'content'")
-    return [f"[Document: {titulo}]", *pedacos] if titulo else pedacos
+        raise _invalid(f"{where}.source.type: expected 'base64', 'text' or 'content'")
+    return [f"[Document: {title}]", *pieces] if title else pieces
 
 
-def _ler_midia(bloco: dict, onde: str, leitor: LeitorMidia) -> list[Pedaco]:
+def _ler_midia(block: dict, where: str, reader: MediaReader) -> list[Piece]:
     """Read an `image` or `document` block, turning its refusals into errors of the API.
 
-    @param bloco Block.
-    @param onde Path of the block, for the message.
-    @param leitor Media of the request.
-    @return Texts and `midia` parts, in order.
-    @throws ErroAnthropic `invalid_request_error` for a refusal, `api_error` when the engine fails to prepare the item.
+    @param block Block.
+    @param where Path of the block, for the message.
+    @param reader Media of the request.
+    @return Texts and `media` parts, in order.
+    @throws AnthropicError `invalid_request_error` for a refusal, `api_error` when the engine fails to prepare the item.
     """
     try:
-        return [_ler_imagem(bloco, onde, leitor)] if bloco["type"] == "image" else _ler_documento(bloco, onde, leitor)
-    except ErroAnthropic:
+        return [_read_image(block, where, reader)] if block["type"] == "image" else _read_document(block, where, reader)
+    except AnthropicError:
         raise
-    except ErroMidia as erro:
-        raise _invalido(f"{onde}: {erro}") from erro
-    except PedidoInvalido as recusa:
-        raise _invalido(f"engine: {onde}: {recusa}") from recusa
-    except Exception as erro:
-        raise ErroAnthropic("api_error", f"engine: failure while preparing media: {type(erro).__name__}: "
-                                         f"{erro}") from erro
+    except MediaError as error:
+        raise _invalid(f"{where}: {error}") from error
+    except InvalidRequest as refusal:
+        raise _invalid(f"engine: {where}: {refusal}") from refusal
+    except Exception as error:
+        raise AnthropicError("api_error", f"engine: failure while preparing media: {type(error).__name__}: "
+                             f"{error}") from error
 
 
-def _ler_resultado_busca(bloco: dict, onde: str) -> str:
+def _read_search_result(block: dict, where: str) -> str:
     """Turn a `search_result` block into text. Only the inline data is read; nothing is fetched.
 
-    @param bloco `search_result` block.
-    @param onde Path of the field, for the message.
+    @param block `search_result` block.
+    @param where Path of the field, for the message.
     @return Text, after a `[Search Result: title (source)]` line when either is given.
-    @throws ErroAnthropic Wrong type of `title`, `source` or `content`.
+    @throws AnthropicError Wrong type of `title`, `source` or `content`.
     """
-    for campo in ("title", "source"):
-        if bloco.get(campo) is not None and not isinstance(bloco[campo], str):
-            raise _invalido(f"{onde}.{campo}: must be a string")
-    titulo, fonte = (bloco.get("title") or "").strip(), (bloco.get("source") or "").strip()
-    texto = _textos(bloco.get("content"), f"{onde}.content")
-    cabecalho = " ".join(parte for parte in (titulo, f"({fonte})" if fonte else "") if parte)
-    if not cabecalho:
-        return texto
-    return f"[Search Result: {cabecalho}]\n{texto}" if texto else f"[Search Result: {cabecalho}]"
+    for field in ("title", "source"):
+        if block.get(field) is not None and not isinstance(block[field], str):
+            raise _invalid(f"{where}.{field}: must be a string")
+    title, source = (block.get("title") or "").strip(), (block.get("source") or "").strip()
+    text = _texts(block.get("content"), f"{where}.content")
+    header = " ".join(part for part in (title, f"({source})" if source else "") if part)
+    if not header:
+        return text
+    return f"[Search Result: {header}]\n{text}" if text else f"[Search Result: {header}]"
 
 
-def _ler_referencia_ferramenta(bloco: dict, onde: str) -> str:
+def _read_tool_reference(block: dict, where: str) -> str:
     """Turn a `tool_reference` block of a `tool_result` into a text mark.
 
-    @param bloco Block with `tool_name` (or `name`).
-    @param onde Path of the field, for the message.
+    @param block Block with `tool_name` (or `name`).
+    @param where Path of the field, for the message.
     @return `[tool_reference: name]`.
-    @throws ErroAnthropic No name.
+    @throws AnthropicError No name.
     """
-    nome = bloco.get("tool_name") if bloco.get("tool_name") is not None else bloco.get("name")
-    if not isinstance(nome, str) or not nome.strip():
-        raise _invalido(f"{onde}: tool_reference block requires a non-empty tool_name")
-    return f"[tool_reference: {nome.strip()}]"
+    name = block.get("tool_name") if block.get("tool_name") is not None else block.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise _invalid(f"{where}: tool_reference block requires a non-empty tool_name")
+    return f"[tool_reference: {name.strip()}]"
 
 
-def _ler_bloco_usuario(bloco: dict, tipo: Any, onde: str, posicao: int, leitor: LeitorMidia) -> list[Pedaco]:
+def _read_user_block(block: dict, kind: Any, where: str, position: int, reader: MediaReader) -> list[Piece]:
     """Read a block accepted both in a user message and in a `tool_result`.
 
-    @param bloco Block.
-    @param tipo `type` of the block.
-    @param onde Path of the list, for the message.
-    @param posicao Position in the list.
-    @param leitor Media of the request.
-    @return Texts and `midia` parts, in order.
-    @throws ErroAnthropic Block not accepted, or invalid.
+    @param block Block.
+    @param kind `type` of the block.
+    @param where Path of the list, for the message.
+    @param position Position in the list.
+    @param reader Media of the request.
+    @return Texts and `media` parts, in order.
+    @throws AnthropicError Block not accepted, or invalid.
     """
-    if tipo == "text":
-        return [_texto_do_bloco(bloco, onde)]
-    if tipo in ("image", "document"):
-        return _ler_midia(bloco, f"{onde}.{posicao}", leitor)
-    if tipo == "search_result":
-        return [_ler_resultado_busca(bloco, onde)]
-    raise _recusa_de_bloco(tipo, onde)
+    if kind == "text":
+        return [_block_text(block, where)]
+    if kind in ("image", "document"):
+        return _ler_midia(block, f"{where}.{position}", reader)
+    if kind == "search_result":
+        return [_read_search_result(block, where)]
+    raise _block_refusal(kind, where)
 
 
-def _ler_tool_result(bloco: dict, onde: str, leitor: LeitorMidia) -> str | list[dict]:
+def _ler_tool_result(block: dict, where: str, reader: MediaReader) -> str | list[dict]:
     """Read the content of a `tool_result` block.
 
-    @param bloco `tool_result` block.
-    @param onde Path of the field, for the message.
-    @param leitor Media of the request.
-    @return Content of the `tool` message, starting with PREFIXO_ERRO_FERRAMENTA when `is_error`.
-    @throws ErroAnthropic Invalid format or block.
+    @param block `tool_result` block.
+    @param where Path of the field, for the message.
+    @param reader Media of the request.
+    @return Content of the `tool` message, starting with TOOL_ERROR_PREFIX when `is_error`.
+    @throws AnthropicError Invalid format or block.
     """
-    if not isinstance(bloco.get("is_error"), (bool, type(None))):
-        raise _invalido(f"{onde}: is_error must be a boolean")
-    conteudo = bloco.get("content")
-    pedacos: list[Pedaco] = []
-    if isinstance(conteudo, str):
-        pedacos.append(conteudo)
-    elif isinstance(conteudo, list):
-        for posicao, subbloco in enumerate(conteudo):
-            tipo = _tipo_do_bloco(subbloco, onde)
-            if tipo == "tool_reference":
-                pedacos.append(_ler_referencia_ferramenta(subbloco, onde))
+    if not isinstance(block.get("is_error"), (bool, type(None))):
+        raise _invalid(f"{where}: is_error must be a boolean")
+    content = block.get("content")
+    pieces: list[Piece] = []
+    if isinstance(content, str):
+        pieces.append(content)
+    elif isinstance(content, list):
+        for position, sub_block in enumerate(content):
+            kind = _block_type(sub_block, where)
+            if kind == "tool_reference":
+                pieces.append(_read_tool_reference(sub_block, where))
             else:
-                pedacos.extend(_ler_bloco_usuario(subbloco, tipo, onde, posicao, leitor))
-    elif conteudo is not None:
-        raise _invalido(f"{onde}: expected text or a list of blocks")
-    if bloco.get("is_error"):
-        if pedacos and isinstance(pedacos[0], str):
-            pedacos[0] = PREFIXO_ERRO_FERRAMENTA + pedacos[0]
+                pieces.extend(_read_user_block(sub_block, kind, where, position, reader))
+    elif content is not None:
+        raise _invalid(f"{where}: expected text or a list of blocks")
+    if block.get("is_error"):
+        if pieces and isinstance(pieces[0], str):
+            pieces[0] = TOOL_ERROR_PREFIX + pieces[0]
         else:
-            pedacos.insert(0, PREFIXO_ERRO_FERRAMENTA)
-    return juntar_partes(pedacos, "\n")
+            pieces.insert(0, TOOL_ERROR_PREFIX)
+    return join_parts(pieces, "\n")
 
 
-def _mensagens_usuario(blocos: list, onde: str, leitor: LeitorMidia) -> list[dict]:
+def _user_messages(blocks: list, where: str, reader: MediaReader) -> list[dict]:
     """Translate the blocks of a user message.
 
-    @param blocos List of blocks.
-    @param onde Path of the field, for the message.
-    @param leitor Media of the request.
+    @param blocks List of blocks.
+    @param where Path of the field, for the message.
+    @param reader Media of the request.
     @return One `tool` message per `tool_result` and one `user` message per run of other blocks, in order. No block at all
             gives an empty `user` message.
-    @throws ErroAnthropic Invalid block.
+    @throws AnthropicError Invalid block.
     """
-    saida: list[dict] = []
-    pedacos: list[Pedaco] = []
-    for posicao, bloco in enumerate(blocos):
-        tipo = _tipo_do_bloco(bloco, onde)
-        if tipo != "tool_result":
-            pedacos.extend(_ler_bloco_usuario(bloco, tipo, onde, posicao, leitor))
+    output: list[dict] = []
+    pieces: list[Piece] = []
+    for position, block in enumerate(blocks):
+        kind = _block_type(block, where)
+        if kind != "tool_result":
+            pieces.extend(_read_user_block(block, kind, where, position, reader))
             continue
-        if pedacos:
-            saida.append({"papel": "user", "conteudo": juntar_partes(pedacos, "\n")})
-            pedacos = []
-        saida.append({"papel": "tool", "conteudo": _ler_tool_result(bloco, f"{onde}.tool_result", leitor),
-                      "id_chamada": bloco.get("tool_use_id")})
-    if pedacos or not saida:
-        saida.append({"papel": "user", "conteudo": juntar_partes(pedacos, "\n")})
-    return saida
+        if pieces:
+            output.append({"role": "user", "content": join_parts(pieces, "\n")})
+            pieces = []
+        output.append({"role": "tool", "content": _ler_tool_result(block, f"{where}.tool_result", reader),
+                       "tool_call_id": block.get("tool_use_id")})
+    if pieces or not output:
+        output.append({"role": "user", "content": join_parts(pieces, "\n")})
+    return output
 
 
-def _mensagem_assistente(blocos: list, onde: str) -> dict:
+def _assistant_message(blocks: list, where: str) -> dict:
     """Translate the blocks of an assistant message.
 
-    @param blocos List of blocks.
-    @param onde Path of the field, for the message.
-    @return `assistant` message, with `chamadas` when there are `tool_use` blocks. The templates put the calls after the
+    @param blocks List of blocks.
+    @param where Path of the field, for the message.
+    @return `assistant` message, with `tool_calls` when there are `tool_use` blocks. The templates put the calls after the
             text.
-    @throws ErroAnthropic Invalid block.
+    @throws AnthropicError Invalid block.
     """
-    textos, chamadas = [], []
-    for bloco in blocos:
-        tipo = _tipo_do_bloco(bloco, onde)
-        if tipo == "text":
-            textos.append(_texto_do_bloco(bloco, onde))
-        elif tipo == "tool_use":
-            if not isinstance(bloco.get("input"), dict):
-                raise _invalido(f"{onde}: tool_use block needs an object input")
-            chamadas.append({"id": bloco.get("id"), "nome": bloco.get("name"), "argumentos": bloco["input"]})
-        elif tipo == "compaction":
-            resumo = bloco.get("content")
-            if resumo is not None and not isinstance(resumo, str):
-                raise _invalido(f"{onde}: compaction block content must be a string or null")
-            if resumo:
-                textos.append(resumo)
-        elif tipo not in ("thinking", "redacted_thinking"):
-            raise _recusa_de_bloco(tipo, onde)
-    mensagem = {"papel": "assistant", "conteudo": "\n".join(textos)}
-    if chamadas:
-        mensagem["chamadas"] = chamadas
-    return mensagem
+    texts, calls = [], []
+    for block in blocks:
+        kind = _block_type(block, where)
+        if kind == "text":
+            texts.append(_block_text(block, where))
+        elif kind == "tool_use":
+            if not isinstance(block.get("input"), dict):
+                raise _invalid(f"{where}: tool_use block needs an object input")
+            calls.append({"id": block.get("id"), "name": block.get("name"), "arguments": block["input"]})
+        elif kind == "compaction":
+            summary = block.get("content")
+            if summary is not None and not isinstance(summary, str):
+                raise _invalid(f"{where}: compaction block content must be a string or null")
+            if summary:
+                texts.append(summary)
+        elif kind not in ("thinking", "redacted_thinking"):
+            raise _block_refusal(kind, where)
+    message = {"role": "assistant", "content": "\n".join(texts)}
+    if calls:
+        message["tool_calls"] = calls
+    return message
 
 
-def _mensagem_sistema(conteudo: Any, onde: str) -> tuple[str, list[tuple[str, dict]]]:
+def _system_message(content: Any, where: str) -> tuple[str, list[tuple[str, dict]]]:
     """Split a `system` message into its text and its tool additions.
 
-    @param conteudo String or list of blocks.
-    @param onde Path of the field, for the message.
+    @param content String or list of blocks.
+    @param where Path of the field, for the message.
     @return Texts joined by a line break, and each `tool_addition` as (path of the block, `tool` object).
-    @throws ErroAnthropic Any other block. `tool_removal` is refused because the engine cannot take a tool out of a prompt
+    @throws AnthropicError Any other block. `tool_removal` is refused because the engine cannot take a tool out of a prompt
             from some point of the conversation on.
     """
-    if isinstance(conteudo, str):
-        return conteudo, []
-    if not isinstance(conteudo, list):
-        raise _invalido(f"{onde}: expected text or a list of blocks")
-    textos, adicoes = [], []
-    for posicao, bloco in enumerate(conteudo):
-        tipo = _tipo_do_bloco(bloco, onde)
-        if tipo == "text":
-            textos.append(_texto_do_bloco(bloco, onde))
-        elif tipo == "tool_addition":
-            if not isinstance(bloco.get("tool"), dict):
-                raise _invalido(f"{onde}.{posicao}.tool: required field (object)")
-            adicoes.append((f"{onde}.{posicao}", bloco["tool"]))
-        elif tipo == "tool_removal":
-            raise _invalido(f"{onde}.{posicao}: tool_removal is not supported; the local engine cannot remove a tool "
-                            "mid-conversation")
+    if isinstance(content, str):
+        return content, []
+    if not isinstance(content, list):
+        raise _invalid(f"{where}: expected text or a list of blocks")
+    texts, additions = [], []
+    for position, block in enumerate(content):
+        kind = _block_type(block, where)
+        if kind == "text":
+            texts.append(_block_text(block, where))
+        elif kind == "tool_addition":
+            if not isinstance(block.get("tool"), dict):
+                raise _invalid(f"{where}.{position}.tool: required field (object)")
+            additions.append((f"{where}.{position}", block["tool"]))
+        elif kind == "tool_removal":
+            raise _invalid(f"{where}.{position}: tool_removal is not supported; the local engine cannot remove a tool "
+                           "mid-conversation")
         else:
-            raise _recusa_de_bloco(tipo, onde)
-    return "\n".join(textos), adicoes
+            raise _block_refusal(kind, where)
+    return "\n".join(texts), additions
 
 
-def converter_mensagens(mensagens: Any, leitor: LeitorMidia) -> tuple[list[dict], list[str], list[tuple[str, dict]]]:
+def convert_messages(messages: Any, reader: MediaReader) -> tuple[list[dict], list[str], list[tuple[str, dict]]]:
     """Translate `messages`.
 
-    @param mensagens Value of `messages`.
-    @param leitor Media of the request.
+    @param messages Value of `messages`.
+    @param reader Media of the request.
     @return Contract messages (late `system` ones in place, dropped when blank), texts of the initial `system` messages,
             and the tool additions of all `system` messages, in order.
-    @throws ErroAnthropic Empty list, unknown role, invalid block, or a `tool_result` without a pending `tool_use`.
+    @throws AnthropicError Empty list, unknown role, invalid block, or a `tool_result` without a pending `tool_use`.
     """
-    if not isinstance(mensagens, list) or not mensagens:
-        raise _invalido("messages: must be a non-empty list")
-    convertidas: list[dict] = []
-    textos_sistema: list[str] = []
-    adicoes: list[tuple[str, dict]] = []
-    for indice, mensagem in enumerate(mensagens):
-        if not isinstance(mensagem, dict):
-            raise _invalido(f"messages.{indice}: must be an object")
-        papel, conteudo = mensagem.get("role"), mensagem.get("content")
-        onde = f"messages.{indice}.content"
-        if papel == "system":
-            texto, novas = _mensagem_sistema(conteudo, onde)
-            adicoes.extend(novas)
-            if not convertidas:
-                textos_sistema.append(texto)
-            elif texto.strip():
-                convertidas.append({"papel": "system", "conteudo": texto})
-        elif papel not in ("user", "assistant"):
-            raise _invalido(f"messages.{indice}.role: use 'user', 'assistant' or 'system'")
-        elif isinstance(conteudo, str):
-            convertidas.append({"papel": papel, "conteudo": conteudo})
-        elif not isinstance(conteudo, list):
-            raise _invalido(f"{onde}: expected text or a list of blocks")
-        elif papel == "assistant":
-            convertidas.append(_mensagem_assistente(conteudo, onde))
+    if not isinstance(messages, list) or not messages:
+        raise _invalid("messages: must be a non-empty list")
+    converted_messages: list[dict] = []
+    system_texts: list[str] = []
+    additions: list[tuple[str, dict]] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise _invalid(f"messages.{index}: must be an object")
+        role, content = message.get("role"), message.get("content")
+        where = f"messages.{index}.content"
+        if role == "system":
+            text, new_ones = _system_message(content, where)
+            additions.extend(new_ones)
+            if not converted_messages:
+                system_texts.append(text)
+            elif text.strip():
+                converted_messages.append({"role": "system", "content": text})
+        elif role not in ("user", "assistant"):
+            raise _invalid(f"messages.{index}.role: use 'user', 'assistant' or 'system'")
+        elif isinstance(content, str):
+            converted_messages.append({"role": role, "content": content})
+        elif not isinstance(content, list):
+            raise _invalid(f"{where}: expected text or a list of blocks")
+        elif role == "assistant":
+            converted_messages.append(_assistant_message(content, where))
         else:
-            convertidas.extend(_mensagens_usuario(conteudo, onde, leitor))
-    if not convertidas:
-        raise _invalido("messages: needs at least one 'user' or 'assistant' message")
+            converted_messages.extend(_user_messages(content, where, reader))
+    if not converted_messages:
+        raise _invalid("messages: needs at least one 'user' or 'assistant' message")
     try:
-        validar_historico(convertidas)
-    except ValueError as erro:
-        raise _invalido(f"messages: {erro}") from erro
-    return convertidas, textos_sistema, adicoes
+        validate_history(converted_messages)
+    except ValueError as error:
+        raise _invalid(f"messages: {error}") from error
+    return converted_messages, system_texts, additions
 
 
-def sistema_do_pedido(corpo: dict, textos_sistema: list[str]) -> str:
+def request_system(body: dict, system_texts: list[str]) -> str:
     """Build the system prompt.
 
-    @param corpo Request body.
-    @param textos_sistema Texts of the initial `system` messages.
+    @param body Request body.
+    @param system_texts Texts of the initial `system` messages.
     @return The `system` field and those texts, separated by an empty line; blank ones are dropped.
-    @throws ErroAnthropic Invalid `system`.
+    @throws AnthropicError Invalid `system`.
     """
-    partes = [_textos(corpo.get("system"), "system"), *textos_sistema]
-    return "\n\n".join(parte for parte in partes if parte.strip())
+    parts = [_texts(body.get("system"), "system"), *system_texts]
+    return "\n\n".join(part for part in parts if part.strip())
 
 
-def _ferramenta_do_corpo(ferramenta: Any, onde: str) -> dict:
+def _tool_from_body(tool: Any, where: str) -> dict:
     """Translate a tool definition.
 
-    @param ferramenta Item of `tools`, or `definition` of a `tool_addition`.
-    @param onde Path of the field, for the message.
-    @return Tool in the form of `ferramenta_template`. Fields that do not change the prompt (`cache_control`,
+    @param tool Item of `tools`, or `definition` of a `tool_addition`.
+    @param where Path of the field, for the message.
+    @return Tool in the form of `template_tool`. Fields that do not change the prompt (`cache_control`,
             `defer_loading`, `eager_input_streaming`) stay out.
-    @throws ErroAnthropic Not an object, a tool run by Anthropic, or no `input_schema`.
+    @throws AnthropicError Not an object, a tool run by Anthropic, or no `input_schema`.
     """
-    tipo = _tipo_do_bloco(ferramenta, onde)
-    if tipo not in (None, "custom"):
-        raise _invalido(f"{onde}: '{tipo}' tools (run by Anthropic) are not supported")
-    if not isinstance(ferramenta.get("input_schema"), dict):
-        raise _invalido(f"{onde}.input_schema: required field (object)")
-    return ferramenta_template(ferramenta.get("name"), ferramenta.get("description"), ferramenta["input_schema"])
+    kind = _block_type(tool, where)
+    if kind not in (None, "custom"):
+        raise _invalid(f"{where}: '{kind}' tools (run by Anthropic) are not supported")
+    if not isinstance(tool.get("input_schema"), dict):
+        raise _invalid(f"{where}.input_schema: required field (object)")
+    return template_tool(tool.get("name"), tool.get("description"), tool["input_schema"])
 
 
-def _json_canonico(valor: Any) -> str:
+def _canonical_json(value: Any) -> str:
     """Serialize a JSON value in a single form, to compare definitions.
 
-    @param valor JSON value.
+    @param value JSON value.
     @return JSON with sorted keys. Unlike `==`, it tells `true` from `1`, as the prompt does.
     """
-    return json.dumps(valor, sort_keys=True, ensure_ascii=False)
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
 
-def _juntar_adicoes(lista: list[dict], adicoes: list[tuple[str, dict]]) -> None:
+def _join_additions(list_: list[dict], additions: list[tuple[str, dict]]) -> None:
     """Add the tools of the `tool_addition` blocks to the list, in order.
 
-    @param lista Tools of `tools`, changed in place.
-    @param adicoes Pairs of `converter_mensagens`.
-    @throws ErroAnthropic `tool_reference` to a tool outside `tools`, unknown type, invalid definition, or a different
+    @param list_ Tools of `tools`, changed in place.
+    @param additions Pairs of `convert_messages`.
+    @throws AnthropicError `tool_reference` to a tool outside `tools`, unknown type, invalid definition, or a different
             definition for a name already in the list.
     @llmdoc `tool_reference` only confirms that the name is in `tools`: deferred tools are in the prompt from the start.
             Sending the same definition again changes nothing.
     """
-    por_nome = {ferramenta["function"]["name"]: ferramenta for ferramenta in lista
-                if isinstance(ferramenta["function"].get("name"), str)}
-    declaradas = set(por_nome)
-    for onde, ferramenta in adicoes:
-        tipo = ferramenta.get("type")
-        if tipo == "tool_reference":
-            nome = ferramenta.get("name")
-            if not isinstance(nome, str) or nome not in declaradas:
-                raise _invalido(f"{onde}.tool.name: tool_reference must name a tool declared in tools: {nome!r}")
+    by_name = {tool["function"]["name"]: tool for tool in list_
+               if isinstance(tool["function"].get("name"), str)}
+    declared = set(by_name)
+    for where, tool in additions:
+        kind = tool.get("type")
+        if kind == "tool_reference":
+            name = tool.get("name")
+            if not isinstance(name, str) or name not in declared:
+                raise _invalid(f"{where}.tool.name: tool_reference must name a tool declared in tools: {name!r}")
             continue
-        if tipo != "tool_definition":
-            raise _invalido(f"{onde}.tool.type: use 'tool_reference' or 'tool_definition' (got {tipo!r})")
-        nova = _ferramenta_do_corpo(ferramenta.get("definition"), f"{onde}.tool.definition")
+        if kind != "tool_definition":
+            raise _invalid(f"{where}.tool.type: use 'tool_reference' or 'tool_definition' (got {kind!r})")
+        new_one = _tool_from_body(tool.get("definition"), f"{where}.tool.definition")
         try:
-            validar_ferramentas([nova])
-        except ValueError as erro:
-            raise _invalido(f"{onde}.tool.definition: {erro}") from erro
-        nome = nova["function"]["name"]
-        if nome not in por_nome:
-            lista.append(nova)
-            por_nome[nome] = nova
-        elif _json_canonico(por_nome[nome]) != _json_canonico(nova):
-            raise _invalido(f"{onde}.tool.definition: tool {nome!r} already exists with a different definition; "
-                            "the local engine cannot replace a definition mid-conversation")
+            validate_tools([new_one])
+        except ValueError as error:
+            raise _invalid(f"{where}.tool.definition: {error}") from error
+        name = new_one["function"]["name"]
+        if name not in by_name:
+            list_.append(new_one)
+            by_name[name] = new_one
+        elif _canonical_json(by_name[name]) != _canonical_json(new_one):
+            raise _invalid(f"{where}.tool.definition: tool {name!r} already exists with a different definition; "
+                           "the local engine cannot replace a definition mid-conversation")
 
 
-def converter_ferramentas(corpo: dict, adicoes: list[tuple[str, dict]]) -> dict[str, Any]:
+def convert_tools(body: dict, additions: list[tuple[str, dict]]) -> dict[str, Any]:
     """Translate `tools`, the tool additions and `tool_choice`.
 
-    @param corpo Request body.
-    @param adicoes Tool additions of `converter_mensagens`.
-    @return `ferramentas`, `escolha_ferramenta` and `chamada_unica`, each only when it applies. Empty without tools or
+    @param body Request body.
+    @param additions Tool additions of `convert_messages`.
+    @return `tools`, `tool_choice` and `single_call`, each only when it applies. Empty without tools or
             with `tool_choice` `none`. A null `tool_choice` counts as `auto`.
-    @throws ErroAnthropic Malformed tools, addition or choice, or a forced choice of a tool that is not in the list.
+    @throws AnthropicError Malformed tools, addition or choice, or a forced choice of a tool that is not in the list.
     """
-    ferramentas = corpo.get("tools")
-    if ferramentas is not None and not isinstance(ferramentas, list):
-        raise _invalido("tools: must be a list")
-    lista = [_ferramenta_do_corpo(ferramenta, f"tools.{indice}") for indice, ferramenta in enumerate(ferramentas or [])]
-    _juntar_adicoes(lista, adicoes)
-    escolha_bruta = corpo.get("tool_choice")
-    if escolha_bruta is None:
-        escolha_bruta = {"type": "auto"}
-    if not isinstance(escolha_bruta, dict) or escolha_bruta.get("type") not in ("auto", "any", "tool", "none"):
-        raise _invalido("tool_choice: type must be auto, any, tool or none")
-    sem_paralelas = escolha_bruta.get("disable_parallel_tool_use", False)
-    if not isinstance(sem_paralelas, bool):
-        raise _invalido("tool_choice.disable_parallel_tool_use: must be a boolean")
-    campos: dict[str, Any] = {}
-    if lista:
-        campos["ferramentas"] = lista
+    tools = body.get("tools")
+    if tools is not None and not isinstance(tools, list):
+        raise _invalid("tools: must be a list")
+    list_ = [_tool_from_body(tool, f"tools.{index}") for index, tool in enumerate(tools or [])]
+    _join_additions(list_, additions)
+    raw_choice = body.get("tool_choice")
+    if raw_choice is None:
+        raw_choice = {"type": "auto"}
+    if not isinstance(raw_choice, dict) or raw_choice.get("type") not in ("auto", "any", "tool", "none"):
+        raise _invalid("tool_choice: type must be auto, any, tool or none")
+    without_parallel = raw_choice.get("disable_parallel_tool_use", False)
+    if not isinstance(without_parallel, bool):
+        raise _invalid("tool_choice.disable_parallel_tool_use: must be a boolean")
+    fields: dict[str, Any] = {}
+    if list_:
+        fields["tools"] = list_
     try:
-        preparar_ferramentas(campos)
-    except ValueError as erro:
-        raise _invalido(f"tools: {erro}") from erro
-    if escolha_bruta["type"] == "none":
+        prepare_tools(fields)
+    except ValueError as error:
+        raise _invalid(f"tools: {error}") from error
+    if raw_choice["type"] == "none":
         return {}
-    if escolha_bruta["type"] == "tool":
-        escolha = {"tipo": "especifica", "nome": escolha_bruta.get("name")}
+    if raw_choice["type"] == "tool":
+        choice = {"type": "specific", "name": raw_choice.get("name")}
     else:
-        escolha = ESCOLHAS[escolha_bruta["type"]]
-    if escolha is not None:
-        campos["escolha_ferramenta"] = escolha
-    if lista and sem_paralelas:
-        campos["chamada_unica"] = True
+        choice = CHOICES[raw_choice["type"]]
+    if choice is not None:
+        fields["tool_choice"] = choice
+    if list_ and without_parallel:
+        fields["single_call"] = True
     try:
-        preparar_ferramentas(campos)
-    except ValueError as erro:
-        raise _invalido(f"tool_choice: {erro}") from erro
-    return campos
+        prepare_tools(fields)
+    except ValueError as error:
+        raise _invalid(f"tool_choice: {error}") from error
+    return fields
 
 
-def converter_raciocinio(thinking: Any, forcada: bool) -> dict[str, Any]:
+def convert_thinking(thinking: Any, forced: bool) -> dict[str, Any]:
     """Translate the `thinking` field.
 
     @param thinking Value of the field, or None.
-    @param forcada True when `tool_choice` forces a call.
-    @return `{"variaveis_template": {"enable_thinking": bool}}`, or empty to keep the default of the engine.
-    @throws ErroAnthropic Malformed field, `enabled` without a `budget_tokens` of at least 1024, or thinking on with a
+    @param forced True when `tool_choice` forces a call.
+    @return `{"template_variables": {"enable_thinking": bool}}`, or empty to keep the default of the engine.
+    @throws AnthropicError Malformed field, `enabled` without a `budget_tokens` of at least 1024, or thinking on with a
             forced call, which the official API refuses too.
     """
     if thinking is None:
         return {}
     if not isinstance(thinking, dict):
-        raise _invalido("thinking: must be an object with a type field")
-    tipo = thinking.get("type")
-    if tipo == "disabled":
-        return {"variaveis_template": {"enable_thinking": False}}
-    if tipo not in ("enabled", "adaptive"):
-        raise _invalido("thinking.type: use 'enabled', 'disabled' or 'adaptive'")
-    if tipo == "enabled":
-        orcamento = thinking.get("budget_tokens")
-        if isinstance(orcamento, bool) or not isinstance(orcamento, int) or orcamento < 1024:
-            raise _invalido("thinking.budget_tokens: must be an integer greater than or equal to 1024")
-    if forcada:
-        raise _invalido("thinking: tool_choice any or tool forces the tool call and turns thinking off; "
-                        "use thinking disabled or tool_choice auto")
-    return {"variaveis_template": {"enable_thinking": True}}
+        raise _invalid("thinking: must be an object with a type field")
+    kind = thinking.get("type")
+    if kind == "disabled":
+        return {"template_variables": {"enable_thinking": False}}
+    if kind not in ("enabled", "adaptive"):
+        raise _invalid("thinking.type: use 'enabled', 'disabled' or 'adaptive'")
+    if kind == "enabled":
+        budget = thinking.get("budget_tokens")
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1024:
+            raise _invalid("thinking.budget_tokens: must be an integer greater than or equal to 1024")
+    if forced:
+        raise _invalid("thinking: tool_choice any or tool forces the tool call and turns thinking off; "
+                       "use thinking disabled or tool_choice auto")
+    return {"template_variables": {"enable_thinking": True}}
 
 
-def _conferir_corpo(contexto: dict) -> dict:
+def _check_body(context: dict) -> dict:
     """Read the body and check the requested model, on both routes.
 
-    @param contexto Route context.
+    @param context Route context.
     @return Body.
-    @throws ErroAnthropic `invalid_request_error` when the body is not an object or has no `model`; `not_found_error` (404)
+    @throws AnthropicError `invalid_request_error` when the body is not an object or has no `model`; `not_found_error` (404)
             when the switch controller refuses the model.
     """
-    corpo = contexto.get("corpo")
-    if not isinstance(corpo, dict):
-        raise _invalido("request body must be a JSON object")
-    modelo = corpo.get("model")
-    if not isinstance(modelo, str) or not modelo:
-        raise _invalido("model: required field")
-    recusa = contexto["troca"].recusar_modelo(modelo, contexto["motor"].metadados_modelo())
-    if recusa is not None:
-        raise ErroAnthropic("not_found_error", recusa)
-    return corpo
+    body = context.get("body")
+    if not isinstance(body, dict):
+        raise _invalid("request body must be a JSON object")
+    model = body.get("model")
+    if not isinstance(model, str) or not model:
+        raise _invalid("model: required field")
+    refusal = context["switch"].refuse_model(model, context["engine"].model_metadata())
+    if refusal is not None:
+        raise AnthropicError("not_found_error", refusal)
+    return body
 
 
-def converter_prompt(corpo: dict, leitor: LeitorMidia) -> Pedido:
+def convert_prompt(body: dict, reader: MediaReader) -> Request:
     """Translate the fields that shape the prompt, the same way to generate and to count.
 
-    @param corpo Checked body.
-    @param leitor Media of the request.
-    @return Request with the model asked by the client, `sistema`, `mensagens`, tools and `variaveis_template`.
-    @throws ErroAnthropic Invalid field.
+    @param body Checked body.
+    @param reader Media of the request.
+    @return Request with the model asked by the client, `system`, `messages`, tools and `template_variables`.
+    @throws AnthropicError Invalid field.
     @llmdoc Messages come before tools, because their `tool_addition` blocks enter the tool list.
     """
-    mensagens, textos_sistema, adicoes = converter_mensagens(corpo.get("messages"), leitor)
-    ferramentas = converter_ferramentas(corpo, adicoes)
-    return {"modelo": corpo["model"], "sistema": sistema_do_pedido(corpo, textos_sistema), "mensagens": mensagens,
-            **ferramentas, **converter_raciocinio(corpo.get("thinking"), "escolha_ferramenta" in ferramentas)}
+    messages, system_texts, additions = convert_messages(body.get("messages"), reader)
+    tools = convert_tools(body, additions)
+    return {"model": body["model"], "system": request_system(body, system_texts), "messages": messages,
+            **tools, **convert_thinking(body.get("thinking"), "tool_choice" in tools)}
 
 
-def converter_corpo(corpo: dict, motor: Motor) -> Pedido:
+def convert_body(body: dict, engine: Engine) -> Request:
     """Translate the body of `POST /v1/messages`.
 
-    @param corpo Checked body. `metadata` and unknown fields are ignored.
-    @param motor Engine of the route.
+    @param body Checked body. `metadata` and unknown fields are ignored.
+    @param engine Engine of the route.
     @return Complete request.
-    @throws ErroAnthropic Invalid field, or `api_error` when the engine cannot give its sampling defaults.
+    @throws AnthropicError Invalid field, or `api_error` when the engine cannot give its sampling defaults.
     """
-    max_tokens = corpo.get("max_tokens")
+    max_tokens = body.get("max_tokens")
     if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
-        raise _invalido("max_tokens: must be an integer greater than zero")
-    pedido = converter_prompt(corpo, LeitorMidia(motor))
+        raise _invalid("max_tokens: must be an integer greater than zero")
+    request = convert_prompt(body, MediaReader(engine))
     try:
-        pedido.update(ler_amostragem(corpo, motor, raciocinio_ativo(pedido, motor.capacidades), TEMPERATURA_MAX))
-    except ParametroInvalido as erro:
-        raise _invalido(f"{erro.parametro}: {erro.regra}") from erro
-    except ErroPadroesMotor as erro:
-        raise ErroAnthropic("api_error", f"engine: invalid sampling configuration: {erro}") from erro
-    parar = [] if corpo.get("stop_sequences") is None else corpo["stop_sequences"]
-    if not isinstance(parar, list) or not all(isinstance(item, str) for item in parar):
-        raise _invalido("stop_sequences: must be a list of strings")
-    pedido.update(id="msg_" + uuid.uuid4().hex[:24], max_tokens=max_tokens, parar=parar)
-    return pedido
+        request.update(read_sampling(body, engine, thinking_active(request, engine.capabilities), MAX_TEMPERATURE))
+    except InvalidParameter as error:
+        raise _invalid(f"{error.parameter}: {error.rule}") from error
+    except EngineDefaultsError as error:
+        raise AnthropicError("api_error", f"engine: invalid sampling configuration: {error}") from error
+    stop = [] if body.get("stop_sequences") is None else body["stop_sequences"]
+    if not isinstance(stop, list) or not all(isinstance(item, str) for item in stop):
+        raise _invalid("stop_sequences: must be a list of strings")
+    request.update(id="msg_" + uuid.uuid4().hex[:24], max_tokens=max_tokens, stop=stop)
+    return request
 
 
-def _classe_erro(evento: dict) -> str:
-    """Choose the error type of an `erro` event.
+def _error_class(event: dict) -> str:
+    """Choose the error type of an `error` event.
 
-    @param evento `erro` event.
+    @param event `error` event.
     @return `invalid_request_error` for a refused request, `overloaded_error` during a model switch (the type clients of
             the API retry), `api_error` otherwise.
     """
-    if evento.get("pedido_invalido") is True:
+    if event.get("invalid_request") is True:
         return "invalid_request_error"
-    return "overloaded_error" if evento.get("troca_modelo") is True else "api_error"
+    return "overloaded_error" if event.get("model_switch") is True else "api_error"
 
 
-def _erro_do_evento(evento: dict) -> ErroAnthropic:
-    """Translate an `erro` event.
+def _error_from_event(event: dict) -> AnthropicError:
+    """Translate an `error` event.
 
-    @param evento `erro` event.
+    @param event `error` event.
     @return Error ready to raise.
     """
-    return ErroAnthropic(_classe_erro(evento), f"engine: {evento.get('mensagem', 'error without a message')}")
+    return AnthropicError(_error_class(event), f"engine: {event.get('message', 'error without a message')}")
 
 
-def _erro_da_excecao(erro: Exception) -> ErroAnthropic:
-    """Translate an exception of `conferir_pedido` or `contar_tokens`.
+def _error_from_exception(error: Exception) -> AnthropicError:
+    """Translate an exception of `check_request` or `count_tokens`.
 
-    @param erro Exception.
+    @param error Exception.
     @return `invalid_request_error` for a refusal or a malformed request, `overloaded_error` during a model switch,
             `api_error` for any other failure.
     """
-    if isinstance(erro, ErroTrocaModeloEmAndamento):
-        return ErroAnthropic("overloaded_error", f"engine: {erro}")
-    if isinstance(erro, ValueError):
-        return _invalido(f"engine: {erro}")
-    return ErroAnthropic("api_error", f"engine: {type(erro).__name__}: {erro}")
+    if isinstance(error, ModelSwitchInProgress):
+        return AnthropicError("overloaded_error", f"engine: {error}")
+    if isinstance(error, ValueError):
+        return _invalid(f"engine: {error}")
+    return AnthropicError("api_error", f"engine: {type(error).__name__}: {error}")
 
 
-def _primeiro_evento(eventos: Iterator[dict]) -> dict:
-    """Read the `inicio` event, needed before `message_start`, which already carries `input_tokens`.
+def _first_event(events: Iterator[dict]) -> dict:
+    """Read the `start` event, needed before `message_start`, which already carries `input_tokens`.
 
-    @param eventos Events of the engine.
-    @return `inicio` event.
-    @throws ErroAnthropic Error, unexpected event or end before it.
+    @param events Events of the engine.
+    @return `start` event.
+    @throws AnthropicError Error, unexpected event or end before it.
     """
-    for evento in eventos:
-        tipo = evento.get("tipo")
-        if tipo == "inicio":
-            return evento
-        if tipo == "erro":
-            raise _erro_do_evento(evento)
-        if tipo != "fase":
-            raise ErroAnthropic("api_error", f"engine: unexpected event before the start: {tipo}")
-    raise ErroAnthropic("api_error", "engine: ended without a start event")
+    for event in events:
+        kind = event.get("type")
+        if kind == "start":
+            return event
+        if kind == "error":
+            raise _error_from_event(event)
+        if kind != "phase":
+            raise AnthropicError("api_error", f"engine: unexpected event before the start: {kind}")
+    raise AnthropicError("api_error", "engine: ended without a start event")
 
 
-def _mensagem_base(pedido: Pedido, conteudo: list, uso: dict) -> dict:
+def _base_message(request: Request, content: list, usage: dict) -> dict:
     """Build the `message` object of the stream and of the JSON answer.
 
-    @param pedido Request, with the id and the model name asked by the client.
-    @param conteudo Content blocks.
-    @param uso `usage` object.
+    @param request Request, with the id and the model name asked by the client.
+    @param content Content blocks.
+    @param usage `usage` object.
     @return Message with a null `stop_reason`.
     """
-    return {"id": pedido["id"], "type": "message", "role": "assistant", "model": pedido["modelo"], "content": conteudo,
-            "stop_reason": None, "stop_sequence": None, "usage": uso}
+    return {"id": request["id"], "type": "message", "role": "assistant", "model": request["model"], "content": content,
+            "stop_reason": None, "stop_sequence": None, "usage": usage}
 
 
-def _uso(inicio: dict, fim: dict | None = None) -> dict:
+def _uso(start_event: dict, end: dict | None = None) -> dict:
     """Build the `usage` object.
 
-    @param inicio `inicio` event, whose cache reuse is an estimate.
-    @param fim `fim` event, with the output tokens and the real cache reuse; None at the start of a stream.
+    @param start_event `start` event, whose cache reuse is an estimate.
+    @param end `end` event, with the output tokens and the real cache reuse; None at the start of a stream.
     @return Usage in which, as in the API, `input_tokens` leaves out the tokens read from the cache.
     """
-    fim = fim or {}
-    prompt, reaproveitados = tokens_do_prompt(int(inicio.get("tokens_prompt", 0)),
-                                              int(inicio.get("tokens_reaproveitados", 0)), fim)
-    return {"input_tokens": prompt - reaproveitados, "output_tokens": int(fim.get("tokens_saida", 0)),
-            "cache_read_input_tokens": reaproveitados}
+    end = end or {}
+    prompt, reused = resolve_prompt_tokens(int(start_event.get("prompt_tokens", 0)),
+                                           int(start_event.get("reused_tokens", 0)), end)
+    return {"input_tokens": prompt - reused, "output_tokens": int(end.get("output_tokens", 0)),
+            "cache_read_input_tokens": reused}
 
 
-def _parada(evento_fim: dict, parar: list[str]) -> dict:
+def _stop(end_event: dict, stop: list[str]) -> dict:
     """Build `stop_reason` and `stop_sequence`.
 
-    @param evento_fim `fim` event.
-    @param parar Stop sequences of the request.
+    @param end_event `end` event.
+    @param stop Stop sequences of the request.
     @return Both fields. The sequence is the one the engine reports or, without it, the only one of the request.
-    @throws ErroAnthropic Unknown reason.
+    @throws AnthropicError Unknown reason.
     """
-    motivo = evento_fim.get("motivo")
-    if motivo not in MOTIVOS:
-        raise ErroAnthropic("api_error", f"engine: unknown finish reason: {motivo}")
-    sequencia = None
-    if motivo == "parada":
-        sequencia = evento_fim.get("sequencia_parada")
-        if not isinstance(sequencia, str):
-            sequencia = parar[0] if len(parar) == 1 else None
-    return {"stop_reason": MOTIVOS[motivo], "stop_sequence": sequencia}
+    reason = end_event.get("reason")
+    if reason not in REASONS:
+        raise AnthropicError("api_error", f"engine: unknown finish reason: {reason}")
+    sequence = None
+    if reason == "stop_sequence":
+        sequence = end_event.get("matched_stop")
+        if not isinstance(sequence, str):
+            sequence = stop[0] if len(stop) == 1 else None
+    return {"stop_reason": REASONS[reason], "stop_sequence": sequence}
 
 
-def _bloco_tool_use(evento: dict, entrada: dict) -> dict:
-    """Build the `tool_use` block of a `chamada` event.
+def _tool_use_block(event: dict, entry: dict) -> dict:
+    """Build the `tool_use` block of a `tool_call` event.
 
-    @param evento `chamada` event.
-    @param entrada Value of `input` (empty in the `content_block_start` of a stream).
+    @param event `tool_call` event.
+    @param entry Value of `input` (empty in the `content_block_start` of a stream).
     @return Block.
     """
-    return {"type": "tool_use", "id": PREFIXO_ID_FERRAMENTA + evento["id"], "name": evento["nome"], "input": entrada}
+    return {"type": "tool_use", "id": TOOL_ID_PREFIX + event["id"], "name": event["name"], "input": entry}
 
 
-def _bloco_vazio(tipo: str) -> dict:
+def _empty_block(kind: str) -> dict:
     """Build an empty `text` or `thinking` block.
 
-    @param tipo Value of BLOCOS_DE_DELTA.
+    @param kind Value of DELTA_BLOCKS.
     @return Block; the engine does not sign its thinking, so `signature` is empty.
     """
-    if tipo == "thinking":
+    if kind == "thinking":
         return {"type": "thinking", "thinking": "", "signature": ""}
     return {"type": "text", "text": ""}
 
 
-def tratar_mensagens(contexto: dict) -> dict:
+def handle_messages(context: dict) -> dict:
     """Answer `POST /v1/messages`.
 
-    @param contexto Route context.
+    @param context Route context.
     @return JSON or SSE response.
     @llmdoc The request is checked in the engine before choosing between JSON and SSE.
     """
-    motor = contexto["motor"]
+    engine = context["engine"]
     try:
-        corpo = _conferir_corpo(contexto)
-        if not isinstance(corpo.get("stream"), (bool, type(None))):
-            raise _invalido("stream: must be a boolean")
-        pedido = converter_corpo(corpo, motor)
+        body = _check_body(context)
+        if not isinstance(body.get("stream"), (bool, type(None))):
+            raise _invalid("stream: must be a boolean")
+        request = convert_body(body, engine)
         try:
-            motor.conferir_pedido(pedido)
-            fluxo = bool(corpo.get("stream"))
-            eventos = abrir_geracao(motor, pedido, None if fluxo else contexto.get("cliente_desconectou"))
-        except Exception as erro:
-            raise _erro_da_excecao(erro) from erro
-        if fluxo:
-            return {"status": 200, "cabecalhos": {"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
-                    "sse": FluxoGeracao(gerar_fluxo(eventos, pedido), eventos)}
-        return {"status": 200, "cabecalhos": {"Content-Type": "application/json"}, "json": gerar_resposta(eventos, pedido)}
-    except ErroAnthropic as erro:
-        return resposta_erro(erro.tipo, erro.mensagem)
+            engine.check_request(request)
+            stream = bool(body.get("stream"))
+            events = open_generation(engine, request, None if stream else context.get("client_disconnected"))
+        except Exception as error:
+            raise _error_from_exception(error) from error
+        if stream:
+            return {"status": 200, "headers": {"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
+                    "sse": GenerationStream(generate_stream(events, request), events)}
+        return {"status": 200, "headers": {"Content-Type": "application/json"}, "json": generate_response(events, request)}
+    except AnthropicError as error:
+        return error_response(error.kind, error.message)
 
 
-def gerar_resposta(eventos: Iterator[dict], pedido: Pedido) -> dict:
+def generate_response(events: Iterator[dict], request: Request) -> dict:
     """Consume a generation and build the whole message.
 
-    @param eventos Generation opened with `abrir_geracao`; closed at the end.
-    @param pedido Checked request.
+    @param events Generation opened with `open_generation`; closed at the end.
+    @param request Checked request.
     @return Message with the `thinking`, `text` and `tool_use` blocks in order; without any content, an empty `text` block.
-    @throws ErroAnthropic Failure of the engine, or call arguments with a non-finite number.
+    @throws AnthropicError Failure of the engine, or call arguments with a non-finite number.
     """
     try:
-        inicio = _primeiro_evento(eventos)
-        conteudo: list[dict] = []
-        for evento in eventos:
-            tipo = evento.get("tipo")
-            if tipo in BLOCOS_DE_DELTA:
-                delta = evento.get("delta", "")
+        start_event = _first_event(events)
+        content: list[dict] = []
+        for event in events:
+            kind = event.get("type")
+            if kind in DELTA_BLOCKS:
+                delta = event.get("delta", "")
                 if not delta:
                     continue
-                tipo_bloco = BLOCOS_DE_DELTA[tipo]
-                if not conteudo or conteudo[-1]["type"] != tipo_bloco:
-                    conteudo.append(_bloco_vazio(tipo_bloco))
-                conteudo[-1][tipo_bloco] += delta
-            elif tipo == "chamada":
+                block_type = DELTA_BLOCKS[kind]
+                if not content or content[-1]["type"] != block_type:
+                    content.append(_empty_block(block_type))
+                content[-1][block_type] += delta
+            elif kind == "tool_call":
                 # The core serializes `input` with the rest of the body, so non-finite numbers are refused here.
-                serializar_argumentos(evento["argumentos"])
-                conteudo.append(_bloco_tool_use(evento, evento["argumentos"]))
-            elif tipo == "fim":
-                mensagem = _mensagem_base(pedido, conteudo or [_bloco_vazio("text")],
-                                          _uso(inicio, evento))
-                return {**mensagem, **_parada(evento, pedido["parar"])}
-            elif tipo == "erro":
-                raise _erro_do_evento(evento)
-    except ErroAnthropic:
+                serialize_arguments(event["arguments"])
+                content.append(_tool_use_block(event, event["arguments"]))
+            elif kind == "end":
+                message = _base_message(request, content or [_empty_block("text")],
+                                        _uso(start_event, event))
+                return {**message, **_stop(event, request["stop"])}
+            elif kind == "error":
+                raise _error_from_event(event)
+    except AnthropicError:
         raise
-    except Exception as erro:
-        raise ErroAnthropic("api_error", f"engine: {type(erro).__name__}: {erro}") from erro
+    except Exception as error:
+        raise AnthropicError("api_error", f"engine: {type(error).__name__}: {error}") from error
     finally:
-        eventos.close()
-    raise ErroAnthropic("api_error", "engine: ended without an end event")
+        events.close()
+    raise AnthropicError("api_error", "engine: ended without an end event")
 
 
-def gerar_fluxo(eventos: Iterator[dict], pedido: Pedido) -> Iterator[str]:
+def generate_stream(events: Iterator[dict], request: Request) -> Iterator[str]:
     """Produce the SSE blocks of a message.
 
-    @param eventos Generation opened with `abrir_geracao`.
-    @param pedido Checked request.
+    @param events Generation opened with `open_generation`.
+    @param request Checked request.
     @return `message_start`, `ping`, content blocks with increasing indexes, `message_delta` and `message_stop`; a failure
             becomes an `error` event and ends the stream.
     @llmdoc A block opens at its first delta and closes when another type or a call arrives, so there is no empty text
-            block before a `tool_use`. Each `fase` event becomes an extra `ping`. `message_delta` repeats the input
+            block before a `tool_use`. Each `phase` event becomes an extra `ping`. `message_delta` repeats the input
             tokens, since the cache reuse of `message_start` is an estimate.
     """
-    def bloco(nome: str, **dados: Any) -> str:
+    def block(name: str, **data: Any) -> str:
         """Format an event whose `type` repeats its name.
 
-        @param nome Event name.
-        @param dados Other fields.
+        @param name Event name.
+        @param data Other fields.
         @return SSE block.
         """
-        return _bloco_sse(nome, {"type": nome, **dados})
+        return _sse_block(name, {"type": name, **data})
 
     try:
-        inicio = _primeiro_evento(eventos)
-        yield bloco("message_start", message=_mensagem_base(pedido, [], _uso(inicio)))
-        yield bloco("ping")
-        indice, aberto = -1, None
-        for evento in eventos:
-            tipo = evento.get("tipo")
-            if tipo == "fase":
-                yield bloco("ping")
-            elif tipo in BLOCOS_DE_DELTA:
-                delta = evento.get("delta", "")
+        start_event = _first_event(events)
+        yield block("message_start", message=_base_message(request, [], _uso(start_event)))
+        yield block("ping")
+        index, is_open = -1, None
+        for event in events:
+            kind = event.get("type")
+            if kind == "phase":
+                yield block("ping")
+            elif kind in DELTA_BLOCKS:
+                delta = event.get("delta", "")
                 if not delta:
                     continue
-                tipo_bloco = BLOCOS_DE_DELTA[tipo]
-                if aberto != tipo_bloco:
-                    if aberto is not None:
-                        yield bloco("content_block_stop", index=indice)
-                    indice, aberto = indice + 1, tipo_bloco
-                    yield bloco("content_block_start", index=indice, content_block=_bloco_vazio(tipo_bloco))
-                yield bloco("content_block_delta", index=indice,
-                            delta={"type": DELTAS_SSE[tipo_bloco], tipo_bloco: delta})
-            elif tipo == "chamada":
-                argumentos = serializar_argumentos(evento["argumentos"])
-                if aberto is not None:
-                    yield bloco("content_block_stop", index=indice)
-                    aberto = None
-                indice += 1
-                yield bloco("content_block_start", index=indice, content_block=_bloco_tool_use(evento, {}))
-                yield bloco("content_block_delta", index=indice,
-                            delta={"type": "input_json_delta", "partial_json": argumentos})
-                yield bloco("content_block_stop", index=indice)
-            elif tipo == "fim":
-                eventos.close()  # the slot is free before the end of the answer is written
-                parada = _parada(evento, pedido["parar"])
-                if indice < 0:
-                    indice, aberto = 0, "text"
-                    yield bloco("content_block_start", index=0, content_block=_bloco_vazio("text"))
-                if aberto is not None:
-                    yield bloco("content_block_stop", index=indice)
-                yield bloco("message_delta", delta=parada, usage=_uso(inicio, evento))
-                yield bloco("message_stop")
+                block_type = DELTA_BLOCKS[kind]
+                if is_open != block_type:
+                    if is_open is not None:
+                        yield block("content_block_stop", index=index)
+                    index, is_open = index + 1, block_type
+                    yield block("content_block_start", index=index, content_block=_empty_block(block_type))
+                yield block("content_block_delta", index=index,
+                            delta={"type": DELTAS_SSE[block_type], block_type: delta})
+            elif kind == "tool_call":
+                arguments = serialize_arguments(event["arguments"])
+                if is_open is not None:
+                    yield block("content_block_stop", index=index)
+                    is_open = None
+                index += 1
+                yield block("content_block_start", index=index, content_block=_tool_use_block(event, {}))
+                yield block("content_block_delta", index=index,
+                            delta={"type": "input_json_delta", "partial_json": arguments})
+                yield block("content_block_stop", index=index)
+            elif kind == "end":
+                events.close()  # the slot is free before the end of the answer is written
+                stop_match = _stop(event, request["stop"])
+                if index < 0:
+                    index, is_open = 0, "text"
+                    yield block("content_block_start", index=0, content_block=_empty_block("text"))
+                if is_open is not None:
+                    yield block("content_block_stop", index=index)
+                yield block("message_delta", delta=stop_match, usage=_uso(start_event, event))
+                yield block("message_stop")
                 return
-            elif tipo == "erro":
-                raise _erro_do_evento(evento)
-        raise ErroAnthropic("api_error", "engine: ended without an end event")
-    except ErroAnthropic as erro:
-        yield bloco("error", error={"type": erro.tipo, "message": erro.mensagem})
-    except Exception as erro:
-        yield bloco("error", error={"type": "api_error", "message": f"engine: {type(erro).__name__}: {erro}"})
+            elif kind == "error":
+                raise _error_from_event(event)
+        raise AnthropicError("api_error", "engine: ended without an end event")
+    except AnthropicError as error:
+        yield block("error", error={"type": error.kind, "message": error.message})
+    except Exception as error:
+        yield block("error", error={"type": "api_error", "message": f"engine: {type(error).__name__}: {error}"})
 
 
-def tratar_contagem(contexto: dict) -> dict:
+def handle_count(context: dict) -> dict:
     """Answer `POST /v1/messages/count_tokens`.
 
-    @param contexto Route context.
+    @param context Route context.
     @return `{"input_tokens": n}`, or an error.
-    @llmdoc The body goes through the same `converter_prompt` as the generation, so both agree on the prompt.
+    @llmdoc The body goes through the same `convert_prompt` as the generation, so both agree on the prompt.
     """
-    motor = contexto["motor"]
+    engine = context["engine"]
     try:
-        pedido = converter_prompt(_conferir_corpo(contexto), LeitorMidia(motor, so_contagem=True))
+        request = convert_prompt(_check_body(context), MediaReader(engine, count_only=True))
         try:
-            total = int(motor.contar_tokens(pedido))
-        except Exception as erro:
-            raise _erro_da_excecao(erro) from erro
-    except ErroAnthropic as erro:
-        return resposta_erro(erro.tipo, erro.mensagem)
-    return {"status": 200, "cabecalhos": {"Content-Type": "application/json"}, "json": {"input_tokens": total}}
+            total = int(engine.count_tokens(request))
+        except Exception as error:
+            raise _error_from_exception(error) from error
+    except AnthropicError as error:
+        return error_response(error.kind, error.message)
+    return {"status": 200, "headers": {"Content-Type": "application/json"}, "json": {"input_tokens": total}}

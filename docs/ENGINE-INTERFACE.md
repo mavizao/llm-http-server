@@ -3,72 +3,72 @@
 Everything an engine needs is in `llm_http_server.contract`; the docstrings there are the reference, and this page is the tour.
 Dependencies go one way: the engine imports the package, never the opposite.
 
-Identifiers and internal dictionary keys are in Portuguese. Everything that leaves the process is in English:
-`llm_http_server.core.public_api` translates keys and enumerated values once, on the way out.
+The keys and the enumerated values of the state, the events and the metrics reach the clients as the engine wrote them, so
+treat them as part of the public API.
 
 ## Composition
 
-| Field of `Composicao` | What it is | Default |
+| Field of `Composition` | What it is | Default |
 |---|---|---|
-| `marca` | Name, letter, browser storage prefix, metrics extension key, token variables | required |
-| `motor` | The engine | required |
-| `troca` | Model catalog and model switch | `SemTroca`: one model, no switch |
-| `leitores` | System metric readers | none |
+| `brand` | Name, letter, browser storage prefix, metrics extension key, token variables | required |
+| `engine` | The engine | required |
+| `switch` | Model catalog and model switch | `NoSwitch`: one model, no switch |
+| `readers` | System metric readers | none |
 
-`llm_http_server.app.executar(composition, options)` runs the server and returns the process exit code.
+`llm_http_server.app.run(composition, options)` runs the server and returns the process exit code.
 
 ## Capabilities
 
-`Motor.capacidades` is fixed while the process lives.
+`Engine.capabilities` is fixed while the process lives.
 
 | Field | Meaning |
 |---|---|
-| `vagas` | Simultaneous generations |
-| `contexto_max` | Context tokens per slot |
-| `midias` | Media the engine reads: `imagem`, `video`, `pdf` (scanned) |
-| `parametros` | Optional request parameters it uses: `top_p`, `top_k`, `seed`, `presence_penalty`, `thinking_budget`, `anti_loop` |
-| `raciocinio_padrao` | Thinking on when the client does not choose |
-| `esforcos_raciocinio` | Thinking efforts it accepts |
-| `rotulos_esforco` | Names the chat shows for those efforts, such as `{"medium": "High"}`; without a name, the usual one |
-| `max_tokens_padrao`, `saida_maxima` | Default and largest output |
-| `tokens_midia_max` | Media tokens per request, or None |
+| `slots` | Simultaneous generations |
+| `max_context` | Context tokens per slot |
+| `media` | Media the engine reads: `image`, `video`, `pdf` (scanned) |
+| `parameters` | Optional request parameters it uses: `top_p`, `top_k`, `seed`, `presence_penalty`, `thinking_budget`, `anti_loop` |
+| `default_thinking` | Thinking on when the client does not choose |
+| `thinking_efforts` | Thinking efforts it accepts |
+| `thinking_effort_labels` | Names the chat shows for those efforts, such as `{"medium": "High"}`; without a name, the usual one |
+| `default_max_tokens`, `max_output_tokens` | Default and largest output |
+| `max_media_tokens` | Media tokens per request, or None |
 
-A parameter outside `parametros` is validated, then ignored. The chat page enables attachments from `midias`.
+A parameter outside `parameters` is validated, then ignored. The chat page enables attachments from `media`.
 
 ## Methods
 
 | Method | When it runs |
 |---|---|
-| `conferir_pedido(pedido)` | Before the response is opened. Raise `PedidoInvalido` or `ValueError` to answer 400 |
-| `contar_tokens(pedido)` | Token counting route |
-| `gerar(pedido)` | Generation, inside a slot. Closing the iterator cancels it |
-| `estado()` | Dashboard, health and metrics; must be cheap and thread safe |
-| `metadados_modelo()` | Every request; override it when `estado()` is expensive |
-| `padroes_amostragem(raciocinio)` | Values for the sampling fields the client omits |
-| `preparar_midia(midia, orcamento)` | Each media item, while the body is read |
-| `iniciar_motor()` | Once, before the server accepts requests. A `fase` other than `ready`, `not_applicable` or `deferred` stops the server |
-| `desligar()` | Once, when the server stops |
+| `check_request(request)` | Before the response is opened. Raise `InvalidRequest` or `ValueError` to answer 400 |
+| `count_tokens(request)` | Token counting route |
+| `generate(request)` | Generation, inside a slot. Closing the iterator cancels it |
+| `state()` | Dashboard, health and metrics; must be cheap and thread safe |
+| `model_metadata()` | Every request; override it when `state()` is expensive |
+| `sampling_defaults(thinking)` | Values for the sampling fields the client omits |
+| `prepare_media(media_item, budget)` | Each media item, while the body is read |
+| `start_engine()` | Once, before the server accepts requests. A `phase` other than `ready`, `not_applicable` or `deferred` stops the server |
+| `shut_down()` | Once, when the server stops |
 
-`orcamento_saida` and `raciocinio_ativo` are the shared rules for the output limit and for thinking. `llm_http_server.tools` and
+`output_budget` and `thinking_active` are the shared rules for the output limit and for thinking. `llm_http_server.tools` and
 `llm_http_server.reasoning` turn model text into tool call and thinking events, in the `qwen` and `mistral` formats.
 
-An engine that already separates the tool calls sends them in `chamada` events through `interpretar_eventos`, which checks
+An engine that already separates the tool calls sends them in `tool_call` events through `parse_events`, which checks
 them against the tools of the request. An invalid call reaches the client as text. Give each call an `id` that does not
 repeat in the conversation, or leave it out and the server creates one.
 
-The `fim` event may correct the cache reuse announced in `inicio`, in `motor_real.tokens_reaproveitados` or in `uso`; the
+The `end` event may correct the cache reuse announced in `start`, in `real_engine.reused_tokens` or in `usage`; the
 answers and the metrics use the corrected value.
 
 When the server stops, it waits up to 30 seconds for the running generations, closes the ones that are left at their next
-event, and then calls `desligar()`. A generation blocked inside the engine cannot be closed from outside, so `desligar()`
+event, and then calls `shut_down()`. A generation blocked inside the engine cannot be closed from outside, so `shut_down()`
 must be safe while one is still running.
 
 ## Media
 
 The server only accepts inline data. It validates base64, MIME type and size (24 MiB per item, 42 MiB per request),
-converts a PDF with a text layer to text (25 MiB of text per request), and calls `preparar_midia` for the rest. The engine reserves the tokens of the
-item with `orcamento.reservar(tokens)` as soon as it knows them, before decoding pixels, and returns any object it wants.
-That object comes back in the message as `{"tipo": "midia", "midia": object}`, in its original position between the texts.
+converts a PDF with a text layer to text (25 MiB of text per request), and calls `prepare_media` for the rest. The engine reserves the tokens of the
+item with `budget.reserve(tokens)` as soon as it knows them, before decoding pixels, and returns any object it wants.
+That object comes back in the message as `{"type": "media", "media": object}`, in its original position between the texts.
 
 Markers such as `<|image_pad|>` are never added to the text, and never removed from it. An engine whose tokenizer would
 read them inside user text as special tokens must neutralize them itself.
@@ -81,24 +81,25 @@ prefix cache keeps working. When the chat template refuses it there, the engine 
 
 ## Model switch
 
-The controller receives a `ControleServidor` in `vincular`. A switch usually goes like this:
+The controller receives a `ServerControl` in `bind`. A switch usually goes like this:
 
-1. `solicitar(corpo)` validates the target and raises `ErroTrocaModelo(status, message)` when it cannot be done.
-2. `controle.reservar_troca()` blocks new generations; when it returns False, answer 409.
+1. `request_switch(body)` validates the target and raises `ModelSwitchError(status, message)` when it cannot be done.
+2. `control.reserve_switch()` blocks new generations; when it returns False, answer 409.
 3. The controller stores the switch state and starts the work.
-4. Either `controle.encerrar(code)` stops this process, and whoever started it brings up the new model, or an external
-   service restarts it. When the start fails, `controle.liberar_troca()` accepts generations again.
+4. Either `control.request_stop(code)` stops this process, and whoever started it brings up the new model, or an external
+   service restarts it. When the start fails, `control.release_switch()` accepts generations again.
 
-`estado_troca(estado)` must reconcile the stored state with the live engine: it only says `concluido` when the target is up
-and healthy. `prazo_s` tells the web page how long to wait.
+`switch_state(state)` must reconcile the stored state with the live engine: it only says `done` when the target is up
+and healthy. `timeout_s` tells the web page how long to wait.
 
 ## Metric readers
 
-A `LeitorMetricas` returns metrics by internal name, listed in `llm_http_server.metrics.collector.METRICAS_SISTEMA`. The package
-has `LeitorHostLinux` (CPU and memory) and `LeitorSysfsAmd` (AMD GPU through sysfs). When two readers give the same metric,
+A `MetricsReader` returns metrics by internal name, listed in `llm_http_server.metrics.collector.SYSTEM_METRICS`. The package
+has `LinuxHostReader` (CPU and memory) and `AmdSysfsReader` (AMD GPU through sysfs). When two readers give the same metric,
 the first in the list wins, so a vendor tool goes before the sysfs reader.
 
 ## Metrics file
 
-The engine chooses the default of `--metrics-db` with `adicionar_opcoes(parser, banco_padrao=...)`. An engine that already
-has a metrics file must pass its current path there: the schema has not changed, so the history is kept.
+The engine chooses the default of `--metrics-db` with `add_options(parser, default_database=...)`. An engine that already
+has a metrics file must pass its current path there: a file with the older Portuguese names is converted when it is
+opened, so the history is kept. Older versions of the engine cannot read it afterwards.

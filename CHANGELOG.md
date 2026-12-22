@@ -49,3 +49,20 @@ First version, merged from the HTTP servers of NAPKIN and REDLINE.
 - An engine can name its thinking efforts, and can send tool calls it has already separated from the text.
 - The command line options of the server are in English only: `--port`, `--host`, `--slots`, `--metrics-db`, `--quiet`,
   `--allow-external`, `--allowed-hosts`, `--allowed-origins`, `--token-file`, `--allow-no-token`.
+- The routes used by the dashboard and the chat have English names and fields; the old names no longer exist:
+
+  | Before | Now |
+  |---|---|
+  | `GET /api/estado` | `GET /api/state` |
+  | `GET /api/metricas` (events `metricas` and `fim`) | `GET /api/metrics` (events `metrics` and `end`) |
+  | `GET /api/historico?janela=` | `GET /api/history?window=` |
+  | `GET /api/requisicoes?limite=` | `GET /api/requests?limit=` |
+  | `GET /api/modelos` | `GET /api/models` |
+  | `GET /api/modelo/troca` | `GET /api/model/switch` |
+  | `POST /api/modelo/trocar` (`modelo`, `perfil`) | `POST /api/model/switch` (`model`, `profile`) |
+  | `POST /api/motor/iniciar` | `POST /api/engine/start` |
+  | `POST /api/anexos/extrair` (`nome`, `conteudo_base64`, `tipo_mime`) | `POST /api/attachments/extract` (`name`, `content_base64`, `mime_type`) |
+  | header `X-Solicitacao-Local` | header `X-Local-Request` |
+
+- The metrics file is converted to English names the first time this version opens it, and the chats and settings saved in
+  the browser are converted when a page opens. Nothing is lost, but older versions cannot read them afterwards.

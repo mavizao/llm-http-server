@@ -10,66 +10,66 @@
  */
 :root {
   color-scheme: dark;
-  --fundo: #0f1116;
-  --superficie: #171a21;
-  --superficie-2: #1f232c;
-  --borda: #2a2f3a;
-  --borda-forte: #3a4150;
-  --texto: #e7eaf0;
-  --texto-suave: #9aa2b2;
-  --destaque: #8fb3ff;
-  --destaque-forte: #6f9bff;
-  --destaque-texto: #0c1428;
-  --perigo: #ff9aa8;
-  --sombra: #0008;
-  --fonte: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --background: #0f1116;
+  --surface: #171a21;
+  --surface-2: #1f232c;
+  --border: #2a2f3a;
+  --border-strong: #3a4150;
+  --text: #e7eaf0;
+  --text-soft: #9aa2b2;
+  --highlight: #8fb3ff;
+  --highlight-strong: #6f9bff;
+  --highlight-text: #0c1428;
+  --danger: #ff9aa8;
+  --shadow: #0008;
+  --source: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
-html[data-tema="claro"] {
+html[data-theme="light"] {
   color-scheme: light;
-  --fundo: #ffffff;
-  --superficie: #f6f7fa;
-  --superficie-2: #eceff4;
-  --borda: #e1e5ec;
-  --borda-forte: #c9d0dc;
-  --texto: #171b24;
-  --texto-suave: #545d6e;
-  --destaque: #2f5bd3;
-  --destaque-forte: #2449b0;
-  --destaque-texto: #ffffff;
-  --perigo: #b4233e;
-  --sombra: #1a254826;
+  --background: #ffffff;
+  --surface: #f6f7fa;
+  --surface-2: #eceff4;
+  --border: #e1e5ec;
+  --border-strong: #c9d0dc;
+  --text: #171b24;
+  --text-soft: #545d6e;
+  --highlight: #2f5bd3;
+  --highlight-strong: #2449b0;
+  --highlight-text: #ffffff;
+  --danger: #b4233e;
+  --shadow: #1a254826;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
 body {
   display: grid; place-items: center; min-height: 100dvh; margin: 0; padding: 16px;
-  background: var(--fundo); color: var(--texto); font: 15px/1.55 var(--fonte);
+  background: var(--background); color: var(--text); font: 15px/1.55 var(--source);
   -webkit-font-smoothing: antialiased;
 }
-.cartao {
+.card {
   width: 100%; max-width: 380px; padding: 26px 26px 28px;
-  border: 1px solid var(--borda); border-radius: 14px; background: var(--superficie); box-shadow: 0 18px 48px var(--sombra);
+  border: 1px solid var(--border); border-radius: 14px; background: var(--surface); box-shadow: 0 18px 48px var(--shadow);
 }
-.marca { display: flex; align-items: center; gap: 9px; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; }
-.selo-marca {
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; }
+.brand-badge {
   display: grid; place-items: center; width: 28px; height: 28px; flex-shrink: 0; border-radius: 8px;
-  background: linear-gradient(135deg, var(--destaque), #b49bff); color: var(--destaque-texto); font-size: .8rem; font-weight: 800;
+  background: linear-gradient(135deg, var(--highlight), #b49bff); color: var(--highlight-text); font-size: .8rem; font-weight: 800;
 }
 h1 { margin: 22px 0 4px; font-size: 1.25rem; font-weight: 650; letter-spacing: -.01em; }
-.explicacao { margin: 0 0 18px; color: var(--texto-suave); font-size: .875rem; }
+.explanation { margin: 0 0 18px; color: var(--text-soft); font-size: .875rem; }
 label { display: block; margin-bottom: 6px; font-size: .875rem; font-weight: 600; }
 input {
   width: 100%; min-height: 42px; padding: 8px 12px; font: inherit; color: inherit;
-  border: 1px solid var(--borda-forte); border-radius: 10px; background: var(--fundo);
+  border: 1px solid var(--border-strong); border-radius: 10px; background: var(--background);
 }
-input:focus-visible, button:focus-visible { outline: 2px solid var(--destaque); outline-offset: 2px; }
-input[aria-invalid="true"] { border-color: var(--perigo); }
-.erro { min-height: 1.4em; margin: 6px 0 10px; color: var(--perigo); font-size: .8125rem; line-height: 1.4; }
+input:focus-visible, button:focus-visible { outline: 2px solid var(--highlight); outline-offset: 2px; }
+input[aria-invalid="true"] { border-color: var(--danger); }
+.error { min-height: 1.4em; margin: 6px 0 10px; color: var(--danger); font-size: .8125rem; line-height: 1.4; }
 button {
   width: 100%; min-height: 42px; padding: 8px 14px; font: inherit; font-weight: 600; cursor: pointer;
-  border: 1px solid var(--destaque); border-radius: 10px; background: var(--destaque); color: var(--destaque-texto);
+  border: 1px solid var(--highlight); border-radius: 10px; background: var(--highlight); color: var(--highlight-text);
   transition: background .15s;
 }
-button:hover:not(:disabled) { background: var(--destaque-forte); }
+button:hover:not(:disabled) { background: var(--highlight-strong); }
 button:disabled { opacity: .6; cursor: wait; }
 @media (prefers-reduced-motion: reduce) { button { transition: none; } }

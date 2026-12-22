@@ -12,47 +12,47 @@
 
 (() => {
   const DESTINOS = ['/', '/chat'];
-  const formulario = document.getElementById('formulario');
-  const campo = document.getElementById('token');
-  const botao = document.getElementById('entrar');
-  const erro = document.getElementById('erro');
+  const form = document.getElementById('form');
+  const field = document.getElementById('token');
+  const button = document.getElementById('signIn');
+  const error = document.getElementById('error');
 
   /**
    * Return the page to open after the login.
    * @returns {string} `next` of the URL when it is one of `DESTINOS`, or `/`.
    * @llmdoc The closed list keeps a link from sending the user to another site after the login.
    */
-  function destino() {
-    const pedido = new URLSearchParams(location.search).get('next');
-    return DESTINOS.includes(pedido) ? pedido : '/';
+  function target() {
+    const request = new URLSearchParams(location.search).get('next');
+    return DESTINOS.includes(request) ? request : '/';
   }
 
   /**
    * Show or clear the error message.
-   * @param {string} mensagem Text; an empty string clears it.
+   * @param {string} message Text; an empty string clears it.
    * @returns {void}
    * @llmdoc Marks the field as invalid for screen readers, and selects its content so the next key replaces it.
    */
-  function mostrarErro(mensagem) {
-    erro.textContent = mensagem;
-    if (mensagem) {
-      campo.setAttribute('aria-invalid', 'true');
-      campo.focus();
-      campo.select();
+  function showError(message) {
+    error.textContent = message;
+    if (message) {
+      field.setAttribute('aria-invalid', 'true');
+      field.focus();
+      field.select();
     } else {
-      campo.removeAttribute('aria-invalid');
+      field.removeAttribute('aria-invalid');
     }
   }
 
   /**
    * Lock the form while the request is in progress.
-   * @param {boolean} ativo True while waiting for the server.
+   * @param {boolean} active True while waiting for the server.
    * @returns {void}
    * @llmdoc The field stays editable, because disabling it would take the focus away.
    */
-  function definirEnviando(ativo) {
-    botao.disabled = ativo;
-    botao.textContent = ativo ? 'Signing in…' : 'Sign in';
+  function setSending(active) {
+    button.disabled = active;
+    button.textContent = active ? 'Signing in…' : 'Sign in';
   }
 
   /**
@@ -61,39 +61,39 @@
    * @llmdoc Calls `fetch` directly: here a 401 means a wrong token, not an expired session. After success the button stays
    *         locked until the next page opens, and `replace` keeps the login out of the browser history.
    */
-  async function entrar() {
-    if (botao.disabled) return;
-    const token = campo.value.trim();
+  async function signIn() {
+    if (button.disabled) return;
+    const token = field.value.trim();
     if (!token) {
-      mostrarErro('Enter the access token.');
+      showError('Enter the access token.');
       return;
     }
-    mostrarErro('');
-    definirEnviando(true);
+    showError('');
+    setSending(true);
     try {
-      const resposta = await fetch('/api/session', {
+      const answer = await fetch('/api/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token }),
       });
-      if (resposta.ok) {
-        campo.value = '';
-        location.replace(destino());
+      if (answer.ok) {
+        field.value = '';
+        location.replace(target());
         return;
       }
-      const corpo = await resposta.json().catch(() => null);
-      mostrarErro(resposta.status === 401 ? 'Invalid token. Check it and try again.'
-        : `Could not sign in: ${(corpo && corpo.error) || `HTTP ${resposta.status}`}.`);
-    } catch (falha) {
-      mostrarErro('Could not reach the server. Check that it is running and try again.');
+      const body = await answer.json().catch(() => null);
+      showError(answer.status === 401 ? 'Invalid token. Check it and try again.'
+        : `Could not sign in: ${(body && body.error) || `HTTP ${answer.status}`}.`);
+    } catch (failure) {
+      showError('Could not reach the server. Check that it is running and try again.');
     }
-    definirEnviando(false);
+    setSending(false);
   }
 
-  formulario.addEventListener('submit', (evento) => {
-    evento.preventDefault();
-    entrar();
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    signIn();
   });
-  campo.addEventListener('input', () => { if (erro.textContent) mostrarErro(''); });
-  campo.focus();
+  field.addEventListener('input', () => { if (error.textContent) showError(''); });
+  field.focus();
 })();

@@ -4,8 +4,8 @@ Responsibilities:
 - Keep the function of each (method, path) pair, with an exact path or a prefix ending in `*`.
 - Resolve a request, telling an unknown path (404) from a method that is not accepted (405).
 
-A route function receives the `contexto` dictionary built by `core.server` and returns
-`{"status", "cabecalhos", "json"}`, `{"status", "cabecalhos", "sse"}` or `{"status", "cabecalhos", "bytes"}`.
+A route function receives the `context` dictionary built by `core.server` and returns
+`{"status", "headers", "json"}`, `{"status", "headers", "sse"}` or `{"status", "headers", "bytes"}`.
 
 @package llm_http_server.core.routes
 @llmdoc Routing by equality or prefix only; there are no path parameters.
@@ -17,62 +17,62 @@ import threading
 from typing import Callable
 
 
-class Rotas:
+class Routes:
     """Route table. Each server has its own."""
 
     def __init__(self) -> None:
         """Create an empty table."""
-        self._exatas: dict[tuple[str, str], Callable] = {}
-        self._prefixos: list[tuple[str, str, Callable]] = []
-        self._trava = threading.Lock()
+        self._exact: dict[tuple[str, str], Callable] = {}
+        self._prefixes: list[tuple[str, str, Callable]] = []
+        self._lock = threading.Lock()
 
-    def registrar(self, metodo: str, caminho: str, funcao: Callable) -> None:
+    def register(self, method: str, path: str, function: Callable) -> None:
         """Register the function of a route.
 
-        @param metodo HTTP method, in any case.
-        @param caminho Exact path, or a prefix ending in `*` (for example `/static/*`).
-        @param funcao Function `funcao(contexto) -> response`.
+        @param method HTTP method, in any case.
+        @param path Exact path, or a prefix ending in `*` (for example `/static/*`).
+        @param function Function `function(context) -> response`.
         @throws ValueError The route already exists or the path does not start with `/`.
         """
-        metodo = metodo.upper()
-        if not caminho.startswith("/"):
-            raise ValueError(f"route path must start with '/': {caminho!r}")
-        with self._trava:
-            if caminho.endswith("*"):
-                prefixo = caminho[:-1]
-                if any(m == metodo and p == prefixo for m, p, _ in self._prefixos):
-                    raise ValueError(f"route already registered: {metodo} {caminho}")
-                self._prefixos.append((metodo, prefixo, funcao))
-                self._prefixos.sort(key=lambda item: len(item[1]), reverse=True)
+        method = method.upper()
+        if not path.startswith("/"):
+            raise ValueError(f"route path must start with '/': {path!r}")
+        with self._lock:
+            if path.endswith("*"):
+                prefix = path[:-1]
+                if any(m == method and p == prefix for m, p, _ in self._prefixes):
+                    raise ValueError(f"route already registered: {method} {path}")
+                self._prefixes.append((method, prefix, function))
+                self._prefixes.sort(key=lambda item: len(item[1]), reverse=True)
             else:
-                chave = (metodo, caminho)
-                if chave in self._exatas:
-                    raise ValueError(f"route already registered: {metodo} {caminho}")
-                self._exatas[chave] = funcao
+                key = (method, path)
+                if key in self._exact:
+                    raise ValueError(f"route already registered: {method} {path}")
+                self._exact[key] = function
 
-    def resolver(self, metodo: str, caminho: str) -> tuple[Callable | None, bool]:
+    def resolve(self, method: str, path: str) -> tuple[Callable | None, bool]:
         """Find the function of a request.
 
-        @param metodo HTTP method.
-        @param caminho Path, without the query string.
+        @param method HTTP method.
+        @param path Path, without the query string.
         @return (function or None, path exists). An existing path with no function means 405.
         @llmdoc An exact route wins over a prefix; among prefixes, the longest wins.
         """
-        metodo = metodo.upper()
-        funcao = self._exatas.get((metodo, caminho))
-        if funcao is not None:
-            return funcao, True
-        for m, prefixo, f in self._prefixos:
-            if m == metodo and caminho.startswith(prefixo):
+        method = method.upper()
+        function = self._exact.get((method, path))
+        if function is not None:
+            return function, True
+        for m, prefix, f in self._prefixes:
+            if m == method and path.startswith(prefix):
                 return f, True
-        return None, bool(self.metodos(caminho))
+        return None, bool(self.methods(path))
 
-    def metodos(self, caminho: str) -> list[str]:
+    def methods(self, path: str) -> list[str]:
         """List the methods accepted on a path.
 
-        @param caminho Path of the request.
+        @param path Path of the request.
         @return Sorted methods, for the `Allow` header of a 405.
         """
-        encontrados = {m for m, c in self._exatas if c == caminho}
-        encontrados.update(m for m, p, _ in self._prefixos if caminho.startswith(p))
-        return sorted(encontrados)
+        found_values = {m for m, c in self._exact if c == path}
+        found_values.update(m for m, p, _ in self._prefixes if path.startswith(p))
+        return sorted(found_values)

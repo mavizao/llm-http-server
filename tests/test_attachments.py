@@ -1,4 +1,4 @@
-"""Tests of `POST /api/anexos/extrair` on a live server.
+"""Tests of `POST /api/attachments/extract` on a live server.
 
 @package tests.test_attachments
 """
@@ -11,60 +11,60 @@ import json
 import pytest
 
 from llm_http_server.core import attachments
-from support import MotorFalso, RegistroFalso, gerar_pdf, requisitar, servidor_no_ar
+from support import FakeEngine, FakeRegistry, make_pdf, http_request, running_server
 
 
 @pytest.fixture(scope="module")
-def extrair():
+def extract():
     """Function that uploads a file and returns (status, answer)."""
-    with servidor_no_ar(MotorFalso(), RegistroFalso()) as servidor:
+    with running_server(FakeEngine(), FakeRegistry()) as server:
 
-        def enviar(nome: str, dados: bytes | str) -> tuple[int, dict]:
+        def send(name: str, data: bytes | str) -> tuple[int, dict]:
             """Upload bytes, or a text that goes as it is in the base64 field."""
-            conteudo = dados if isinstance(dados, str) else base64.b64encode(dados).decode()
-            status, _, corpo = requisitar(servidor, "POST", "/api/anexos/extrair",
-                                          corpo={"nome": nome, "conteudo_base64": conteudo})
-            return status, json.loads(corpo)
+            content = data if isinstance(data, str) else base64.b64encode(data).decode()
+            status, _, body = http_request(server, "POST", "/api/attachments/extract",
+                                           body={"name": name, "content_base64": content})
+            return status, json.loads(body)
 
-        yield enviar
+        yield send
 
 
-def test_source_code(extrair):
+def test_source_code(extract):
     """Code comes back whole, with its base name and language."""
-    codigo = "def add(a, b):\n    # accents: ação\n    return a + b\n"
-    status, corpo = extrair("folder/example.py", codigo.encode())
+    code = "def add(a, b):\n    # accents: ação\n    return a + b\n"
+    status, body = extract("folder/example.py", code.encode())
     assert status == 200
-    assert (corpo["name"], corpo["category"], corpo["language"]) == ("example.py", "code", "python")
-    assert corpo["text"] == codigo and corpo["truncated"] is False
+    assert (body["name"], body["category"], body["language"]) == ("example.py", "code", "python")
+    assert body["text"] == code and body["truncated"] is False
 
 
-@pytest.mark.parametrize("extrator", ["_paginas_pypdf", "_paginas_pdftotext", "_paginas_python_puro"])
-def test_pdf_with_several_pages(extrair, monkeypatch, extrator):
+@pytest.mark.parametrize("extractor", ["_pypdf_pages", "_pdftotext_pages", "_pure_python_pages"])
+def test_pdf_with_several_pages(extract, monkeypatch, extractor):
     """Each extractor marks the pages of a PDF."""
-    escolhido = getattr(attachments, extrator)
-    if extrator == "_paginas_pypdf":
+    chosen = getattr(attachments, extractor)
+    if extractor == "_pypdf_pages":
         pytest.importorskip("pypdf")
-    if extrator == "_paginas_pdftotext" and not attachments.shutil.which("pdftotext"):
+    if extractor == "_pdftotext_pages" and not attachments.shutil.which("pdftotext"):
         pytest.skip("pdftotext is not installed")
-    monkeypatch.setattr(attachments, "_paginas_pypdf", escolhido)
-    status, corpo = extrair("report.pdf", gerar_pdf(["First page of the report", "Second page (conclusion)"]))
-    assert (status, corpo["category"], corpo["pages"]) == (200, "pdf", 2)
-    assert corpo["text"] == ("--- Page 1 ---\nFirst page of the report\n\n"
-                             "--- Page 2 ---\nSecond page (conclusion)")
+    monkeypatch.setattr(attachments, "_pypdf_pages", chosen)
+    status, body = extract("report.pdf", make_pdf(["First page of the report", "Second page (conclusion)"]))
+    assert (status, body["category"], body["pages"]) == (200, "pdf", 2)
+    assert body["text"] == ("--- Page 1 ---\nFirst page of the report\n\n"
+                            "--- Page 2 ---\nSecond page (conclusion)")
 
 
-@pytest.mark.parametrize("nome, dados, status", [
+@pytest.mark.parametrize("name, data, status", [
     ("photo.png", b"\x89PNG\r\n\x1a\n\x00\x00", 415), ("disguised.txt", b"abc\x00def", 415),
-    ("fake.pdf", b"this is not a pdf", 422), ("blank.pdf", gerar_pdf(["   "]), 422),
+    ("fake.pdf", b"this is not a pdf", 422), ("blank.pdf", make_pdf(["   "]), 422),
     ("a.txt", "!!!invalid_base64!!!", 400)],
-    ids=["image", "null-byte", "not-a-pdf", "pdf-without-text", "bad-base64"])
-def test_refusals(extrair, nome, dados, status):
+                         ids=["image", "null-byte", "not-a-pdf", "pdf-without-text", "bad-base64"])
+def test_refusals(extract, name, data, status):
     """Binary content, a bad PDF, a PDF without text and invalid base64 are refused with a message."""
-    recebido, corpo = extrair(nome, dados)
-    assert recebido == status and corpo["error"]
+    received, body = extract(name, data)
+    assert received == status and body["error"]
 
 
-def test_long_text_is_not_cut(extrair):
+def test_long_text_is_not_cut(extract):
     """The text comes back whole: the context of the model is the limit."""
-    status, corpo = extrair("long.txt", b"a" * 400_500)
-    assert (status, corpo["characters"], corpo["truncated"], len(corpo["text"])) == (200, 400_500, False, 400_500)
+    status, body = extract("long.txt", b"a" * 400_500)
+    assert (status, body["characters"], body["truncated"], len(body["text"])) == (200, 400_500, False, 400_500)

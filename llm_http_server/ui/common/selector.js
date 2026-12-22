@@ -12,30 +12,30 @@
  *   on a click outside, when the trigger scrolls out of the window or when the control is disabled.
  *
  * @package llm_http_server.ui.common
- * @llmdoc Exposed as `window.SeletorApp`. The visible texts come from the callers. No server data goes through `innerHTML`:
+ * @llmdoc Exposed as `window.SelectorApp`. The visible texts come from the callers. No server data goes through `innerHTML`:
  *         everything is created with `document.createElement` / `createElementNS` and filled with `textContent`.
  */
 'use strict';
 
 (() => {
   const NS_SVG = 'http://www.w3.org/2000/svg';
-  const instancias = new Set();
-  let abertoAtual = null;
-  let contadorMenu = 0;
+  const instances = new Set();
+  let currentOpen = null;
+  let menuCounter = 0;
 
   /**
    * Create the SVG arrow of the trigger.
    * @returns {SVGElement} `<svg>` element of the arrow.
    * @llmdoc Inline icon, without an external sprite.
    */
-  function criarIconeSeta() {
+  function createArrowIcon() {
     const svg = document.createElementNS(NS_SVG, 'svg');
-    svg.setAttribute('class', 'seletor-app-seta');
+    svg.setAttribute('class', 'selector-app-arrow');
     svg.setAttribute('viewBox', '0 0 12 12');
     svg.setAttribute('aria-hidden', 'true');
-    const traco = document.createElementNS(NS_SVG, 'path');
-    traco.setAttribute('d', 'M2.5 4.5L6 8l3.5-3.5');
-    svg.appendChild(traco);
+    const stroke = document.createElementNS(NS_SVG, 'path');
+    stroke.setAttribute('d', 'M2.5 4.5L6 8l3.5-3.5');
+    svg.appendChild(stroke);
     return svg;
   }
 
@@ -44,50 +44,50 @@
    * @returns {SVGElement} `<svg>` element of the mark.
    * @llmdoc Its visibility is controlled in CSS through `[aria-selected="true"]`.
    */
-  function criarIconeMarca() {
+  function createBrandIcon() {
     const svg = document.createElementNS(NS_SVG, 'svg');
-    svg.setAttribute('class', 'seletor-app-marca');
+    svg.setAttribute('class', 'selector-app-mark');
     svg.setAttribute('viewBox', '0 0 16 16');
     svg.setAttribute('aria-hidden', 'true');
-    const traco = document.createElementNS(NS_SVG, 'path');
-    traco.setAttribute('d', 'M3.2 8.4l3.1 3.1 6.5-6.8');
-    svg.appendChild(traco);
+    const stroke = document.createElementNS(NS_SVG, 'path');
+    stroke.setAttribute('d', 'M3.2 8.4l3.1 3.1 6.5-6.8');
+    svg.appendChild(stroke);
     return svg;
   }
 
   /**
-   * Normalize an option list (plain or grouped) to the canonical form `[{ rotulo, opcoes }]`.
-   * @param {Array<Object>} entrada Options `{ valor, texto, ... }` or groups `{ rotulo, opcoes }`.
-   * @returns {Array<{rotulo: string, opcoes: Array<{valor: string, texto: string, detalhe: string, dica: string,
-   *          desligada: boolean}>}>} Normalized groups.
+   * Normalize an option list (plain or grouped) to the canonical form `[{ label, options }]`.
+   * @param {Array<Object>} input Options `{ value, text, ... }` or groups `{ label, options }`.
+   * @returns {Array<{label: string, options: Array<{value: string, text: string, detail: string, tooltip: string,
+   *          off: boolean}>}>} Normalized groups.
    * @llmdoc Guarantees strings that are safe to serialize and compare, without changing the objects of the caller.
    */
-  function normalizarGrupos(entrada) {
-    if (!Array.isArray(entrada) || !entrada.length) return [];
-    const ehAgrupado = entrada.some((item) => item && Array.isArray(item.opcoes));
-    const bruto = ehAgrupado ? entrada : [{ rotulo: '', opcoes: entrada }];
-    return bruto.map((grupo) => ({
-      rotulo: grupo && typeof grupo.rotulo === 'string' ? grupo.rotulo : '',
-      opcoes: Array.isArray(grupo && grupo.opcoes)
-        ? grupo.opcoes.filter((o) => o && typeof o === 'object').map((o) => ({
-          valor: o.valor !== undefined && o.valor !== null ? String(o.valor) : '',
-          texto: o.texto !== undefined && o.texto !== null ? String(o.texto) : '',
-          detalhe: typeof o.detalhe === 'string' ? o.detalhe : '',
-          dica: typeof o.dica === 'string' ? o.dica : '',
-          desligada: Boolean(o.desligada),
+  function normalizeGroups(input) {
+    if (!Array.isArray(input) || !input.length) return [];
+    const isGrouped = input.some((item) => item && Array.isArray(item.options));
+    const raw = isGrouped ? input : [{ label: '', options: input }];
+    return raw.map((group) => ({
+      label: group && typeof group.label === 'string' ? group.label : '',
+      options: Array.isArray(group && group.options)
+        ? group.options.filter((o) => o && typeof o === 'object').map((o) => ({
+          value: o.value !== undefined && o.value !== null ? String(o.value) : '',
+          text: o.text !== undefined && o.text !== null ? String(o.text) : '',
+          detail: typeof o.detail === 'string' ? o.detail : '',
+          tooltip: typeof o.tooltip === 'string' ? o.tooltip : '',
+          off: Boolean(o.off),
         }))
         : [],
-    })).filter((grupo) => grupo.opcoes.length > 0);
+    })).filter((group) => group.options.length > 0);
   }
 
   /**
    * Close the menu that is open on the page, if any.
-   * @param {{devolverFoco?: boolean}} [opcoes] With `devolverFoco`, the trigger gets the focus back.
+   * @param {{restoreFocus?: boolean}} [options] With `restoreFocus`, the trigger gets the focus back.
    * @returns {void}
    * @llmdoc At most one floating menu is visible at a time.
    */
-  function fecharTodos(opcoes) {
-    if (abertoAtual) abertoAtual.fechar(opcoes);
+  function closeAll(options) {
+    if (currentOpen) currentOpen.close(options);
   }
 
   /**
@@ -95,182 +95,182 @@
    * @returns {boolean} `true` while a dropdown is expanded.
    * @llmdoc Lets the pages coordinate global shortcuts, such as `Escape` and typing redirected to the chat composer.
    */
-  function algumAberto() {
-    return abertoAtual !== null;
+  function anyOpen() {
+    return currentOpen !== null;
   }
 
-  window.addEventListener('pointerdown', (evento) => {
-    if (!abertoAtual) return;
-    const alvo = evento.target;
-    if (abertoAtual.conteiner.contains(alvo) || abertoAtual.menu.contains(alvo)) return;
-    abertoAtual.fechar({ devolverFoco: false });
+  window.addEventListener('pointerdown', (event) => {
+    if (!currentOpen) return;
+    const target = event.target;
+    if (currentOpen.container.contains(target) || currentOpen.menu.contains(target)) return;
+    currentOpen.close({ restoreFocus: false });
   }, true);
 
-  window.addEventListener('keydown', (evento) => {
-    if (!abertoAtual) return;
-    if (window.ModalApp && typeof window.ModalApp.aberto === 'function' && window.ModalApp.aberto()) {
-      abertoAtual.fechar({ devolverFoco: false });
+  window.addEventListener('keydown', (event) => {
+    if (!currentOpen) return;
+    if (window.ModalApp && typeof window.ModalApp.isOpen === 'function' && window.ModalApp.isOpen()) {
+      currentOpen.close({ restoreFocus: false });
       return;
     }
-    if (evento.key === 'Escape') {
-      evento.preventDefault();
-      evento.stopPropagation();
-      abertoAtual.fechar({ devolverFoco: true });
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      currentOpen.close({ restoreFocus: true });
     }
   }, true);
 
   window.addEventListener('resize', () => {
-    if (abertoAtual) abertoAtual.reposicionar();
+    if (currentOpen) currentOpen.reposition();
   });
 
-  window.addEventListener('scroll', (evento) => {
-    if (!abertoAtual) return;
-    if (evento.target && abertoAtual.menu.contains(evento.target)) return;
-    abertoAtual.reposicionar();
+  window.addEventListener('scroll', (event) => {
+    if (!currentOpen) return;
+    if (event.target && currentOpen.menu.contains(event.target)) return;
+    currentOpen.reposition();
   }, true);
 
   /**
-   * Create a dropdown inside `conteiner`.
-   * @param {HTMLElement} conteiner Host element (for example `#selo-modelo` or `#topo-modelo`).
-   * @param {{ariaLabel?: string, comPonto?: boolean, textoVazio?: string, larguraMinMenu?: number,
-   *         aoEscolher?: function(string): void}} [config] Options of the dropdown.
-   * @returns {{definirOpcoes: function(Array): void, definirValor: function(string, string=): void,
-   *           obterValor: function(): string, definirDesabilitado: function(boolean): void,
-   *           definirEstadoVisual: function(Object): void, estaAberto: function(): boolean,
-   *           fechar: function(Object=): void, reposicionar: function(): void, destruir: function(): void}} Controller of
+   * Create a dropdown inside `container`.
+   * @param {HTMLElement} container Host element (for example `#model-badge` or `#top-model`).
+   * @param {{ariaLabel?: string, withDot?: boolean, emptyText?: string, menuMinWidth?: number,
+   *         onChoose?: function(string): void}} [config] Options of the dropdown.
+   * @returns {{setOptions: function(Array): void, setValue: function(string, string=): void,
+   *           getValue: function(): string, setDisabled: function(boolean): void,
+   *           setVisualState: function(Object): void, isOpen: function(): boolean,
+   *           close: function(Object=): void, reposition: function(): void, destroy: function(): void}} Controller of
    *           the new instance.
-   * @throws {Error} When `conteiner` is not a valid DOM element.
+   * @throws {Error} When `container` is not a valid DOM element.
    * @llmdoc Replaces the native `<select>` and keeps the ARIA semantics (`listbox` / `option`).
    */
-  function criar(conteiner, config = {}) {
-    if (!conteiner || !(conteiner instanceof HTMLElement)) {
-      throw new Error('Invalid container for SeletorApp.criar');
+  function create(container, config = {}) {
+    if (!container || !(container instanceof HTMLElement)) {
+      throw new Error('Invalid container for SelectorApp.create');
     }
-    contadorMenu += 1;
-    const idMenu = `seletor-app-menu-${contadorMenu}`;
-    const textoVazio = typeof config.textoVazio === 'string' ? config.textoVazio : '—';
-    const comPonto = config.comPonto !== undefined ? Boolean(config.comPonto) : conteiner.dataset.comPonto === 'sim';
-    const larguraMinMenu = Number.isFinite(config.larguraMinMenu) ? config.larguraMinMenu : 220;
-    const aoEscolher = typeof config.aoEscolher === 'function' ? config.aoEscolher : null;
+    menuCounter += 1;
+    const menuId = `selector-app-menu-${menuCounter}`;
+    const emptyText = typeof config.emptyText === 'string' ? config.emptyText : '—';
+    const withDot = config.withDot !== undefined ? Boolean(config.withDot) : container.dataset.withDot === 'yes';
+    const menuMinWidth = Number.isFinite(config.menuMinWidth) ? config.menuMinWidth : 220;
+    const onChoose = typeof config.onChoose === 'function' ? config.onChoose : null;
 
-    conteiner.classList.add('seletor-app');
-    conteiner.textContent = '';
+    container.classList.add('selector-app');
+    container.textContent = '';
 
-    const gatilho = document.createElement('button');
-    gatilho.type = 'button';
-    gatilho.className = 'seletor-app-gatilho';
-    gatilho.setAttribute('aria-haspopup', 'listbox');
-    gatilho.setAttribute('aria-expanded', 'false');
-    gatilho.setAttribute('aria-controls', idMenu);
-    const rotuloAria = config.ariaLabel || conteiner.getAttribute('aria-label') || conteiner.dataset.ariaLabel || '';
-    if (rotuloAria) {
-      conteiner.removeAttribute('aria-label');
-    }
-
-    if (comPonto) {
-      const ponto = document.createElement('span');
-      ponto.className = 'seletor-app-ponto';
-      ponto.setAttribute('aria-hidden', 'true');
-      gatilho.appendChild(ponto);
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'selector-app-trigger';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', menuId);
+    const ariaLabelText = config.ariaLabel || container.getAttribute('aria-label') || container.dataset.ariaLabel || '';
+    if (ariaLabelText) {
+      container.removeAttribute('aria-label');
     }
 
-    const textoGatilho = document.createElement('span');
-    textoGatilho.className = 'seletor-app-texto';
-    textoGatilho.textContent = textoVazio;
-    if (rotuloAria) {
-      gatilho.setAttribute('aria-label', `${rotuloAria}: ${textoVazio}`);
+    if (withDot) {
+      const dot = document.createElement('span');
+      dot.className = 'selector-app-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      trigger.appendChild(dot);
     }
-    gatilho.appendChild(textoGatilho);
-    gatilho.appendChild(criarIconeSeta());
-    conteiner.appendChild(gatilho);
+
+    const triggerText = document.createElement('span');
+    triggerText.className = 'selector-app-text';
+    triggerText.textContent = emptyText;
+    if (ariaLabelText) {
+      trigger.setAttribute('aria-label', `${ariaLabelText}: ${emptyText}`);
+    }
+    trigger.appendChild(triggerText);
+    trigger.appendChild(createArrowIcon());
+    container.appendChild(trigger);
 
     const menu = document.createElement('div');
-    menu.id = idMenu;
-    menu.className = 'seletor-app-menu';
+    menu.id = menuId;
+    menu.className = 'selector-app-menu';
     menu.setAttribute('role', 'listbox');
-    if (rotuloAria) menu.setAttribute('aria-label', rotuloAria);
+    if (ariaLabelText) menu.setAttribute('aria-label', ariaLabelText);
     menu.tabIndex = -1;
     menu.hidden = true;
     document.body.appendChild(menu);
 
-    let gruposAtuais = [];
-    let opcoesPlanas = [];
-    let opcoesBotoes = [];
-    let assinaturaAtual = '';
-    let valorAtual = '';
-    let textoFallbackAtual = '';
-    let aberto = false;
+    let currentGroups = [];
+    let flatOptions = [];
+    let buttonOptions = [];
+    let currentSignature = '';
+    let currentValue = '';
+    let currentFallbackText = '';
+    let expanded = false;
 
     /**
      * Compute and apply the fixed position of the menu, keeping it inside the window.
      * @returns {void}
      * @llmdoc Opens below the trigger and flips above it when there is no room; closes when the trigger scrolls out of view.
      */
-    function reposicionar() {
-      if (!aberto || menu.hidden) return;
-      const ret = gatilho.getBoundingClientRect();
-      const largJanela = window.innerWidth || document.documentElement.clientWidth || 1024;
-      const altJanela = window.innerHeight || document.documentElement.clientHeight || 768;
-      if (ret.width === 0 && ret.height === 0) return;
-      if (ret.bottom <= 0 || ret.top >= altJanela || ret.right <= 0 || ret.left >= largJanela) {
-        fechar({ devolverFoco: false });
+    function reposition() {
+      if (!expanded || menu.hidden) return;
+      const rect = trigger.getBoundingClientRect();
+      const windowWidth = window.innerWidth || document.documentElement.clientWidth || 1024;
+      const windowHeight = window.innerHeight || document.documentElement.clientHeight || 768;
+      if (rect.width === 0 && rect.height === 0) return;
+      if (rect.bottom <= 0 || rect.top >= windowHeight || rect.right <= 0 || rect.left >= windowWidth) {
+        close({ restoreFocus: false });
         return;
       }
 
-      const largMax = Math.max(160, Math.min(360, largJanela - 16));
-      const largMin = Math.min(largMax, Math.max(Math.round(ret.width), larguraMinMenu));
-      menu.style.minWidth = `${largMin}px`;
-      menu.style.maxWidth = `${largMax}px`;
-      menu.style.maxHeight = `${Math.max(140, Math.min(360, altJanela - 24))}px`;
+      const widthMax = Math.max(160, Math.min(360, windowWidth - 16));
+      const widthMin = Math.min(widthMax, Math.max(Math.round(rect.width), menuMinWidth));
+      menu.style.minWidth = `${widthMin}px`;
+      menu.style.maxWidth = `${widthMax}px`;
+      menu.style.maxHeight = `${Math.max(140, Math.min(360, windowHeight - 24))}px`;
 
-      const medido = menu.getBoundingClientRect();
-      const largMenu = medido.width || largMin;
-      const altMenu = medido.height || 180;
+      const measured = menu.getBoundingClientRect();
+      const menuWidth = measured.width || widthMin;
+      const menuHeight = measured.height || 180;
 
-      const espacoAbaixo = altJanela - ret.bottom - 10;
-      const espacoAcima = ret.top - 10;
-      const abrirAcima = espacoAbaixo < Math.min(altMenu, 220) && espacoAcima > espacoAbaixo;
+      const spaceBelow = windowHeight - rect.bottom - 10;
+      const spaceAbove = rect.top - 10;
+      const openAbove = spaceBelow < Math.min(menuHeight, 220) && spaceAbove > spaceBelow;
 
-      if (abrirAcima) {
-        const altDisp = Math.max(120, Math.min(360, espacoAcima - 4));
-        menu.style.maxHeight = `${altDisp}px`;
-        const altFinal = Math.min(altMenu, altDisp);
-        menu.style.top = `${Math.max(8, Math.round(ret.top - altFinal - 6))}px`;
+      if (openAbove) {
+        const availableHeight = Math.max(120, Math.min(360, spaceAbove - 4));
+        menu.style.maxHeight = `${availableHeight}px`;
+        const altFinal = Math.min(menuHeight, availableHeight);
+        menu.style.top = `${Math.max(8, Math.round(rect.top - altFinal - 6))}px`;
       } else {
-        const altDisp = Math.max(120, Math.min(360, espacoAbaixo - 4));
-        menu.style.maxHeight = `${altDisp}px`;
-        menu.style.top = `${Math.max(8, Math.round(ret.bottom + 6))}px`;
+        const availableHeight = Math.max(120, Math.min(360, spaceBelow - 4));
+        menu.style.maxHeight = `${availableHeight}px`;
+        menu.style.top = `${Math.max(8, Math.round(rect.bottom + 6))}px`;
       }
 
-      const esq = Math.max(8, Math.min(Math.round(ret.left), Math.round(largJanela - largMenu - 8)));
-      menu.style.left = `${esq}px`;
+      const left = Math.max(8, Math.min(Math.round(rect.left), Math.round(windowWidth - menuWidth - 8)));
+      menu.style.left = `${left}px`;
     }
 
     /**
-     * Sync the trigger label and the `aria-selected` of the options with `valorAtual`.
+     * Sync the trigger label and the `aria-selected` of the options with `currentValue`.
      * @returns {void}
      * @llmdoc Never closes an open menu, so periodic updates are smooth.
      */
-    function sincronizarSelecaoVisual() {
-      let encontrada = null;
-      for (let i = 0; i < opcoesPlanas.length; i += 1) {
-        const op = opcoesPlanas[i];
-        const btn = opcoesBotoes[i];
-        const selecionada = op.valor === valorAtual && valorAtual !== '';
-        if (selecionada && !encontrada) encontrada = op;
-        if (btn) btn.setAttribute('aria-selected', selecionada ? 'true' : 'false');
+    function syncVisualSelection() {
+      let found = null;
+      for (let i = 0; i < flatOptions.length; i += 1) {
+        const op = flatOptions[i];
+        const btn = buttonOptions[i];
+        const selected = op.value === currentValue && currentValue !== '';
+        if (selected && !found) found = op;
+        if (btn) btn.setAttribute('aria-selected', selected ? 'true' : 'false');
       }
-      if (encontrada) {
-        textoGatilho.textContent = encontrada.texto;
-      } else if (textoFallbackAtual) {
-        textoGatilho.textContent = textoFallbackAtual;
-      } else if (opcoesPlanas.length === 1 && opcoesPlanas[0].valor === '') {
-        textoGatilho.textContent = opcoesPlanas[0].texto || textoVazio;
+      if (found) {
+        triggerText.textContent = found.text;
+      } else if (currentFallbackText) {
+        triggerText.textContent = currentFallbackText;
+      } else if (flatOptions.length === 1 && flatOptions[0].value === '') {
+        triggerText.textContent = flatOptions[0].text || emptyText;
       } else {
-        textoGatilho.textContent = valorAtual || textoVazio;
+        triggerText.textContent = currentValue || emptyText;
       }
-      if (rotuloAria) {
-        gatilho.setAttribute('aria-label', `${rotuloAria}: ${textoGatilho.textContent}`);
+      if (ariaLabelText) {
+        trigger.setAttribute('aria-label', `${ariaLabelText}: ${triggerText.textContent}`);
       }
     }
 
@@ -279,22 +279,22 @@
      * @returns {Array<number>} Ordered list of navigable indexes.
      * @llmdoc Leaves out options with `disabled === true`.
      */
-    function indicesHabilitados() {
-      const lista = [];
-      for (let i = 0; i < opcoesBotoes.length; i += 1) {
-        if (!opcoesBotoes[i].disabled) lista.push(i);
+    function enabledIndexes() {
+      const list = [];
+      for (let i = 0; i < buttonOptions.length; i += 1) {
+        if (!buttonOptions[i].disabled) list.push(i);
       }
-      return lista;
+      return list;
     }
 
     /**
-     * Move the keyboard focus to the option button at `indice`.
-     * @param {number} indice Index in `opcoesBotoes`.
+     * Move the keyboard focus to the option button at `index`.
+     * @param {number} index Index in `buttonOptions`.
      * @returns {void}
      * @llmdoc Keeps the focused option visible in the scrolling area of the menu.
      */
-    function focarOpcao(indice) {
-      const btn = opcoesBotoes[indice];
+    function focusOption(index) {
+      const btn = buttonOptions[index];
       if (!btn || btn.disabled) return;
       btn.focus({ preventScroll: true });
       if (typeof btn.scrollIntoView === 'function') {
@@ -304,230 +304,230 @@
 
     /**
      * Close the menu of this instance.
-     * @param {{devolverFoco?: boolean}} [opcoes] With `devolverFoco`, focuses the trigger after closing.
+     * @param {{restoreFocus?: boolean}} [options] With `restoreFocus`, focuses the trigger after closing.
      * @returns {void}
-     * @llmdoc Clears `abertoAtual` when this instance was the open one.
+     * @llmdoc Clears `currentOpen` when this instance was the open one.
      */
-    function fechar(opcoes = {}) {
-      if (!aberto) return;
-      aberto = false;
+    function close(options = {}) {
+      if (!expanded) return;
+      expanded = false;
       menu.hidden = true;
-      delete conteiner.dataset.aberto;
-      gatilho.setAttribute('aria-expanded', 'false');
-      if (abertoAtual === controlador) abertoAtual = null;
-      if (opcoes.devolverFoco && !gatilho.disabled) {
-        gatilho.focus({ preventScroll: true });
+      delete container.dataset.open;
+      trigger.setAttribute('aria-expanded', 'false');
+      if (currentOpen === controller) currentOpen = null;
+      if (options.restoreFocus && !trigger.disabled) {
+        trigger.focus({ preventScroll: true });
       }
     }
 
     /**
      * Open the menu of this instance and focus the selected option (or the first or last one).
-     * @param {'selecionada'|'primeira'|'ultima'} [alvoFoco='selecionada'] Which option gets the focus.
+     * @param {'selected'|'first'|'last'} [focusTarget='selected'] Which option gets the focus.
      * @returns {void}
      * @llmdoc Closes any other open dropdown first, and does not open while the trigger is disabled or empty.
      */
-    function abrir(alvoFoco = 'selecionada') {
-      if (gatilho.disabled || !opcoesBotoes.length) return;
-      if (window.ModalApp && typeof window.ModalApp.aberto === 'function' && window.ModalApp.aberto()) return;
-      if (abertoAtual && abertoAtual !== controlador) {
-        abertoAtual.fechar({ devolverFoco: false });
+    function open(focusTarget = 'selected') {
+      if (trigger.disabled || !buttonOptions.length) return;
+      if (window.ModalApp && typeof window.ModalApp.isOpen === 'function' && window.ModalApp.isOpen()) return;
+      if (currentOpen && currentOpen !== controller) {
+        currentOpen.close({ restoreFocus: false });
       }
-      aberto = true;
-      abertoAtual = controlador;
-      conteiner.dataset.aberto = 'sim';
-      gatilho.setAttribute('aria-expanded', 'true');
+      expanded = true;
+      currentOpen = controller;
+      container.dataset.open = 'yes';
+      trigger.setAttribute('aria-expanded', 'true');
       menu.hidden = false;
-      reposicionar();
+      reposition();
 
-      const hab = indicesHabilitados();
+      const hab = enabledIndexes();
       if (!hab.length) return;
       let idx = -1;
-      if (alvoFoco === 'ultima') {
+      if (focusTarget === 'last') {
         idx = hab[hab.length - 1];
-      } else if (alvoFoco === 'primeira') {
+      } else if (focusTarget === 'first') {
         idx = hab[0];
       } else {
-        const atualIdx = opcoesPlanas.findIndex((o, i) => o.valor === valorAtual && !opcoesBotoes[i].disabled);
-        idx = atualIdx >= 0 ? atualIdx : hab[0];
+        const currentIdx = flatOptions.findIndex((o, i) => o.value === currentValue && !buttonOptions[i].disabled);
+        idx = currentIdx >= 0 ? currentIdx : hab[0];
       }
-      focarOpcao(idx);
+      focusOption(idx);
     }
 
     /**
      * Handle the choice of an option by click or keyboard.
-     * @param {number} indice Index of the option in `opcoesPlanas`.
+     * @param {number} index Index of the option in `flatOptions`.
      * @returns {void}
-     * @llmdoc The focus goes back to the trigger before `aoEscolher` runs, so a dialog opened by the action remembers the
+     * @llmdoc The focus goes back to the trigger before `onChoose` runs, so a dialog opened by the action remembers the
      *         trigger and gives the focus back to it when it closes.
      */
-    function escolherOpcao(indice) {
-      const op = opcoesPlanas[indice];
-      const btn = opcoesBotoes[indice];
+    function chooseOption(index) {
+      const op = flatOptions[index];
+      const btn = buttonOptions[index];
       if (!op || !btn || btn.disabled) return;
-      const mudou = op.valor !== valorAtual;
-      fechar({ devolverFoco: true });
-      if (mudou && aoEscolher) {
-        aoEscolher(op.valor);
+      const changed = op.value !== currentValue;
+      close({ restoreFocus: true });
+      if (changed && onChoose) {
+        onChoose(op.value);
       }
     }
 
     /**
-     * Rebuild the DOM of the menu from `gruposAtuais`.
+     * Rebuild the DOM of the menu from `currentGroups`.
      * @returns {void}
      * @llmdoc Runs only when the serialized options change. With the menu open, it restores the focus on the matching option,
      *         or closes when no option is enabled any more.
      */
-    function reconstruirMenuDOM() {
-      const focoDentroMenu = aberto && menu.contains(document.activeElement);
-      const idxFocadoAntes = focoDentroMenu ? opcoesBotoes.indexOf(document.activeElement) : -1;
-      const valorFocadoAntes = idxFocadoAntes >= 0 && opcoesPlanas[idxFocadoAntes]
-        ? opcoesPlanas[idxFocadoAntes].valor
+    function rebuildMenuDOM() {
+      const focusInsideMenu = expanded && menu.contains(document.activeElement);
+      const previousFocusedIdx = focusInsideMenu ? buttonOptions.indexOf(document.activeElement) : -1;
+      const previousFocusedValue = previousFocusedIdx >= 0 && flatOptions[previousFocusedIdx]
+        ? flatOptions[previousFocusedIdx].value
         : null;
       menu.textContent = '';
-      opcoesPlanas = [];
-      opcoesBotoes = [];
+      flatOptions = [];
+      buttonOptions = [];
 
-      gruposAtuais.forEach((grupo, idxGrupo) => {
-        let hospedeiro = menu;
-        if (grupo.rotulo) {
-          const caixaGrupo = document.createElement('div');
-          caixaGrupo.className = 'seletor-app-caixa-grupo' + (idxGrupo > 0 ? ' seletor-app-grupo-divisor' : '');
-          caixaGrupo.setAttribute('role', 'group');
-          const idRotulo = `${idMenu}-grp-${idxGrupo}`;
-          caixaGrupo.setAttribute('aria-labelledby', idRotulo);
-          const cab = document.createElement('div');
-          cab.id = idRotulo;
-          cab.className = 'seletor-app-grupo';
-          cab.setAttribute('role', 'presentation');
-          cab.textContent = grupo.rotulo;
-          caixaGrupo.appendChild(cab);
-          menu.appendChild(caixaGrupo);
-          hospedeiro = caixaGrupo;
+      currentGroups.forEach((group, groupIdx) => {
+        let host = menu;
+        if (group.label) {
+          const groupBox = document.createElement('div');
+          groupBox.className = 'selector-app-group-box' + (groupIdx > 0 ? ' selector-app-group-divider' : '');
+          groupBox.setAttribute('role', 'group');
+          const labelId = `${menuId}-grp-${groupIdx}`;
+          groupBox.setAttribute('aria-labelledby', labelId);
+          const header = document.createElement('div');
+          header.id = labelId;
+          header.className = 'selector-app-group';
+          header.setAttribute('role', 'presentation');
+          header.textContent = group.label;
+          groupBox.appendChild(header);
+          menu.appendChild(groupBox);
+          host = groupBox;
         }
-        grupo.opcoes.forEach((op) => {
-          const idxOpcao = opcoesPlanas.length;
-          opcoesPlanas.push(op);
+        group.options.forEach((op) => {
+          const optionIdx = flatOptions.length;
+          flatOptions.push(op);
 
           const btn = document.createElement('button');
           btn.type = 'button';
-          btn.id = `${idMenu}-op-${idxOpcao}`;
-          btn.className = 'seletor-app-opcao';
+          btn.id = `${menuId}-op-${optionIdx}`;
+          btn.className = 'selector-app-option';
           btn.setAttribute('role', 'option');
-          btn.setAttribute('aria-selected', op.valor === valorAtual && valorAtual !== '' ? 'true' : 'false');
-          btn.disabled = op.desligada;
-          if (op.dica) btn.title = op.dica;
+          btn.setAttribute('aria-selected', op.value === currentValue && currentValue !== '' ? 'true' : 'false');
+          btn.disabled = op.off;
+          if (op.tooltip) btn.title = op.tooltip;
 
-          const corpo = document.createElement('span');
-          corpo.className = 'seletor-app-opcao-corpo';
-          const linhaTexto = document.createElement('span');
-          linhaTexto.className = 'seletor-app-opcao-texto';
-          linhaTexto.textContent = op.texto;
-          corpo.appendChild(linhaTexto);
+          const body = document.createElement('span');
+          body.className = 'selector-app-option-body';
+          const textLine = document.createElement('span');
+          textLine.className = 'selector-app-option-text';
+          textLine.textContent = op.text;
+          body.appendChild(textLine);
 
-          if (op.detalhe) {
-            const linhaDetalhe = document.createElement('span');
-            linhaDetalhe.className = 'seletor-app-opcao-detalhe';
-            linhaDetalhe.textContent = op.detalhe;
-            corpo.appendChild(linhaDetalhe);
+          if (op.detail) {
+            const detailLine = document.createElement('span');
+            detailLine.className = 'selector-app-option-detail';
+            detailLine.textContent = op.detail;
+            body.appendChild(detailLine);
           }
 
-          btn.appendChild(corpo);
-          btn.appendChild(criarIconeMarca());
-          btn.addEventListener('click', () => escolherOpcao(idxOpcao));
-          hospedeiro.appendChild(btn);
-          opcoesBotoes.push(btn);
+          btn.appendChild(body);
+          btn.appendChild(createBrandIcon());
+          btn.addEventListener('click', () => chooseOption(optionIdx));
+          host.appendChild(btn);
+          buttonOptions.push(btn);
         });
       });
 
-      sincronizarSelecaoVisual();
-      if (aberto) {
-        const hab = indicesHabilitados();
+      syncVisualSelection();
+      if (expanded) {
+        const hab = enabledIndexes();
         if (!hab.length) {
-          fechar({ devolverFoco: false });
+          close({ restoreFocus: false });
           return;
         }
-        reposicionar();
-        if (aberto && (focoDentroMenu || document.activeElement === document.body)) {
-          let idxNovo = -1;
-          if (valorFocadoAntes !== null) {
-            idxNovo = opcoesPlanas.findIndex((o, i) => o.valor === valorFocadoAntes && !opcoesBotoes[i].disabled);
+        reposition();
+        if (expanded && (focusInsideMenu || document.activeElement === document.body)) {
+          let newIdx = -1;
+          if (previousFocusedValue !== null) {
+            newIdx = flatOptions.findIndex((o, i) => o.value === previousFocusedValue && !buttonOptions[i].disabled);
           }
-          if (idxNovo < 0) {
-            idxNovo = opcoesPlanas.findIndex((o, i) => o.valor === valorAtual && !opcoesBotoes[i].disabled);
+          if (newIdx < 0) {
+            newIdx = flatOptions.findIndex((o, i) => o.value === currentValue && !buttonOptions[i].disabled);
           }
-          focarOpcao(idxNovo >= 0 ? idxNovo : hab[0]);
+          focusOption(newIdx >= 0 ? newIdx : hab[0]);
         }
       }
     }
 
-    gatilho.addEventListener('click', () => {
-      if (aberto) fechar({ devolverFoco: true });
-      else abrir('selecionada');
+    trigger.addEventListener('click', () => {
+      if (expanded) close({ restoreFocus: true });
+      else open('selected');
     });
 
-    gatilho.addEventListener('keydown', (evento) => {
-      if (gatilho.disabled) return;
-      if (evento.key === 'ArrowDown') {
-        evento.preventDefault();
-        abrir('selecionada');
-      } else if (evento.key === 'ArrowUp') {
-        evento.preventDefault();
-        abrir('ultima');
+    trigger.addEventListener('keydown', (event) => {
+      if (trigger.disabled) return;
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        open('selected');
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        open('last');
       }
     });
 
-    menu.addEventListener('keydown', (evento) => {
-      if (!aberto) return;
-      const hab = indicesHabilitados();
+    menu.addEventListener('keydown', (event) => {
+      if (!expanded) return;
+      const hab = enabledIndexes();
       if (!hab.length) return;
-      const atualEl = document.activeElement;
-      const posAtual = hab.indexOf(opcoesBotoes.indexOf(atualEl));
+      const currentEl = document.activeElement;
+      const currentPos = hab.indexOf(buttonOptions.indexOf(currentEl));
 
-      if (evento.key === 'ArrowDown') {
-        evento.preventDefault();
-        const prox = posAtual >= 0 ? hab[(posAtual + 1) % hab.length] : hab[0];
-        focarOpcao(prox);
-      } else if (evento.key === 'ArrowUp') {
-        evento.preventDefault();
-        const ant = posAtual >= 0 ? hab[(posAtual - 1 + hab.length) % hab.length] : hab[hab.length - 1];
-        focarOpcao(ant);
-      } else if (evento.key === 'Home') {
-        evento.preventDefault();
-        focarOpcao(hab[0]);
-      } else if (evento.key === 'End') {
-        evento.preventDefault();
-        focarOpcao(hab[hab.length - 1]);
-      } else if (evento.key === 'Tab') {
-        fechar({ devolverFoco: true });
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        const following = currentPos >= 0 ? hab[(currentPos + 1) % hab.length] : hab[0];
+        focusOption(following);
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        const prev = currentPos >= 0 ? hab[(currentPos - 1 + hab.length) % hab.length] : hab[hab.length - 1];
+        focusOption(prev);
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        focusOption(hab[0]);
+      } else if (event.key === 'End') {
+        event.preventDefault();
+        focusOption(hab[hab.length - 1]);
+      } else if (event.key === 'Tab') {
+        close({ restoreFocus: true });
       }
     });
 
     /**
      * Update the option list (plain or grouped), keeping the DOM when nothing changed.
-     * @param {Array<Object>} itens Options or groups `{ rotulo, opcoes }`.
+     * @param {Array<Object>} items Options or groups `{ label, options }`.
      * @returns {void}
      * @llmdoc Safe to call once per second from the event stream: an open menu neither blinks nor closes.
      */
-    function definirOpcoes(itens) {
-      const normalizados = normalizarGrupos(itens);
-      const assinatura = JSON.stringify(normalizados);
-      if (assinatura === assinaturaAtual) return;
-      assinaturaAtual = assinatura;
-      gruposAtuais = normalizados;
-      reconstruirMenuDOM();
+    function setOptions(items) {
+      const normalized = normalizeGroups(items);
+      const signature = JSON.stringify(normalized);
+      if (signature === currentSignature) return;
+      currentSignature = signature;
+      currentGroups = normalized;
+      rebuildMenuDOM();
     }
 
     /**
      * Set the selected value, shown on the trigger and marked in the menu.
-     * @param {string|null|undefined} valor Value of the active option.
-     * @param {string} [textoFallback] Label used while `valor` is not in the option list.
+     * @param {string|null|undefined} value Value of the active option.
+     * @param {string} [fallbackText] Label used while `value` is not in the option list.
      * @returns {void}
-     * @llmdoc Neither calls `aoEscolher` nor closes an open menu.
+     * @llmdoc Neither calls `onChoose` nor closes an open menu.
      */
-    function definirValor(valor, textoFallback = '') {
-      valorAtual = valor !== undefined && valor !== null ? String(valor) : '';
-      textoFallbackAtual = typeof textoFallback === 'string' ? textoFallback : '';
-      sincronizarSelecaoVisual();
+    function setValue(value, fallbackText = '') {
+      currentValue = value !== undefined && value !== null ? String(value) : '';
+      currentFallbackText = typeof fallbackText === 'string' ? fallbackText : '';
+      syncVisualSelection();
     }
 
     /**
@@ -535,42 +535,42 @@
      * @returns {string} Current value.
      * @llmdoc Synchronous read of the instance state.
      */
-    function obterValor() {
-      return valorAtual;
+    function getValue() {
+      return currentValue;
     }
 
     /**
      * Enable or disable the trigger, closing the menu when it becomes disabled.
-     * @param {boolean} desabilitado `true` to lock the control.
+     * @param {boolean} disabled `true` to lock the control.
      * @returns {void}
      * @llmdoc Closes without stealing the focus, because the change comes from the event stream.
      */
-    function definirDesabilitado(desabilitado) {
-      const travado = Boolean(desabilitado);
-      if (travado && aberto) fechar({ devolverFoco: false });
-      gatilho.disabled = travado;
-      conteiner.dataset.desabilitado = travado ? 'sim' : 'nao';
+    function setDisabled(disabled) {
+      const locked = Boolean(disabled);
+      if (locked && expanded) close({ restoreFocus: false });
+      trigger.disabled = locked;
+      container.dataset.disabled = locked ? 'yes' : 'no';
     }
 
     /**
-     * Update the auxiliary visual attributes (`trocando`, `catalogado`, `ponto`, `titulo`).
-     * @param {{trocando?: boolean, catalogado?: boolean, ponto?: string, titulo?: string}} [visual] Visual state.
+     * Update the auxiliary visual attributes (`switching`, `cataloged`, `dot`, `title`).
+     * @param {{switching?: boolean, cataloged?: boolean, dot?: string, title?: string}} [visual] Visual state.
      * @returns {void}
      * @llmdoc The tooltip stays only on the trigger, so native tooltips are not duplicated.
      */
-    function definirEstadoVisual(visual = {}) {
-      if (visual.trocando !== undefined) {
-        conteiner.dataset.trocando = visual.trocando ? 'sim' : 'nao';
+    function setVisualState(visual = {}) {
+      if (visual.switching !== undefined) {
+        container.dataset.switching = visual.switching ? 'yes' : 'no';
       }
-      if (visual.catalogado !== undefined) {
-        conteiner.dataset.catalogado = visual.catalogado ? 'sim' : 'nao';
+      if (visual.cataloged !== undefined) {
+        container.dataset.cataloged = visual.cataloged ? 'yes' : 'no';
       }
-      if (visual.ponto !== undefined) {
-        conteiner.dataset.ponto = visual.ponto || 'padrao';
+      if (visual.dot !== undefined) {
+        container.dataset.dot = visual.dot || 'default';
       }
-      if (visual.titulo !== undefined) {
-        gatilho.title = visual.titulo || '';
-        conteiner.removeAttribute('title');
+      if (visual.title !== undefined) {
+        trigger.title = visual.title || '';
+        container.removeAttribute('title');
       }
     }
 
@@ -579,8 +579,8 @@
      * @returns {boolean} `true` while expanded.
      * @llmdoc Used to coordinate the keyboard shortcuts of the page.
      */
-    function estaAberto() {
-      return aberto;
+    function isOpen() {
+      return expanded;
     }
 
     /**
@@ -588,34 +588,34 @@
      * @returns {void}
      * @llmdoc Explicit cleanup for a container that is discarded.
      */
-    function destruir() {
-      fechar({ devolverFoco: false });
+    function destroy() {
+      close({ restoreFocus: false });
       menu.remove();
-      instancias.delete(controlador);
+      instances.delete(controller);
     }
 
-    const controlador = {
-      conteiner,
-      gatilho,
+    const controller = {
+      container,
+      trigger,
       menu,
-      definirOpcoes,
-      definirValor,
-      obterValor,
-      definirDesabilitado,
-      definirEstadoVisual,
-      estaAberto,
-      fechar,
-      reposicionar,
-      destruir,
+      setOptions,
+      setValue,
+      getValue,
+      setDisabled,
+      setVisualState,
+      isOpen,
+      close,
+      reposition,
+      destroy,
     };
 
-    instancias.add(controlador);
-    return controlador;
+    instances.add(controller);
+    return controller;
   }
 
-  window.SeletorApp = Object.freeze({
-    criar,
-    fecharTodos,
-    algumAberto,
+  window.SelectorApp = Object.freeze({
+    create,
+    closeAll,
+    anyOpen,
   });
 })();

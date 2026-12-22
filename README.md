@@ -32,21 +32,21 @@ Open `http://127.0.0.1:8080/` for the dashboard or `http://127.0.0.1:8080/chat` 
 ## Use it in an engine
 
 ```python
-from llm_http_server.app import adicionar_opcoes, executar, opcoes_de
-from llm_http_server.contract import Capacidades, Composicao, Marca, Motor
+from llm_http_server.app import add_options, options_from, run
+from llm_http_server.contract import Brand, Capabilities, Composition, Engine
 
 
-class MyEngine(Motor):
-    capacidades = Capacidades(vagas=4, contexto_max=65536, parametros=frozenset({"top_p", "top_k", "seed"}))
+class MyEngine(Engine):
+    capabilities = Capabilities(slots=4, max_context=65536, parameters=frozenset({"top_p", "top_k", "seed"}))
     ...
 
 
 parser = argparse.ArgumentParser(prog="myengine serve")
-adicionar_opcoes(parser)
+add_options(parser)
 arguments = parser.parse_args()
-brand = Marca(nome="MYENGINE", letra="M", prefixo_armazenamento="myengine", chave_extensao="x_myengine",
-              variaveis_token=("MYENGINE_API_TOKEN",))
-sys.exit(executar(Composicao(marca=brand, motor=MyEngine()), opcoes_de(arguments)))
+brand = Brand(name="MYENGINE", letter="M", storage_prefix="myengine", extension_key="x_myengine",
+              token_variables=("MYENGINE_API_TOKEN",))
+sys.exit(run(Composition(brand=brand, engine=MyEngine()), options_from(arguments)))
 ```
 
 [docs/ENGINE-INTERFACE.md](docs/ENGINE-INTERFACE.md) describes every method, the request, the events and the state.

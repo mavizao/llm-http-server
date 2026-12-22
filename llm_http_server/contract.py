@@ -1,58 +1,57 @@
 """Contract between the HTTP server package and the inference engines that plug into it.
 
 Responsibilities:
-- Define the abstract engine (`Motor`) and what it declares about itself (`Capacidades`).
-- Define the neutral media item (`Midia`) and the per-request media token budget (`OrcamentoMidia`).
-- Define the model switch controller (`ControladorTroca`), the handle it receives from the server
-  (`ControleServidor`) and the default for servers that hold a single model (`SemTroca`).
-- Define the metrics reader (`LeitorMetricas`), the brand (`Marca`) and the composition (`Composicao`).
+- Define the abstract engine (`Engine`) and what it declares about itself (`Capabilities`).
+- Define the neutral media item (`Media`) and the per-request media token budget (`MediaBudget`).
+- Define the model switch controller (`SwitchController`), the handle it receives from the server
+  (`ServerControl`) and the default for servers that hold a single model (`NoSwitch`).
+- Define the metrics reader (`MetricsReader`), the brand (`Brand`) and the composition (`Composition`).
 - Hold the vocabulary shared by engines and translators: event types, phases, end reasons, states, roles and refusals.
 
 Dependency rule: this package never imports an engine. An engine imports this module, implements the classes and hands
-a `Composicao` to `llm_http_server.app.executar`.
+a `Composition` to `llm_http_server.app.run`.
 
-Naming rule: identifiers and internal dictionary keys are kept in Portuguese, as in the engines that implement the
-contract. Everything that leaves the process (JSON keys, enumerated values, messages, logs, command line options and
-documentation) is in English; the translation of keys and values happens once, in `llm_http_server.core.public_api`.
+Naming rule: the keys and the enumerated values of the state, the events and the metrics go to the clients as the engine
+wrote them, so every one of them is part of the public API.
 
-Request (`Pedido`)::
+Request (`Request`)::
 
-    {"id": "req_01", "modelo": "model id", "sistema": "optional text",
-     "mensagens": [{"papel": "system|user|assistant|tool", "conteudo": "text or parts"}],
+    {"id": "req_01", "model": "model id", "system": "optional text",
+     "messages": [{"role": "system|user|assistant|tool", "content": "text or parts"}],
      "max_tokens": 1024,                      # absent = engine default
-     "temperatura": 0.7, "parar": ["</end>"],
+     "temperature": 0.7, "stop": ["</end>"],
      "top_p", "top_k", "seed", "presence_penalty", "thinking_budget", "anti_loop",   # only the ones declared in
-                                                                                     # Capacidades.parametros
-     "ferramentas": [{"type": "function", "function": {"name", "description", "parameters"}}],
-     "escolha_ferramenta": {"tipo": "auto|obrigatoria|especifica", "nome": "only for especifica"},
-     "chamada_unica": false,
-     "variaveis_template": {"enable_thinking": true, "reasoning_effort": "medium"}}
+                                                                                     # Capabilities.parameters
+     "tools": [{"type": "function", "function": {"name", "description", "parameters"}}],
+     "tool_choice": {"type": "auto|required|specific", "name": "only for specific"},
+     "single_call": false,
+     "template_variables": {"enable_thinking": true, "reasoning_effort": "medium"}}
 
-- `conteudo` is text or, in `user` and `tool` messages that carry media, the ordered list of parts
-  `{"tipo": "texto", "texto": str}` and `{"tipo": "midia", "midia": object}`. `object` is whatever
-  `Motor.preparar_midia` returned for that item.
-- A `system` message inside `mensagens` is a late system message: it keeps its chronological position, so the prefix
+- `content` is text or, in `user` and `tool` messages that carry media, the ordered list of parts
+  `{"type": "text", "text": str}` and `{"type": "media", "media": object}`. `object` is whatever
+  `Engine.prepare_media` returned for that item.
+- A `system` message inside `messages` is a late system message: it keeps its chronological position, so the prefix
   before it stays identical between turns. The engine adapter renders it in the form its chat template accepts.
-- An `assistant` message may carry `chamadas` (`[{"id", "nome", "argumentos": dict}]`); a `tool` message carries
-  `id_chamada`.
+- An `assistant` message may carry `tool_calls` (`[{"id", "name", "arguments": dict}]`); a `tool` message carries
+  `tool_call_id`.
 
-Events yielded by `Motor.gerar`, in order::
+Events yielded by `Engine.generate`, in order::
 
-    {"tipo": "inicio", "id", "tokens_prompt", "tokens_reaproveitados"}
-    {"tipo": "fase", "fase": "lendo", "progresso": 0.0..1.0}
-    {"tipo": "fase", "fase": "gerando"}
-    {"tipo": "raciocinio", "delta"} | {"tipo": "texto", "delta"} | {"tipo": "chamada", "id", "nome", "argumentos"}
-    {"tipo": "fim", "motivo": one of MOTIVOS_FIM, "tokens_saida", "metricas": {...}}
-    {"tipo": "erro", "mensagem", "pedido_invalido"?: true, "recusa"?: str, "tokens_necessarios"?: int}
+    {"type": "start", "id", "prompt_tokens", "reused_tokens"}
+    {"type": "phase", "phase": "reading", "progress": 0.0..1.0}
+    {"type": "phase", "phase": "generating"}
+    {"type": "thinking", "delta"} | {"type": "text", "delta"} | {"type": "tool_call", "id", "name", "arguments"}
+    {"type": "end", "reason": one of END_REASONS, "output_tokens", "metrics": {...}}
+    {"type": "error", "message", "invalid_request"?: true, "refusal"?: str, "tokens_needed"?: int}
 
-`fim` may also carry `motor_real`, `lote`, `uso`, `sequencia_parada` and `diagnostico_ferramentas`.
+`end` may also carry `real_engine`, `batch`, `usage`, `matched_stop` and `tool_diagnostics`.
 
-State returned by `Motor.estado()` (required keys)::
+State returned by `Engine.state()` (required keys)::
 
-    {"estado": one of ESTADOS, "contexto_usado": int, "contexto_max": int, "requisicao_atual": dict | None,
-     "modelo": "real model id", "modelo_nome": "display name", "modelo_ativo": {"id": "real model id", "nome": ...}}
+    {"state": one of STATES, "context_used": int, "max_context": int, "current_request": dict | None,
+     "model": "real model id", "model_name": "display name", "active_model": {"id": "real model id", "name": ...}}
 
-Optional keys: `sequencias`, `cache_prefixo`, `motor_real` and `lote`. Engine specific telemetry may be added under
+Optional keys: `sequences`, `prefix_cache`, `real_engine` and `batch`. Engine specific telemetry may be added under
 English keys, which pass through unchanged.
 
 @package llm_http_server.contract
@@ -65,418 +64,418 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Protocol, runtime_checkable
 
-Pedido = dict[str, Any]
+Request = dict[str, Any]
 """Request in the contract format (see the module documentation)."""
-Evento = dict[str, Any]
+Event = dict[str, Any]
 """Generation event in the contract format (see the module documentation)."""
-Estado = dict[str, Any]
+State = dict[str, Any]
 """Engine state in the contract format (see the module documentation)."""
 
-TIPOS_EVENTO = ("inicio", "fase", "raciocinio", "texto", "chamada", "fim", "erro")
-FASES = ("lendo", "gerando")
-MOTIVOS_FIM = ("fim_turno", "max_tokens", "parada", "chamada")
-ESTADOS = ("ocioso", "lendo", "gerando", "fila", "erro")
-PAPEIS = ("system", "user", "assistant", "tool")
-CHAVES_METRICAS = ("prefill_tok_s", "decode_tok_s", "ttft_ms", "tempo_por_token_ms", "mtp_aceitacao", "engram_faltas",
-                   "engram_espera_ms", "duracao_ms")
-TIPOS_MIDIA = ("imagem", "video", "pdf")
-PARAMETROS_OPCIONAIS = ("top_p", "top_k", "seed", "presence_penalty", "thinking_budget", "anti_loop")
-"""Request parameters an engine may support. One that is not in `Capacidades.parametros` is accepted from the client,
+EVENT_TYPES = ("start", "phase", "thinking", "text", "tool_call", "end", "error")
+PHASES = ("reading", "generating")
+END_REASONS = ("end_turn", "max_tokens", "stop_sequence", "tool_call")
+STATES = ("idle", "reading", "generating", "queued", "error")
+ROLES = ("system", "user", "assistant", "tool")
+METRICS_KEYS = ("prefill_tok_s", "decode_tok_s", "ttft_ms", "time_per_token_ms", "mtp_acceptance", "engram_misses",
+                "engram_wait_ms", "duration_ms")
+MEDIA_TYPES = ("image", "video", "pdf")
+OPTIONAL_PARAMETERS = ("top_p", "top_k", "seed", "presence_penalty", "thinking_budget", "anti_loop")
+"""Request parameters an engine may support. One that is not in `Capabilities.parameters` is accepted from the client,
 validated and ignored."""
 
-MAX_TOKENS_PADRAO = 16384
-SAIDA_MAXIMA = 32000
+DEFAULT_MAX_TOKENS = 16384
+MAX_OUTPUT = 32000
 
-RECUSA_CONTEXTO_EXCEDIDO = "contexto_excedido"
-RECUSA_MOTOR = "recusa_motor"
-RECUSA_VISAO_AUSENTE = "visao_ausente"
-RECUSA_IMAGEM_EXCEDIDA = "imagem_excedida"
-RECUSA_CONTEUDO_INVALIDO = "conteudo_invalido"
-RECUSAS = (RECUSA_CONTEXTO_EXCEDIDO, RECUSA_MOTOR, RECUSA_VISAO_AUSENTE, RECUSA_IMAGEM_EXCEDIDA,
-           RECUSA_CONTEUDO_INVALIDO)
+REFUSAL_CONTEXT_EXCEEDED = "context_exceeded"
+REFUSAL_ENGINE = "engine_refusal"
+REFUSAL_VISION_MISSING = "vision_missing"
+REFUSAL_MEDIA_EXCEEDED = "media_exceeded"
+REFUSAL_INVALID_CONTENT = "invalid_content"
+REFUSALS = (REFUSAL_CONTEXT_EXCEEDED, REFUSAL_ENGINE, REFUSAL_VISION_MISSING, REFUSAL_MEDIA_EXCEEDED,
+            REFUSAL_INVALID_CONTENT)
 
-NOMES_MIDIA_EN = {"imagem": "images", "video": "video", "pdf": "scanned PDF files"}
+MEDIA_NAMES = {"image": "images", "video": "video", "pdf": "scanned PDF files"}
 """Media type names used in messages to the client."""
 
 
-class PedidoInvalido(ValueError):
+class InvalidRequest(ValueError):
     """The engine refuses the request because of its content or size, before generating.
 
-    @llmdoc `recusa` is one of RECUSAS and decides the error code of each API. `tokens_necessarios` is the context the
+    @llmdoc `refusal` is one of REFUSALS and decides the error code of each API. `tokens_needed` is the context the
             request would need, when the refusal is about context; the queue uses it to suggest a larger profile.
     """
 
-    def __init__(self, recusa: str, mensagem: str, tokens_necessarios: int | None = None) -> None:
+    def __init__(self, refusal: str, message: str, tokens_needed: int | None = None) -> None:
         """Store the refusal.
 
-        @param recusa One of RECUSAS.
-        @param mensagem English message for the client.
-        @param tokens_necessarios Context tokens the request needs, or None.
+        @param refusal One of REFUSALS.
+        @param message English message for the client.
+        @param tokens_needed Context tokens the request needs, or None.
         @throws ValueError Unknown refusal.
         """
-        if recusa not in RECUSAS:
-            raise ValueError(f"unknown refusal: {recusa!r}")
-        super().__init__(mensagem)
-        self.recusa = recusa
-        self.tokens_necessarios = tokens_necessarios
+        if refusal not in REFUSALS:
+            raise ValueError(f"unknown refusal: {refusal!r}")
+        super().__init__(message)
+        self.refusal = refusal
+        self.tokens_needed = tokens_needed
 
-    def evento(self) -> Evento:
-        """Build the `erro` event equivalent to this refusal.
+    def event(self) -> Event:
+        """Build the `error` event equivalent to this refusal.
 
-        @return Event with `pedido_invalido` true, `recusa` and, when known, `tokens_necessarios`.
+        @return Event with `invalid_request` true, `refusal` and, when known, `tokens_needed`.
         """
-        evento = {"tipo": "erro", "mensagem": str(self), "pedido_invalido": True, "recusa": self.recusa}
-        if self.tokens_necessarios is not None:
-            evento["tokens_necessarios"] = self.tokens_necessarios
-        return evento
+        event = {"type": "error", "message": str(self), "invalid_request": True, "refusal": self.refusal}
+        if self.tokens_needed is not None:
+            event["tokens_needed"] = self.tokens_needed
+        return event
 
 
-class ErroMidia(ValueError):
+class MediaError(ValueError):
     """A media item is malformed or cannot be decoded. The translators answer 400 with the message."""
 
 
-class ErroTrocaModelo(RuntimeError):
+class ModelSwitchError(RuntimeError):
     """A model switch request was refused or failed to start.
 
-    @llmdoc `status` is the HTTP status of `POST /api/modelo/trocar` and `mensagem` the English text of the answer.
+    @llmdoc `status` is the HTTP status of `POST /api/model/switch` and `message` the English text of the answer.
     """
 
-    def __init__(self, status: int, mensagem: str) -> None:
+    def __init__(self, status: int, message: str) -> None:
         """Store the HTTP status and the message.
 
         @param status HTTP status (400, 409, 500, 501, 503).
-        @param mensagem English message.
+        @param message English message.
         """
-        super().__init__(mensagem)
+        super().__init__(message)
         self.status = int(status)
-        self.mensagem = mensagem
+        self.message = message
 
 
-class ErroTrocaModeloEmAndamento(RuntimeError):
+class ModelSwitchInProgress(RuntimeError):
     """New generations are blocked because the queue is reserved for a model switch.
 
     @llmdoc The OpenAI API answers 503; the Anthropic API answers 529 `overloaded_error`, which its clients retry.
     """
 
 
-class ErroServidorEncerrando(ErroTrocaModeloEmAndamento):
+class ServerStopping(ModelSwitchInProgress):
     """New generations are blocked because the server is stopping. Answered with the same status as a model switch."""
 
 
 @dataclass(frozen=True)
-class Midia:
+class Media:
     """Media item already validated by the server: inline data, accepted MIME type and size within the limits.
 
-    @llmdoc `dados` holds the decoded bytes. The server never fetches a URL, so an item always comes from the request
+    @llmdoc `data` holds the decoded bytes. The server never fetches a URL, so an item always comes from the request
             body. A PDF only gets here when it has no usable text layer; one with text is converted to text before.
     """
 
-    tipo: str
+    kind: str
     mime: str
-    dados: bytes
-    nome: str | None = None
+    data: bytes
+    name: str | None = None
 
 
 @dataclass(frozen=True)
-class Capacidades:
+class Capabilities:
     """What the loaded engine supports. Fixed for the life of the process.
 
-    @llmdoc `contexto_max` is per slot. `tokens_midia_max` limits the media tokens of one request (None = only the
-            context limits them). The chat page enables its attachment buttons from `midias`. `rotulos_esforco` maps an
-            effort of `esforcos_raciocinio` to the name the pages show, for a model that calls its levels something
-            else; the API keeps the values of `esforcos_raciocinio`.
+    @llmdoc `max_context` is per slot. `max_media_tokens` limits the media tokens of one request (None = only the
+            context limits them). The chat page enables its attachment buttons from `media`. `thinking_effort_labels` maps an
+            effort of `thinking_efforts` to the name the pages show, for a model that calls its levels something
+            else; the API keeps the values of `thinking_efforts`.
     """
 
-    vagas: int
-    contexto_max: int
-    midias: frozenset[str] = frozenset()
-    parametros: frozenset[str] = frozenset()
-    raciocinio_padrao: bool = False
-    esforcos_raciocinio: tuple[str, ...] = ("xhigh", "medium", "low")
-    max_tokens_padrao: int = MAX_TOKENS_PADRAO
-    saida_maxima: int = SAIDA_MAXIMA
-    tokens_midia_max: int | None = None
-    rotulos_esforco: dict[str, str] = field(default_factory=dict)
+    slots: int
+    max_context: int
+    media: frozenset[str] = frozenset()
+    parameters: frozenset[str] = frozenset()
+    default_thinking: bool = False
+    thinking_efforts: tuple[str, ...] = ("xhigh", "medium", "low")
+    default_max_tokens: int = DEFAULT_MAX_TOKENS
+    max_output_tokens: int = MAX_OUTPUT
+    max_media_tokens: int | None = None
+    thinking_effort_labels: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Validate the declaration, so a wrong adapter fails at startup.
 
         @throws ValueError Non positive numbers, unknown media type or parameter, or a label of an effort not declared.
         """
-        for nome in ("vagas", "contexto_max", "max_tokens_padrao", "saida_maxima"):
-            valor = getattr(self, nome)
-            if isinstance(valor, bool) or not isinstance(valor, int) or valor < 1:
-                raise ValueError(f"engine capabilities: {nome} must be an integer >= 1, got {valor!r}")
-        if self.tokens_midia_max is not None and self.tokens_midia_max < 1:
-            raise ValueError(f"engine capabilities: tokens_midia_max must be >= 1, got {self.tokens_midia_max!r}")
-        for nome, aceitos in (("midias", TIPOS_MIDIA), ("parametros", PARAMETROS_OPCIONAIS),
-                              ("rotulos_esforco", self.esforcos_raciocinio)):
-            estranhos = sorted(set(getattr(self, nome)) - set(aceitos))
-            if estranhos:
-                raise ValueError(f"engine capabilities: unknown {nome}: {', '.join(estranhos)}")
+        for name in ("slots", "max_context", "default_max_tokens", "max_output_tokens"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"engine capabilities: {name} must be an integer >= 1, got {value!r}")
+        if self.max_media_tokens is not None and self.max_media_tokens < 1:
+            raise ValueError(f"engine capabilities: max_media_tokens must be >= 1, got {self.max_media_tokens!r}")
+        for name, accepted in (("media", MEDIA_TYPES), ("parameters", OPTIONAL_PARAMETERS),
+                               ("thinking_effort_labels", self.thinking_efforts)):
+            unexpected = sorted(set(getattr(self, name)) - set(accepted))
+            if unexpected:
+                raise ValueError(f"engine capabilities: unknown {name}: {', '.join(unexpected)}")
 
 
-class OrcamentoMidia:
+class MediaBudget:
     """Media tokens of one request, checked item by item while the translator reads the body.
 
-    @llmdoc The engine calls `reservar` as soon as it knows the token count of an item (from the header, before
-            decoding pixels), so an oversized request is refused before the expensive work. With `so_contagem` the
+    @llmdoc The engine calls `reserve` as soon as it knows the token count of an item (from the header, before
+            decoding pixels), so an oversized request is refused before the expensive work. With `count_only` the
             engine may skip building the tensors: only the count is wanted.
     """
 
-    def __init__(self, capacidades: Capacidades, so_contagem: bool = False) -> None:
+    def __init__(self, capabilities: Capabilities, count_only: bool = False) -> None:
         """Start an empty budget.
 
-        @param capacidades Capabilities of the engine.
-        @param so_contagem True on the token counting route.
+        @param capabilities Capabilities of the engine.
+        @param count_only True on the token counting route.
         """
-        self.capacidades = capacidades
-        self.so_contagem = so_contagem
+        self.capabilities = capabilities
+        self.count_only = count_only
         self.tokens = 0
-        self.itens = 0
+        self.items = 0
 
-    def reservar(self, tokens: int) -> None:
+    def reserve(self, tokens: int) -> None:
         """Add the tokens of one more item.
 
         @param tokens Tokens of the item, without its start and end markers.
-        @throws PedidoInvalido `imagem_excedida` above the per-request limit; `contexto_excedido` when the media alone
+        @throws InvalidRequest `media_exceeded` above the per-request limit; `context_exceeded` when the media alone
                 fills the context (two marker tokens per item included).
         """
         self.tokens += tokens
-        self.itens += 1
-        limite = self.capacidades.tokens_midia_max
-        if limite is not None and self.tokens > limite:
-            raise PedidoInvalido(RECUSA_IMAGEM_EXCEDIDA,
-                                 f"the first {self.itens} media items of this request already take {self.tokens} "
-                                 f"tokens, above the engine limit of {limite} media tokens per request; send fewer or "
+        self.items += 1
+        limit = self.capabilities.max_media_tokens
+        if limit is not None and self.tokens > limit:
+            raise InvalidRequest(REFUSAL_MEDIA_EXCEEDED,
+                                 f"the first {self.items} media items of this request already take {self.tokens} "
+                                 f"tokens, above the engine limit of {limit} media tokens per request; send fewer or "
                                  "smaller items")
-        ocupados = self.tokens + 2 * self.itens
-        if ocupados >= self.capacidades.contexto_max:
-            raise PedidoInvalido(RECUSA_CONTEXTO_EXCEDIDO,
-                                 f"the first {self.itens} media items of this request already take {ocupados} tokens "
-                                 f"and leave no room in the context of {self.capacidades.contexto_max} tokens; send "
+        used_tokens = self.tokens + 2 * self.items
+        if used_tokens >= self.capabilities.max_context:
+            raise InvalidRequest(REFUSAL_CONTEXT_EXCEEDED,
+                                 f"the first {self.items} media items of this request already take {used_tokens} tokens "
+                                 f"and leave no room in the context of {self.capabilities.max_context} tokens; send "
                                  "fewer or smaller items")
 
 
-def orcamento_saida(tokens_prompt: int, max_tokens: int | None, capacidades: Capacidades) -> int:
+def output_budget(prompt_tokens: int, max_tokens: int | None, capabilities: Capabilities) -> int:
     """Resolve the output limit of a request.
 
-    @param tokens_prompt Prompt size in tokens.
+    @param prompt_tokens Prompt size in tokens.
     @param max_tokens Limit asked by the client, or None for the engine default.
-    @param capacidades Capabilities of the engine.
+    @param capabilities Capabilities of the engine.
     @return Output tokens the generation may use.
-    @throws PedidoInvalido `contexto_excedido` when prompt and output do not fit the context.
-    @llmdoc A limit above `saida_maxima` is reduced to it, never refused: coding clients routinely ask for more. Without
+    @throws InvalidRequest `context_exceeded` when prompt and output do not fit the context.
+    @llmdoc A limit above `max_output_tokens` is reduced to it, never refused: coding clients routinely ask for more. Without
             a limit, the default is reduced to the free context, and only a prompt that leaves no room is refused.
     """
-    contexto = capacidades.contexto_max
+    context = capabilities.max_context
     if max_tokens is None:
-        livre = contexto - tokens_prompt
-        if livre < 1:
-            raise PedidoInvalido(RECUSA_CONTEXTO_EXCEDIDO,
-                                 f"prompt of {tokens_prompt} tokens leaves no room for output in the context of "
-                                 f"{contexto} tokens; shorten the prompt", tokens_necessarios=tokens_prompt + 1)
-        return min(capacidades.max_tokens_padrao, capacidades.saida_maxima, livre)
-    efetivo = min(max_tokens, capacidades.saida_maxima)
-    soma = tokens_prompt + efetivo
-    if soma > contexto:
-        raise PedidoInvalido(RECUSA_CONTEXTO_EXCEDIDO,
-                             f"prompt of {tokens_prompt} tokens + max_tokens {efetivo} = {soma} tokens, above the "
-                             f"context of {contexto} tokens; shorten the prompt or lower max_tokens",
-                             tokens_necessarios=soma)
-    return efetivo
+        free = context - prompt_tokens
+        if free < 1:
+            raise InvalidRequest(REFUSAL_CONTEXT_EXCEEDED,
+                                 f"prompt of {prompt_tokens} tokens leaves no room for output in the context of "
+                                 f"{context} tokens; shorten the prompt", tokens_needed=prompt_tokens + 1)
+        return min(capabilities.default_max_tokens, capabilities.max_output_tokens, free)
+    effective = min(max_tokens, capabilities.max_output_tokens)
+    needed = prompt_tokens + effective
+    if needed > context:
+        raise InvalidRequest(REFUSAL_CONTEXT_EXCEEDED,
+                             f"prompt of {prompt_tokens} tokens + max_tokens {effective} = {needed} tokens, above the "
+                             f"context of {context} tokens; shorten the prompt or lower max_tokens",
+                             tokens_needed=needed)
+    return effective
 
 
-def tokens_do_prompt(tokens_prompt: int, reaproveitados: int, fim: Evento) -> tuple[int, int]:
+def resolve_prompt_tokens(prompt_tokens: int, reused: int, end: Event) -> tuple[int, int]:
     """Resolve the prompt tokens of a finished generation and how many came from the cache.
 
-    @param tokens_prompt Value of the `inicio` event.
-    @param reaproveitados Value of the `inicio` event, which is only an estimate.
-    @param fim `fim` event. `motor_real.tokens_reaproveitados`, then `uso`, replace the estimate when present.
+    @param prompt_tokens Value of the `start` event.
+    @param reused Value of the `start` event, which is only an estimate.
+    @param end `end` event. `real_engine.reused_tokens`, then `usage`, replace the estimate when present.
     @return (prompt tokens, reused tokens).
     """
-    uso, detalhe = fim.get("uso") or {}, fim.get("motor_real") or {}
-    for valor in (uso.get("tokens_reaproveitados"), detalhe.get("tokens_reaproveitados")):
-        if isinstance(valor, int) and not isinstance(valor, bool):
-            reaproveitados = valor
-    entrada = uso.get("tokens_entrada")
-    if isinstance(entrada, int) and not isinstance(entrada, bool):
-        tokens_prompt = entrada
-    return tokens_prompt, reaproveitados
+    usage, detail = end.get("usage") or {}, end.get("real_engine") or {}
+    for value in (usage.get("reused_tokens"), detail.get("reused_tokens")):
+        if isinstance(value, int) and not isinstance(value, bool):
+            reused = value
+    entry = usage.get("input_tokens")
+    if isinstance(entry, int) and not isinstance(entry, bool):
+        prompt_tokens = entry
+    return prompt_tokens, reused
 
 
-def raciocinio_ativo(pedido: Pedido, capacidades: Capacidades) -> bool:
+def thinking_active(request: Request, capabilities: Capabilities) -> bool:
     """Say whether a request starts with thinking on.
 
-    @param pedido Request (or just its `escolha_ferramenta` and `variaveis_template`).
-    @param capacidades Capabilities of the engine.
+    @param request Request (or just its `tool_choice` and `template_variables`).
+    @param capabilities Capabilities of the engine.
     @return False for a forced tool call or `enable_thinking: false`; True for `enable_thinking: true` or any effort;
             the engine default otherwise.
     @llmdoc Single rule used by both translators to pick the sampling defaults and by the engines to open the prompt.
     """
-    escolha = pedido.get("escolha_ferramenta")
-    if isinstance(escolha, dict) and escolha.get("tipo") in ("obrigatoria", "especifica"):
+    choice = request.get("tool_choice")
+    if isinstance(choice, dict) and choice.get("type") in ("required", "specific"):
         return False
-    variaveis = pedido.get("variaveis_template") or {}
-    if variaveis.get("enable_thinking") is False:
+    variables = request.get("template_variables") or {}
+    if variables.get("enable_thinking") is False:
         return False
-    if variaveis.get("enable_thinking") is True or "reasoning_effort" in variaveis:
+    if variables.get("enable_thinking") is True or "reasoning_effort" in variables:
         return True
-    return capacidades.raciocinio_padrao
+    return capabilities.default_thinking
 
 
-class Motor(ABC):
+class Engine(ABC):
     """Inference engine as the server sees it.
 
-    @llmdoc Called from several threads: one per HTTP connection. The server admits at most `capacidades.vagas`
-            simultaneous `gerar` calls; the other methods may run at any time.
+    @llmdoc Called from several threads: one per HTTP connection. The server admits at most `capabilities.slots`
+            simultaneous `generate` calls; the other methods may run at any time.
     """
 
-    capacidades: Capacidades
+    capabilities: Capabilities
 
     @abstractmethod
-    def conferir_pedido(self, pedido: Pedido) -> None:
+    def check_request(self, request: Request) -> None:
         """Check a request without generating, before the HTTP response is opened.
 
-        @param pedido Request in the contract format.
-        @throws PedidoInvalido The request does not fit this engine. ValueError The request is malformed.
+        @param request Request in the contract format.
+        @throws InvalidRequest The request does not fit this engine. ValueError The request is malformed.
         """
 
     @abstractmethod
-    def contar_tokens(self, pedido: Pedido) -> int:
+    def count_tokens(self, request: Request) -> int:
         """Count the prompt tokens of a request, by the same path the generation uses.
 
-        @param pedido Request; only the fields that shape the prompt are read.
+        @param request Request; only the fields that shape the prompt are read.
         @return Prompt tokens, media and forced tool prefix included.
-        @throws PedidoInvalido or ValueError, as in `conferir_pedido`.
+        @throws InvalidRequest or ValueError, as in `check_request`.
         """
 
     @abstractmethod
-    def gerar(self, pedido: Pedido) -> Iterator[Evento]:
+    def generate(self, request: Request) -> Iterator[Event]:
         """Generate the events of a request.
 
-        @param pedido Request in the contract format.
+        @param request Request in the contract format.
         @return Iterator of events; closing it cancels the generation and releases the slot.
         """
 
     @abstractmethod
-    def estado(self) -> Estado:
+    def state(self) -> State:
         """Return a snapshot of the engine state, safe to call from any thread.
 
         @return State in the contract format, as a dictionary the caller may change.
         """
 
-    def metadados_modelo(self) -> Estado:
-        """Return only the model fields of `estado()`: `modelo`, `modelo_nome`, `modelo_ativo` and `contexto_max`.
+    def model_metadata(self) -> State:
+        """Return only the model fields of `state()`: `model`, `model_name`, `active_model` and `max_context`.
 
         @return Dictionary with the model fields.
         @llmdoc Read on every request. Override it when building the whole state is expensive.
         """
-        estado = self.estado()
-        return {chave: estado.get(chave) for chave in ("modelo", "modelo_nome", "modelo_ativo", "contexto_max")}
+        state = self.state()
+        return {key: state.get(key) for key in ("model", "model_name", "active_model", "max_context")}
 
-    def padroes_amostragem(self, raciocinio: bool) -> dict[str, float | int]:
+    def sampling_defaults(self, thinking: bool) -> dict[str, float | int]:
         """Return the sampling values used for the fields the client omits.
 
-        @param raciocinio True when the request starts with thinking on.
-        @return Dictionary with `temperatura` and, when the engine wants them filled, `top_p`, `top_k` and
+        @param thinking True when the request starts with thinking on.
+        @return Dictionary with `temperature` and, when the engine wants them filled, `top_p`, `top_k` and
                 `presence_penalty`. A field left out reaches the engine as absent.
         @throws ValueError Invalid configuration of the engine; answered as a server error.
         """
-        return {"temperatura": 0.7}
+        return {"temperature": 0.7}
 
-    def preparar_midia(self, midia: Midia, orcamento: OrcamentoMidia) -> object:
+    def prepare_media(self, media_item: Media, budget: MediaBudget) -> object:
         """Turn a media item into the object the engine wants inside the message parts.
 
-        @param midia Validated item, of a type declared in `capacidades.midias`.
-        @param orcamento Budget of the request; the engine reserves the tokens of the item in it.
-        @return Object stored in the `midia` part.
-        @throws ErroMidia Undecodable item. PedidoInvalido Item above the limits.
+        @param media_item Validated item, of a type declared in `capabilities.media`.
+        @param budget Budget of the request; the engine reserves the tokens of the item in it.
+        @return Object stored in the `media` part.
+        @throws MediaError Undecodable item. InvalidRequest Item above the limits.
         """
-        raise recusa_midia(midia.tipo)
+        raise media_refusal(media_item.kind)
 
-    def iniciar_motor(self) -> dict[str, Any]:
+    def start_engine(self) -> dict[str, Any]:
         """Open the engine session before the first request.
 
-        @return `{"fase": "ready" | "deferred" | "failed" | "not_applicable", "motivo"?, "erro"?}`.
+        @return `{"phase": "ready" | "deferred" | "failed" | "not_applicable", "reason"?, "error"?}`.
         """
-        return {"fase": "ready"}
+        return {"phase": "ready"}
 
-    def desligar(self) -> None:
+    def shut_down(self) -> None:
         """Release what the engine holds. Called once, when the server stops."""
 
 
-def recusa_midia(tipo: str) -> PedidoInvalido:
+def media_refusal(kind: str) -> InvalidRequest:
     """Build the refusal of a media type the loaded engine does not read.
 
-    @param tipo One of TIPOS_MIDIA.
+    @param kind One of MEDIA_TYPES.
     @return Exception ready to raise.
     """
-    return PedidoInvalido(RECUSA_VISAO_AUSENTE, f"{NOMES_MIDIA_EN.get(tipo, tipo)} are not supported by the loaded model"
-                          if tipo != "video" else "video is not supported by the loaded model")
+    return InvalidRequest(REFUSAL_VISION_MISSING, f"{MEDIA_NAMES.get(kind, kind)} are not supported by the loaded model"
+                          if kind != "video" else "video is not supported by the loaded model")
 
 
-class ControleServidor(Protocol):
+class ServerControl(Protocol):
     """Handle the server gives to the switch controller."""
 
-    def estado(self) -> Estado:
-        """Return the engine state completed by the queue (`fila`, `em_curso`, `vagas`)."""
+    def state(self) -> State:
+        """Return the engine state completed by the queue (`queue`, `in_flight`, `slots`)."""
 
-    def reservar_troca(self) -> bool:
+    def reserve_switch(self) -> bool:
         """Block new generations for a switch. False when a request is running or waiting, or already reserved."""
 
-    def liberar_troca(self) -> None:
-        """Undo `reservar_troca` after a switch that failed or ended without restarting the process."""
+    def release_switch(self) -> None:
+        """Undo `reserve_switch` after a switch that failed or ended without restarting the process."""
 
-    def encerrar(self, codigo_saida: int) -> None:
-        """Stop the server after the current response, making `executar` return `codigo_saida`."""
+    def request_stop(self, exit_code: int) -> None:
+        """Stop the server after the current response, making `run` return `exit_code`."""
 
 
 @runtime_checkable
-class ControladorTroca(Protocol):
+class SwitchController(Protocol):
     """Model catalog and model switch of an engine. Each engine has its own.
 
-    @llmdoc Profiles are `{"id", "vagas", "contexto", "rotulo", "producao", "catalogado"}`. The switch state is
-            `{"em_andamento", "fase", "modelo", "perfil", "perfil_rotulo", "producao", "rotulo", "erro",
-            "atualizado_em"}`. Keys and phases are internal; the server translates them on the way out.
+    @llmdoc Profiles are `{"id", "slots", "context", "label", "production", "cataloged"}`. The switch state is
+            `{"in_progress", "phase", "model", "profile", "profile_label", "production", "label", "error",
+            "updated_at"}`, and goes to the clients as it is.
     """
 
-    habilitada: bool
-    prazo_s: float
+    enabled: bool
+    timeout_s: float
 
-    def vincular(self, controle: ControleServidor) -> None:
+    def bind(self, control: ServerControl) -> None:
         """Receive the server handle, once, before the server accepts connections."""
 
-    def recusar_modelo(self, modelo: str, estado: Estado) -> str | None:
+    def refuse_model(self, model: str, state: State) -> str | None:
         """Return the English refusal of a `model` this server does not serve, or None to accept it (answered 404)."""
 
-    def perfil_ativo(self, estado: Estado) -> dict[str, Any]:
+    def active_profile(self, state: State) -> dict[str, Any]:
         """Return the profile the live engine is running."""
 
-    def catalogo(self, estado: Estado) -> list[dict[str, Any]]:
-        """Return the models of `GET /api/modelos`, each with its `perfis`."""
+    def catalog(self, state: State) -> list[dict[str, Any]]:
+        """Return the models of `GET /api/models`, each with its `profiles`."""
 
-    def modelos_openai(self, estado: Estado) -> list[dict[str, Any]]:
+    def openai_models(self, state: State) -> list[dict[str, Any]]:
         """Return the entries of `GET /v1/models`, the active model first."""
 
-    def estado_troca(self, estado: Estado) -> dict[str, Any]:
+    def switch_state(self, state: State) -> dict[str, Any]:
         """Return the current switch, reconciled with the live engine."""
 
-    def dica_contexto(self, estado: Estado, tokens: int) -> str:
+    def context_hint(self, state: State, tokens: int) -> str:
         """Return the English hint added to a context refusal, or an empty string."""
 
-    def solicitar(self, corpo: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """Start a switch. Return `(200, body)` when already active or `(202, body)`; raise ErroTrocaModelo."""
+    def request_switch(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Start a switch. Return `(200, body)` when already active or `(202, body)`; raise ModelSwitchError."""
 
 
-class SemTroca:
+class NoSwitch:
     """Switch controller of a server that holds a single model.
 
     @llmdoc The catalog has only the live model and its live profile, and every switch request answers 501.
     """
 
-    habilitada = False
-    prazo_s = 300.0
+    enabled = False
+    timeout_s = 300.0
 
     def __init__(self, owned_by: str = "local") -> None:
         """Store the owner shown in `GET /v1/models`.
@@ -485,99 +484,99 @@ class SemTroca:
         """
         self._owned_by = owned_by
 
-    def vincular(self, controle: ControleServidor) -> None:
+    def bind(self, control: ServerControl) -> None:
         """Ignore the server handle: nothing is ever switched."""
 
-    def recusar_modelo(self, modelo: str, estado: Estado) -> str | None:
+    def refuse_model(self, model: str, state: State) -> str | None:
         """Accept any model name: the live model answers it."""
         return None
 
-    def perfil_ativo(self, estado: Estado) -> dict[str, Any]:
+    def active_profile(self, state: State) -> dict[str, Any]:
         """Describe the live profile from the state."""
-        vagas, contexto = estado.get("vagas"), estado.get("contexto_max")
-        if not isinstance(vagas, int) or not isinstance(contexto, int):
-            return {"id": None, "vagas": None, "contexto": None, "rotulo": None, "producao": None, "catalogado": False}
-        return {"id": f"{vagas}x{contexto}", "vagas": vagas, "contexto": contexto,
-                "rotulo": rotulo_perfil(vagas, contexto), "producao": None, "catalogado": True}
+        slots, context = state.get("slots"), state.get("max_context")
+        if not isinstance(slots, int) or not isinstance(context, int):
+            return {"id": None, "slots": None, "context": None, "label": None, "production": None, "cataloged": False}
+        return {"id": f"{slots}x{context}", "slots": slots, "context": context,
+                "label": profile_label(slots, context), "production": None, "cataloged": True}
 
-    def catalogo(self, estado: Estado) -> list[dict[str, Any]]:
+    def catalog(self, state: State) -> list[dict[str, Any]]:
         """Return the live model as the only entry."""
-        perfil = self.perfil_ativo(estado)
-        ativo = estado.get("modelo_ativo") or {}
-        return [{"id": ativo.get("id") or estado.get("modelo"), "nome": ativo.get("nome") or estado.get("modelo_nome"),
-                 "owned_by": self._owned_by, "ativo": True, "disponivel": True,
-                 "contexto_max": estado.get("contexto_max"), "vagas": estado.get("vagas"),
-                 "perfis": [dict(perfil, trocavel=False, em_prova=False, padrao=True, ativo=True)],
-                 "perfil_ativo": perfil["id"]}]
+        profile = self.active_profile(state)
+        active = state.get("active_model") or {}
+        return [{"id": active.get("id") or state.get("model"), "name": active.get("name") or state.get("model_name"),
+                 "owned_by": self._owned_by, "active": True, "available": True,
+                 "max_context": state.get("max_context"), "slots": state.get("slots"),
+                 "profiles": [dict(profile, switchable=False, on_trial=False, default=True, active=True)],
+                 "active_profile": profile["id"]}]
 
-    def modelos_openai(self, estado: Estado) -> list[dict[str, Any]]:
+    def openai_models(self, state: State) -> list[dict[str, Any]]:
         """Return the live model as the only entry."""
-        return [{"id": estado.get("modelo"), "object": "model", "created": 0, "owned_by": self._owned_by,
-                 "ativo": True}]
+        return [{"id": state.get("model"), "object": "model", "created": 0, "owned_by": self._owned_by,
+                 "active": True}]
 
-    def estado_troca(self, estado: Estado) -> dict[str, Any]:
+    def switch_state(self, state: State) -> dict[str, Any]:
         """Return the idle switch state."""
-        return {"em_andamento": False, "fase": "ocioso", "modelo": None, "perfil": None, "perfil_rotulo": None,
-                "producao": None, "rotulo": None, "erro": None, "atualizado_em": None}
+        return {"in_progress": False, "phase": "idle", "model": None, "profile": None, "profile_label": None,
+                "production": None, "label": None, "error": None, "updated_at": None}
 
-    def dica_contexto(self, estado: Estado, tokens: int) -> str:
+    def context_hint(self, state: State, tokens: int) -> str:
         """Return no hint: there is no other profile to suggest."""
         return ""
 
-    def solicitar(self, corpo: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def request_switch(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Refuse the switch.
 
-        @throws ErroTrocaModelo Always, with status 501.
+        @throws ModelSwitchError Always, with status 501.
         """
-        raise ErroTrocaModelo(501, "Model switching is not available on this server.")
+        raise ModelSwitchError(501, "Model switching is not available on this server.")
 
 
-def rotulo_perfil(vagas: int, contexto: int) -> str:
+def profile_label(slots: int, context: int) -> str:
     """Format the display label of a profile.
 
-    @param vagas Slots.
-    @param contexto Context tokens per slot.
+    @param slots Slots.
+    @param context Context tokens per slot.
     @return For example `4 slots × 65,536 tokens`.
     """
-    return f"{vagas} {'slot' if vagas == 1 else 'slots'} × {contexto:,} tokens"
+    return f"{slots} {'slot' if slots == 1 else 'slots'} × {context:,} tokens"
 
 
-class LeitorMetricas(Protocol):
+class MetricsReader(Protocol):
     """Source of system metrics (GPU, CPU, memory, disk). The collector polls every reader once per interval."""
 
-    def iniciar(self) -> None:
-        """Open the source. A source that is missing reports it in `fontes`, it does not raise."""
+    def start(self) -> None:
+        """Open the source. A source that is missing reports it in `sources`, it does not raise."""
 
-    def amostrar(self) -> dict[str, float]:
-        """Return the metrics available now, by internal metric name (`METRICAS_SISTEMA`)."""
+    def sample(self) -> dict[str, float]:
+        """Return the metrics available now, by internal metric name (`SYSTEM_METRICS`)."""
 
-    def fontes(self) -> dict[str, dict[str, Any]]:
-        """Describe each metric the reader covers: `{name: {"fonte": str, "disponivel": bool, "motivo": str}}`."""
+    def sources(self) -> dict[str, dict[str, Any]]:
+        """Describe each metric the reader covers: `{name: {"source": str, "available": bool, "reason": str}}`."""
 
-    def parar(self) -> None:
+    def stop(self) -> None:
         """Close the source."""
 
 
 @dataclass(frozen=True)
-class Marca:
+class Brand:
     """Product identity shown by the server.
 
-    @llmdoc `prefixo_armazenamento` prefixes the browser storage keys, so a product keeps the conversations saved before
-            it adopted this package. `chave_extensao` names the metrics extension of the OpenAI usage chunk.
+    @llmdoc `storage_prefix` prefixes the browser storage keys, so a product keeps the conversations saved before
+            it adopted this package. `extension_key` names the metrics extension of the OpenAI usage chunk.
     """
 
-    nome: str
-    letra: str
-    prefixo_armazenamento: str
-    chave_extensao: str
-    variaveis_token: tuple[str, ...] = field(default=("HTTP_SERVE_API_TOKEN",))
+    name: str
+    letter: str
+    storage_prefix: str
+    extension_key: str
+    token_variables: tuple[str, ...] = field(default=("HTTP_SERVE_API_TOKEN",))
 
 
 @dataclass(frozen=True)
-class Composicao:
-    """Everything an engine hands to `llm_http_server.app.executar`."""
+class Composition:
+    """Everything an engine hands to `llm_http_server.app.run`."""
 
-    marca: Marca
-    motor: Motor
-    troca: ControladorTroca = field(default_factory=SemTroca)
-    leitores: tuple[LeitorMetricas, ...] = ()
+    brand: Brand
+    engine: Engine
+    switch: SwitchController = field(default_factory=NoSwitch)
+    readers: tuple[MetricsReader, ...] = ()

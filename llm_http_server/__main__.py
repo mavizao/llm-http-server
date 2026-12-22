@@ -9,39 +9,39 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .app import adicionar_opcoes, executar, opcoes_de
-from .contract import PARAMETROS_OPCIONAIS, TIPOS_MIDIA, Capacidades, Composicao, Marca
-from .metrics.linux_readers import LeitorHostLinux, LeitorSysfsAmd
-from .mock import MotorSimulado
+from .app import add_options, run, options_from
+from .contract import OPTIONAL_PARAMETERS, MEDIA_TYPES, Capabilities, Composition, Brand
+from .metrics.linux_readers import LinuxHostReader, AmdSysfsReader
+from .mock import SimulatedEngine
 
-MARCA_DEMONSTRACAO = Marca(nome="LLM-HTTP-SERVER", letra="L", prefixo_armazenamento="llm-http-server",
-                           chave_extensao="x_llm_http_server")
+DEMO_BRAND = Brand(name="LLM-HTTP-SERVER", letter="L", storage_prefix="llm-http-server",
+                   extension_key="x_llm_http_server")
 
 
-def principal(argumentos: list[str] | None = None) -> int:
+def main(arguments: list[str] | None = None) -> int:
     """Run the demo server.
 
-    @param argumentos Command line; None reads `sys.argv`.
-    @return Exit code of `executar`.
+    @param arguments Command line; None reads `sys.argv`.
+    @return Exit code of `run`.
     """
-    analisador = argparse.ArgumentParser(prog="python -m llm_http_server", allow_abbrev=False,
-                                         description="HTTP server with a simulated engine, for demos and client tests.")
-    analisador.add_argument("--slots", type=int, default=1, metavar="N", help="concurrent requests (default: 1)")
-    analisador.add_argument("--context", type=int, default=131072, metavar="N",
-                            help="context tokens per slot (default: 131072)")
-    analisador.add_argument("--media", action="store_true", help="accept images, video and scanned PDF files")
-    adicionar_opcoes(analisador)
-    opcoes = analisador.parse_args(argumentos)
+    parser = argparse.ArgumentParser(prog="python -m llm_http_server", allow_abbrev=False,
+                                     description="HTTP server with a simulated engine, for demos and client tests.")
+    parser.add_argument("--slots", type=int, default=1, metavar="N", help="concurrent requests (default: 1)")
+    parser.add_argument("--context", type=int, default=131072, metavar="N",
+                        help="context tokens per slot (default: 131072)")
+    parser.add_argument("--media", action="store_true", help="accept images, video and scanned PDF files")
+    add_options(parser)
+    options = parser.parse_args(arguments)
     try:
-        capacidades = Capacidades(vagas=opcoes.slots, contexto_max=opcoes.context,
-                                  midias=frozenset(TIPOS_MIDIA if opcoes.media else ()),
-                                  parametros=frozenset(PARAMETROS_OPCIONAIS))
-    except ValueError as erro:
-        analisador.error(str(erro))
-    composicao = Composicao(marca=MARCA_DEMONSTRACAO, motor=MotorSimulado(capacidades=capacidades),
-                            leitores=(LeitorHostLinux(), LeitorSysfsAmd()))
-    return executar(composicao, opcoes_de(opcoes))
+        capabilities = Capabilities(slots=options.slots, max_context=options.context,
+                                    media=frozenset(MEDIA_TYPES if options.media else ()),
+                                    parameters=frozenset(OPTIONAL_PARAMETERS))
+    except ValueError as error:
+        parser.error(str(error))
+    composition = Composition(brand=DEMO_BRAND, engine=SimulatedEngine(capabilities=capabilities),
+                              readers=(LinuxHostReader(), AmdSysfsReader()))
+    return run(composition, options_from(options))
 
 
 if __name__ == "__main__":
-    sys.exit(principal())
+    sys.exit(main())

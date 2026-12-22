@@ -8,164 +8,164 @@
  * - Draw series with gaps (a null value or a hole in time breaks the line) and never invent a point.
  *
  * @package llm_http_server.ui.dashboard
- * @llmdoc Exports the global object `Graficos`. It knows no metric and no route: it only takes `{t, v}` points (t in Unix
+ * @llmdoc Exports the global object `Charts`. It knows no metric and no route: it only takes `{t, v}` points (t in Unix
  *         seconds, v number or null) plus color and scale options.
  */
 'use strict';
 
-const Graficos = (() => {
-  const coresDoTema = new Map();
-  let temaDasCores = null;
+const Charts = (() => {
+  const themeColors = new Map();
+  let colorsTheme = null;
 
   /**
    * Read a CSS variable of the current theme.
-   * @param {string} nome Variable name with both dashes (for example `--serie-1`).
+   * @param {string} name Variable name with both dashes (for example `--series-1`).
    * @returns {string} Trimmed value.
-   * @llmdoc Used by every drawing, several times per frame. The values are kept until `data-tema` of `<html>` changes,
+   * @llmdoc Used by every drawing, several times per frame. The values are kept until `data-theme` of `<html>` changes,
    *         because `getComputedStyle` is expensive; an empty value is not kept.
    */
-  function cor(nome) {
-    const tema = document.documentElement.dataset.tema || '';
-    if (tema !== temaDasCores) {
-      coresDoTema.clear();
-      temaDasCores = tema;
+  function color(name) {
+    const theme = document.documentElement.dataset.theme || '';
+    if (theme !== colorsTheme) {
+      themeColors.clear();
+      colorsTheme = theme;
     }
-    let valor = coresDoTema.get(nome);
-    if (!valor) {
-      valor = getComputedStyle(document.documentElement).getPropertyValue(nome).trim();
-      coresDoTema.set(nome, valor);
+    let value = themeColors.get(name);
+    if (!value) {
+      value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      themeColors.set(name, value);
     }
-    return valor;
+    return value;
   }
 
   /**
    * Apply transparency to a hexadecimal color.
    * @param {string} hex Color as `#rrggbb`.
-   * @param {number} alfa Opacity from 0 to 1.
+   * @param {number} alpha Opacity from 0 to 1.
    * @returns {string} `rgba(...)` color; a color in any other format is returned unchanged.
    * @llmdoc Fills the areas and the alert bands.
    */
-  function comAlfa(hex, alfa) {
+  function withAlpha(hex, alpha) {
     const m = /^#([0-9a-f]{6})$/i.exec(hex);
     if (!m) return hex;
     const n = parseInt(m[1], 16);
-    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alfa})`;
+    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
   }
 
   /**
    * Resize the canvas to its displayed size times the pixel density and return a clean 2D context.
    * @param {HTMLCanvasElement} canvas Target canvas.
-   * @returns {{ctx: CanvasRenderingContext2D, largura: number, altura: number}} Context in CSS pixels.
+   * @returns {{ctx: CanvasRenderingContext2D, width: number, height: number}} Context in CSS pixels.
    * @llmdoc First step of every drawing. A hidden canvas returns width 0 and the caller gives up.
    */
-  function prepararCanvas(canvas) {
+  function prepareCanvas(canvas) {
     const dpr = window.devicePixelRatio || 1;
-    const largura = canvas.clientWidth;
-    const altura = canvas.clientHeight;
-    if (canvas.width !== Math.round(largura * dpr) || canvas.height !== Math.round(altura * dpr)) {
-      canvas.width = Math.round(largura * dpr);
-      canvas.height = Math.round(altura * dpr);
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
     }
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, largura, altura);
-    return { ctx, largura, altura };
+    ctx.clearRect(0, 0, width, height);
+    return { ctx, width, height };
   }
 
   /**
    * Split a series into continuous stretches, breaking at null values and at time holes above the limit.
-   * @param {Array<{t:number, v:(number|null)}>} pontos Points in time order.
-   * @param {number} buracoMax Largest distance in seconds between two points of one stretch.
+   * @param {Array<{t:number, v:(number|null)}>} points Points in time order.
+   * @param {number} maxGap Largest distance in seconds between two points of one stretch.
    * @returns {Array<Array<{t:number, v:number}>>} Stretches with at least one valid point.
    * @llmdoc Makes missing data show as a gap, never as a line that connects or drops to zero.
    */
-  function trechos(pontos, buracoMax) {
-    const saida = [];
-    let atual = [];
-    let anterior = null;
-    for (const p of pontos) {
-      const valido = p && Number.isFinite(p.v);
-      if (!valido || (anterior && p.t - anterior.t > buracoMax)) {
-        if (atual.length) saida.push(atual);
-        atual = [];
+  function chunks(points, maxGap) {
+    const output = [];
+    let current = [];
+    let previous = null;
+    for (const p of points) {
+      const valid = p && Number.isFinite(p.v);
+      if (!valid || (previous && p.t - previous.t > maxGap)) {
+        if (current.length) output.push(current);
+        current = [];
       }
-      if (valido) { atual.push(p); anterior = p; } else { anterior = null; }
+      if (valid) { current.push(p); previous = p; } else { previous = null; }
     }
-    if (atual.length) saida.push(atual);
-    return saida;
+    if (current.length) output.push(current);
+    return output;
   }
 
   /**
    * Compute the minimum and maximum of several series, with a margin and forced limits.
-   * @param {Array<Array<{t:number, v:(number|null)}>>} listas Series.
-   * @param {{min?: number, max?: number, maxFixo?: boolean}} opcoes Fixed minimum, and maximum (a hard ceiling with
-   *        `maxFixo`, otherwise the lowest value the maximum may take).
+   * @param {Array<Array<{t:number, v:(number|null)}>>} lists Series.
+   * @param {{min?: number, max?: number, fixedMax?: boolean}} options Fixed minimum, and maximum (a hard ceiling with
+   *        `fixedMax`, otherwise the lowest value the maximum may take).
    * @returns {{min: number, max: number}} Scale with an amplitude above zero.
-   * @llmdoc Used by the sparkline and by each panel of `desenharPaineis`.
+   * @llmdoc Used by the sparkline and by each panel of `drawPanels`.
    */
-  function escala(listas, opcoes) {
+  function scale(lists, options) {
     let min = Infinity;
     let max = -Infinity;
-    for (const lista of listas) {
-      for (const p of lista) {
+    for (const list of lists) {
+      for (const p of list) {
         if (p && Number.isFinite(p.v)) { min = Math.min(min, p.v); max = Math.max(max, p.v); }
       }
     }
     if (!Number.isFinite(min)) { min = 0; max = 1; }
-    if (opcoes.min !== undefined) min = opcoes.min;
-    if (opcoes.max !== undefined) max = opcoes.maxFixo ? opcoes.max : Math.max(opcoes.max, max);
+    if (options.min !== undefined) min = options.min;
+    if (options.max !== undefined) max = options.fixedMax ? options.max : Math.max(options.max, max);
     if (max - min < 1e-9) { max = min + (Math.abs(min) || 1); }
-    if (opcoes.max === undefined) max += (max - min) * 0.08;
+    if (options.max === undefined) max += (max - min) * 0.08;
     return { min, max };
   }
 
   /**
    * Draw a sparkline of one or more series over the given time window.
    * @param {HTMLCanvasElement} canvas Canvas of the card.
-   * @param {Array<{pontos: Array<{t:number, v:(number|null)}>, cor: string, preencher?: boolean}>} series Series.
-   * @param {{agora: number, janelaS?: number, min?: number, max?: number, maxFixo?: boolean}} opcoes Window and scale.
+   * @param {Array<{points: Array<{t:number, v:(number|null)}>, color: string, fill?: boolean}>} series Series.
+   * @param {{now: number, windowS?: number, min?: number, max?: number, fixedMax?: boolean}} options Window and scale.
    * @returns {void}
    * @llmdoc For the 120 s cards. The first series gets a gradient fill and a dot at its last value.
    */
-  function desenharSparkline(canvas, series, opcoes) {
-    const { ctx, largura, altura } = prepararCanvas(canvas);
-    if (!largura) return;
-    const janela = opcoes.janelaS || 120;
-    const inicio = opcoes.agora - janela;
-    const { min, max } = escala(series.map((s) => s.pontos), { min: opcoes.min, max: opcoes.max, maxFixo: opcoes.maxFixo });
-    const margem = 3;
-    const x = (t) => ((t - inicio) / janela) * largura;
-    const y = (v) => altura - margem - ((v - min) / (max - min)) * (altura - 2 * margem);
+  function drawSparkline(canvas, series, options) {
+    const { ctx, width, height } = prepareCanvas(canvas);
+    if (!width) return;
+    const range = options.windowS || 120;
+    const start = options.now - range;
+    const { min, max } = scale(series.map((s) => s.points), { min: options.min, max: options.max, fixedMax: options.fixedMax });
+    const margin = 3;
+    const x = (t) => ((t - start) / range) * width;
+    const y = (v) => height - margin - ((v - min) / (max - min)) * (height - 2 * margin);
 
-    series.forEach((serie, indice) => {
-      const visiveis = serie.pontos.filter((p) => p && p.t >= inicio - 2);
-      for (const trecho of trechos(visiveis, 4)) {
-        if ((serie.preencher ?? indice === 0) && trecho.length > 1) {
-          const gradiente = ctx.createLinearGradient(0, 0, 0, altura);
-          gradiente.addColorStop(0, comAlfa(serie.cor, 0.28));
-          gradiente.addColorStop(1, comAlfa(serie.cor, 0));
-          ctx.fillStyle = gradiente;
+    series.forEach((series, index) => {
+      const visible = series.points.filter((p) => p && p.t >= start - 2);
+      for (const chunk of chunks(visible, 4)) {
+        if ((series.fill ?? index === 0) && chunk.length > 1) {
+          const gradient = ctx.createLinearGradient(0, 0, 0, height);
+          gradient.addColorStop(0, withAlpha(series.color, 0.28));
+          gradient.addColorStop(1, withAlpha(series.color, 0));
+          ctx.fillStyle = gradient;
           ctx.beginPath();
-          ctx.moveTo(x(trecho[0].t), altura);
-          for (const p of trecho) ctx.lineTo(x(p.t), y(p.v));
-          ctx.lineTo(x(trecho[trecho.length - 1].t), altura);
+          ctx.moveTo(x(chunk[0].t), height);
+          for (const p of chunk) ctx.lineTo(x(p.t), y(p.v));
+          ctx.lineTo(x(chunk[chunk.length - 1].t), height);
           ctx.closePath();
           ctx.fill();
         }
-        ctx.strokeStyle = serie.cor;
+        ctx.strokeStyle = series.color;
         ctx.lineWidth = 1.6;
         ctx.lineJoin = 'round';
         ctx.beginPath();
-        trecho.forEach((p, i) => (i ? ctx.lineTo(x(p.t), y(p.v)) : ctx.moveTo(x(p.t), y(p.v))));
-        if (trecho.length === 1) ctx.arc(x(trecho[0].t), y(trecho[0].v), 1.5, 0, Math.PI * 2);
+        chunk.forEach((p, i) => (i ? ctx.lineTo(x(p.t), y(p.v)) : ctx.moveTo(x(p.t), y(p.v))));
+        if (chunk.length === 1) ctx.arc(x(chunk[0].t), y(chunk[0].v), 1.5, 0, Math.PI * 2);
         ctx.stroke();
       }
-      if (indice === 0) {
-        const ultimo = [...visiveis].reverse().find((p) => Number.isFinite(p.v));
-        if (ultimo) {
-          ctx.fillStyle = serie.cor;
+      if (index === 0) {
+        const last = [...visible].reverse().find((p) => Number.isFinite(p.v));
+        if (last) {
+          ctx.fillStyle = series.color;
           ctx.beginPath();
-          ctx.arc(Math.min(x(ultimo.t), largura - 3), y(ultimo.v), 2.6, 0, Math.PI * 2);
+          ctx.arc(Math.min(x(last.t), width - 3), y(last.v), 2.6, 0, Math.PI * 2);
           ctx.fill();
         }
       }
@@ -179,12 +179,12 @@ const Graficos = (() => {
    * @returns {string} `HH:MM:SS` up to 15 min, `HH:MM` up to 2 days, `Mon DD` above that.
    * @llmdoc X axis of the history chart and of the live chart.
    */
-  function rotuloTempo(t, amplitude) {
+  function timeLabel(t, amplitude) {
     const d = new Date(t * 1000);
-    const doisDigitos = (n) => String(n).padStart(2, '0');
+    const twoDigits = (n) => String(n).padStart(2, '0');
     if (amplitude > 2 * 86400) return d.toLocaleDateString('en-US', { month: 'short', day: '2-digit' });
-    if (amplitude <= 900) return `${doisDigitos(d.getHours())}:${doisDigitos(d.getMinutes())}:${doisDigitos(d.getSeconds())}`;
-    return `${doisDigitos(d.getHours())}:${doisDigitos(d.getMinutes())}`;
+    if (amplitude <= 900) return `${twoDigits(d.getHours())}:${twoDigits(d.getMinutes())}:${twoDigits(d.getSeconds())}`;
+    return `${twoDigits(d.getHours())}:${twoDigits(d.getMinutes())}`;
   }
 
   /**
@@ -193,195 +193,195 @@ const Graficos = (() => {
    * @returns {string} For example `2k`, `1.5k`, `40`.
    * @llmdoc Axes of the history chart and of the live chart.
    */
-  function rotuloEixo(v) {
+  function axisLabel(v) {
     return v >= 1000 ? `${(v / 1000).toLocaleString('en-US', { maximumFractionDigits: 1 })}k` : v.toLocaleString('en-US', { maximumFractionDigits: 1 });
   }
 
   /**
-   * Divisions asked of `passoRedondo` on the Y axis of each panel.
+   * Divisions asked of `roundStep` on the Y axis of each panel.
    * @llmdoc The rounded step stays below 2.5 times the raw one (maximum ÷ divisions). With 4 it never exceeds the maximum,
    *         so there is always a labeled line above zero; with 2, a maximum between 4 and 5·10^k would only show the 0.
    */
-  const DIVISOES_EIXO_Y = 4;
+  const Y_AXIS_DIVISIONS = 4;
 
   /**
    * Cut the points that fall in the drawn window, with 1 s of slack at each end.
-   * @param {Array<{t:number, v:(number|null)}>} pontos Whole series.
-   * @param {number} inicio Start of the window (Unix seconds).
-   * @param {number} fim End of the window (Unix seconds).
+   * @param {Array<{t:number, v:(number|null)}>} points Whole series.
+   * @param {number} start Start of the window (Unix seconds).
+   * @param {number} end End of the window (Unix seconds).
    * @returns {Array<{t:number, v:(number|null)}>} Only the points that are drawn.
-   * @llmdoc Single source of the cut: `desenharPaineis` draws only these points and the history tooltip searches only them.
+   * @llmdoc Single source of the cut: `drawPanels` draws only these points and the history tooltip searches only them.
    */
-  function pontosNaJanela(pontos, inicio, fim) {
-    return pontos.filter((p) => p.t >= inicio - 1 && p.t <= fim + 1);
+  function pointsInWindow(points, start, end) {
+    return points.filter((p) => p.t >= start - 1 && p.t <= end + 1);
   }
 
   /**
    * Draw stacked panels (one per measure, each with its own scale) over the same time axis.
    * @param {HTMLCanvasElement} canvas Canvas of the chart.
-   * @param {{inicio: number, fim: number, buracoS: number, destaqueT?: number,
-   *          paineis: Array<{titulo: string, series: Array<{pontos: Array<{t:number, v:(number|null)}>, cor: string,
-   *          largura?: number, tracejado?: boolean, preencher?: boolean}>}>}} dados Window, panels and series (dashed =
-   *          total of the batch, without a marker at the last point; `preencher` paints the area under the line).
-   * @returns {{x: Function, inicio: number, fim: number, area: {esq: number, dir: number, topo: number, base: number}}|null}
+   * @param {{start: number, end: number, gapS: number, highlightT?: number,
+   *          panels: Array<{title: string, series: Array<{points: Array<{t:number, v:(number|null)}>, color: string,
+   *          width?: number, dashed?: boolean, fill?: boolean}>}>}} data Window, panels and series (dashed =
+   *          total of the batch, without a marker at the last point; `fill` paints the area under the line).
+   * @returns {{x: Function, start: number, end: number, area: {left: number, dir: number, top: number, base: number}}|null}
    *          Geometry for the mouse tooltip; null when the canvas is hidden.
    * @llmdoc Live chart and history of finished requests. Prefill and decode have different magnitudes (thousands against
    *         tens of tok/s), so each measure gets a panel with its own axis: two side by side canvases with `n = 1` in the
    *         live chart, which doubles the useful height and allows 5 divisions on the Y axis, and one canvas with stacked
-   *         panels in the history. A null point or a hole above `buracoS` becomes a gap, and the last point of each series
-   *         gets a marker. The drawing order puts idle series (`ativo === false`) at the bottom, active ones in the middle
-   *         and the dashed line (`tracejado`) on top, without changing the order of `painel.series`. The step of the time
+   *         panels in the history. A null point or a hole above `gapS` becomes a gap, and the last point of each series
+   *         gets a marker. The drawing order puts idle series (`active === false`) at the bottom, active ones in the middle
+   *         and the dashed line (`dashed`) on top, without changing the order of `panel.series`. The step of the time
    *         marks goes from 5 s to 7 days, depending on window and width, with marks on local time. Only the points of
-   *         `pontosNaJanela` enter, the same cut the mouse tooltip uses.
+   *         `pointsInWindow` enter, the same cut the mouse tooltip uses.
    */
-  function desenharPaineis(canvas, dados) {
-    const { ctx, largura, altura } = prepararCanvas(canvas);
-    if (!largura) return null;
-    const area = { esq: 46, dir: largura - 10, topo: 4, base: altura - 18 };
-    const separacao = 12;
-    const n = dados.paineis.length;
-    const alturaPainel = (area.base - area.topo - separacao * (n - 1)) / n;
-    const amplitude = Math.max(1, dados.fim - dados.inicio);
-    const x = (t) => area.esq + ((t - dados.inicio) / amplitude) * (area.dir - area.esq);
-    ctx.font = '10.5px ' + cor('--fonte-num');
-    dados.paineis.forEach((painel, i) => {
-      const topo = area.topo + i * (alturaPainel + separacao);
-      const base = topo + alturaPainel;
-      const visiveis = painel.series.map((s) => pontosNaJanela(s.pontos, dados.inicio, dados.fim));
-      const esc = escala(visiveis, { min: 0 });
-      const divisoes = alturaPainel >= 140 ? 5 : DIVISOES_EIXO_Y;
-      const passo = passoRedondo(esc.max, divisoes);
-      const topoUtil = topo + (n === 1 ? 16 : 13);
-      const y = (v) => base - (v / esc.max) * (base - topoUtil);
+  function drawPanels(canvas, data) {
+    const { ctx, width, height } = prepareCanvas(canvas);
+    if (!width) return null;
+    const area = { left: 46, dir: width - 10, top: 4, base: height - 18 };
+    const gapPx = 12;
+    const n = data.panels.length;
+    const panelHeight = (area.base - area.top - gapPx * (n - 1)) / n;
+    const amplitude = Math.max(1, data.end - data.start);
+    const x = (t) => area.left + ((t - data.start) / amplitude) * (area.dir - area.left);
+    ctx.font = '10.5px ' + color('--font-num');
+    data.panels.forEach((panel, i) => {
+      const top = area.top + i * (panelHeight + gapPx);
+      const base = top + panelHeight;
+      const visible = panel.series.map((s) => pointsInWindow(s.points, data.start, data.end));
+      const esc = scale(visible, { min: 0 });
+      const divisions = panelHeight >= 140 ? 5 : Y_AXIS_DIVISIONS;
+      const step = roundStep(esc.max, divisions);
+      const usableTop = top + (n === 1 ? 16 : 13);
+      const y = (v) => base - (v / esc.max) * (base - usableTop);
       ctx.lineWidth = 1;
-      ctx.strokeStyle = cor('--grade');
-      ctx.fillStyle = cor('--texto-3');
+      ctx.strokeStyle = color('--grid');
+      ctx.fillStyle = color('--text-3');
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      for (let v = 0; v <= esc.max + 1e-9; v += passo) {
+      for (let v = 0; v <= esc.max + 1e-9; v += step) {
         const yy = Math.round(y(v)) + 0.5;
-        ctx.beginPath(); ctx.moveTo(area.esq, yy); ctx.lineTo(area.dir, yy); ctx.stroke();
-        ctx.fillText(rotuloEixo(v), area.esq - 6, yy);
+        ctx.beginPath(); ctx.moveTo(area.left, yy); ctx.lineTo(area.dir, yy); ctx.stroke();
+        ctx.fillText(axisLabel(v), area.left - 6, yy);
       }
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
-      ctx.fillStyle = cor('--texto-2');
-      ctx.fillText(painel.titulo, area.esq + 4, topo);
-      const ordemDesenho = painel.series
-        .map((serie, indice) => ({
-          serie,
-          pontos: visiveis[indice],
-          prioridade: serie.tracejado ? 2 : (serie.ativo === false ? 0 : 1),
-          indice,
+      ctx.fillStyle = color('--text-2');
+      ctx.fillText(panel.title, area.left + 4, top);
+      const drawOrder = panel.series
+        .map((series, index) => ({
+          series,
+          points: visible[index],
+          priority: series.dashed ? 2 : (series.active === false ? 0 : 1),
+          index,
         }))
-        .sort((a, b) => (a.prioridade - b.prioridade) || (a.indice - b.indice));
-      ordemDesenho.forEach(({ serie, pontos }) => {
-        ctx.strokeStyle = serie.cor;
-        ctx.fillStyle = serie.cor;
-        ctx.lineWidth = serie.largura || 2;
+        .sort((a, b) => (a.priority - b.priority) || (a.index - b.index));
+      drawOrder.forEach(({ series, points }) => {
+        ctx.strokeStyle = series.color;
+        ctx.fillStyle = series.color;
+        ctx.lineWidth = series.width || 2;
         ctx.lineJoin = 'round';
-        ctx.setLineDash(serie.tracejado ? [5, 3] : []);
-        for (const trecho of trechos(pontos, dados.buracoS)) {
-          if (serie.preencher && trecho.length > 1) {
-            const gradiente = ctx.createLinearGradient(0, topoUtil, 0, base);
-            gradiente.addColorStop(0, comAlfa(serie.cor, 0.3));
-            gradiente.addColorStop(1, comAlfa(serie.cor, 0.02));
-            ctx.fillStyle = gradiente;
+        ctx.setLineDash(series.dashed ? [5, 3] : []);
+        for (const chunk of chunks(points, data.gapS)) {
+          if (series.fill && chunk.length > 1) {
+            const gradient = ctx.createLinearGradient(0, usableTop, 0, base);
+            gradient.addColorStop(0, withAlpha(series.color, 0.3));
+            gradient.addColorStop(1, withAlpha(series.color, 0.02));
+            ctx.fillStyle = gradient;
             ctx.beginPath();
-            ctx.moveTo(x(trecho[0].t), base);
-            for (const p of trecho) ctx.lineTo(x(p.t), y(p.v));
-            ctx.lineTo(x(trecho[trecho.length - 1].t), base);
+            ctx.moveTo(x(chunk[0].t), base);
+            for (const p of chunk) ctx.lineTo(x(p.t), y(p.v));
+            ctx.lineTo(x(chunk[chunk.length - 1].t), base);
             ctx.closePath();
             ctx.fill();
-            ctx.fillStyle = serie.cor;
+            ctx.fillStyle = series.color;
           }
           ctx.beginPath();
-          trecho.forEach((p, k) => (k ? ctx.lineTo(x(p.t), y(p.v)) : ctx.moveTo(x(p.t), y(p.v))));
+          chunk.forEach((p, k) => (k ? ctx.lineTo(x(p.t), y(p.v)) : ctx.moveTo(x(p.t), y(p.v))));
           ctx.stroke();
-          if (trecho.length === 1) { ctx.beginPath(); ctx.arc(x(trecho[0].t), y(trecho[0].v), 3.0, 0, Math.PI * 2); ctx.fill(); }
+          if (chunk.length === 1) { ctx.beginPath(); ctx.arc(x(chunk[0].t), y(chunk[0].v), 3.0, 0, Math.PI * 2); ctx.fill(); }
         }
         ctx.setLineDash([]);
-        const ultimo = [...pontos].reverse().find((p) => Number.isFinite(p.v));
-        if (ultimo && !serie.tracejado) {
+        const last = [...points].reverse().find((p) => Number.isFinite(p.v));
+        if (last && !series.dashed) {
           ctx.beginPath();
-          ctx.arc(Math.min(x(ultimo.t), area.dir - 3), y(ultimo.v), 3.2, 0, Math.PI * 2);
+          ctx.arc(Math.min(x(last.t), area.dir - 3), y(last.v), 3.2, 0, Math.PI * 2);
           ctx.fill();
-          ctx.strokeStyle = cor('--cartao');
+          ctx.strokeStyle = color('--card');
           ctx.lineWidth = 1.5;
           ctx.stroke();
         }
       });
     });
     ctx.lineWidth = 1;
-    ctx.fillStyle = cor('--texto-3');
+    ctx.fillStyle = color('--text-3');
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    const passos = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 345600, 604800];
-    const passoT = passos.find((p) => (amplitude / p) <= Math.max(2, (area.dir - area.esq) / 80)) || passos[passos.length - 1];
+    const steps = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 345600, 604800];
+    const stepT = steps.find((p) => (amplitude / p) <= Math.max(2, (area.dir - area.left) / 80)) || steps[steps.length - 1];
     // Marks aligned to local time (midnight and full hours of the browser), not to the UTC epoch.
-    const fusoS = new Date(dados.inicio * 1000).getTimezoneOffset() * 60;
-    for (let t = Math.ceil((dados.inicio - fusoS) / passoT) * passoT + fusoS; t <= dados.fim; t += passoT) {
-      ctx.fillText(rotuloTempo(t, amplitude), Math.min(Math.max(x(t), area.esq + 24), area.dir - 24), area.base + 5);
+    const tzOffsetS = new Date(data.start * 1000).getTimezoneOffset() * 60;
+    for (let t = Math.ceil((data.start - tzOffsetS) / stepT) * stepT + tzOffsetS; t <= data.end; t += stepT) {
+      ctx.fillText(timeLabel(t, amplitude), Math.min(Math.max(x(t), area.left + 24), area.dir - 24), area.base + 5);
     }
-    if (Number.isFinite(dados.destaqueT)) {
-      const xx = Math.round(x(dados.destaqueT)) + 0.5;
-      ctx.strokeStyle = cor('--texto-3');
-      ctx.beginPath(); ctx.moveTo(xx, area.topo); ctx.lineTo(xx, area.base); ctx.stroke();
+    if (Number.isFinite(data.highlightT)) {
+      const xx = Math.round(x(data.highlightT)) + 0.5;
+      ctx.strokeStyle = color('--text-3');
+      ctx.beginPath(); ctx.moveTo(xx, area.top); ctx.lineTo(xx, area.base); ctx.stroke();
     }
-    return { x, inicio: dados.inicio, fim: dados.fim, area };
+    return { x, start: data.start, end: data.end, area };
   }
 
   /**
    * Round the grid step to 1, 2 or 5 times a power of ten.
    * @param {number} amplitude Axis amplitude.
-   * @param {number} divisoes Approximate number of divisions.
+   * @param {number} divisions Approximate number of divisions.
    * @returns {number} "Round" step.
-   * @llmdoc Horizontal lines of each panel of `desenharPaineis`.
+   * @llmdoc Horizontal lines of each panel of `drawPanels`.
    */
-  function passoRedondo(amplitude, divisoes) {
-    const bruto = amplitude / divisoes;
-    const potencia = Math.pow(10, Math.floor(Math.log10(bruto)));
-    const fracao = bruto / potencia;
-    return (fracao <= 1 ? 1 : fracao <= 2 ? 2 : fracao <= 5 ? 5 : 10) * potencia;
+  function roundStep(amplitude, divisions) {
+    const raw = amplitude / divisions;
+    const power = Math.pow(10, Math.floor(Math.log10(raw)));
+    const fraction = raw / power;
+    return (fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10) * power;
   }
 
   /**
    * Build the SVG path of a half circle arc between two fractions.
    * @param {number} de Start fraction (0 to 1).
-   * @param {number} ate End fraction (0 to 1).
+   * @param {number} until End fraction (0 to 1).
    * @returns {string} `d` attribute of the path.
-   * @llmdoc Helper of `desenharArco`; the arc goes from left (0) to right (1) over the top.
+   * @llmdoc Helper of `drawArc`; the arc goes from left (0) to right (1) over the top.
    */
-  function caminhoArco(de, ate) {
+  function arcPath(de, until) {
     const cx = 100, cy = 105, r = 82;
-    const ponto = (f) => [cx - r * Math.cos(Math.PI * f), cy - r * Math.sin(Math.PI * f)];
-    const [x1, y1] = ponto(de);
-    const [x2, y2] = ponto(ate);
+    const pointAt = (f) => [cx - r * Math.cos(Math.PI * f), cy - r * Math.sin(Math.PI * f)];
+    const [x1, y1] = pointAt(de);
+    const [x2, y2] = pointAt(until);
     return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 0 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`;
   }
 
   /**
    * Draw the occupancy arc in an SVG with a 200×120 `viewBox`.
    * @param {SVGElement} svg Target SVG element.
-   * @param {number|null} fracao Occupancy from 0 to 1; null draws only the track.
+   * @param {number|null} fraction Occupancy from 0 to 1; null draws only the track.
    * @returns {void}
    * @llmdoc Context occupancy. The color turns to warning above 75% and to danger above 90%.
    */
-  function desenharArco(svg, fracao) {
-    const f = Number.isFinite(fracao) ? Math.max(0, Math.min(1, fracao)) : null;
-    const corArco = f === null ? cor('--texto-3') : f > 0.9 ? cor('--perigo') : f > 0.75 ? cor('--aviso') : cor('--destaque');
-    let marcas = '';
+  function drawArc(svg, fraction) {
+    const f = Number.isFinite(fraction) ? Math.max(0, Math.min(1, fraction)) : null;
+    const arcColor = f === null ? color('--text-3') : f > 0.9 ? color('--danger') : f > 0.75 ? color('--warning') : color('--highlight');
+    let marks = '';
     for (let i = 0; i <= 10; i++) {
       const a = Math.PI * (i / 10);
       const x1 = 100 - 94 * Math.cos(a), y1 = 105 - 94 * Math.sin(a);
       const x2 = 100 - (i % 5 ? 98 : 101) * Math.cos(a), y2 = 105 - (i % 5 ? 98 : 101) * Math.sin(a);
-      marcas += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${cor('--texto-3')}" stroke-width="1"/>`;
+      marks += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${color('--text-3')}" stroke-width="1"/>`;
     }
     svg.innerHTML =
-      `<path d="${caminhoArco(0, 1)}" fill="none" stroke="${cor('--grade')}" stroke-width="14" stroke-linecap="round"/>` +
-      (f !== null && f > 0.001 ? `<path d="${caminhoArco(0, f)}" fill="none" stroke="${corArco}" stroke-width="14" stroke-linecap="round"/>` : '') +
-      marcas;
+      `<path d="${arcPath(0, 1)}" fill="none" stroke="${color('--grid')}" stroke-width="14" stroke-linecap="round"/>` +
+      (f !== null && f > 0.001 ? `<path d="${arcPath(0, f)}" fill="none" stroke="${arcColor}" stroke-width="14" stroke-linecap="round"/>` : '') +
+      marks;
   }
 
-  return { cor, comAlfa, desenharSparkline, desenharPaineis, pontosNaJanela, desenharArco };
+  return { color, withAlpha, drawSparkline, drawPanels, pointsInWindow, drawArc };
 })();

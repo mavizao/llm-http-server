@@ -12,172 +12,172 @@ import time
 from contextlib import contextmanager
 from typing import Any, Iterator
 
-from llm_http_server.contract import Capacidades, Marca, Motor, SemTroca
-from llm_http_server.core.security import Politica
-from llm_http_server.core.server import ServidorInferencia, criar_servidor
+from llm_http_server.contract import Capabilities, Brand, Engine, NoSwitch
+from llm_http_server.core.security import Policy
+from llm_http_server.core.server import InferenceServer, create_server
 
-MARCA = Marca(nome="TESTBRAND", letra="T", prefixo_armazenamento="testbrand", chave_extensao="x_testbrand",
-              variaveis_token=("TESTBRAND_TOKEN",))
+BRAND = Brand(name="TESTBRAND", letter="T", storage_prefix="testbrand", extension_key="x_testbrand",
+              token_variables=("TESTBRAND_TOKEN",))
 
 
-class MotorFalso(Motor):
+class FakeEngine(Engine):
     """Engine with a delay per event that records concurrency, order and early closing."""
 
-    def __init__(self, eventos_texto: int = 3, atraso_s: float = 0.05) -> None:
+    def __init__(self, text_events: int = 3, delay_s: float = 0.05) -> None:
         """Configure the fake engine.
 
-        @param eventos_texto `texto` events of each generation.
-        @param atraso_s Wait before each of them.
+        @param text_events `text` events of each generation.
+        @param delay_s Wait before each of them.
         """
-        self.capacidades = Capacidades(vagas=1, contexto_max=131072)
-        self.eventos_texto = eventos_texto
-        self.atraso_s = atraso_s
-        self.trava = threading.Lock()
-        self.ativos = 0
-        self.max_ativos = 0
-        self.ordem: list[str] = []
-        self.fechados: list[str] = []
-        self.recusa_previa: Exception | None = None
+        self.capabilities = Capabilities(slots=1, max_context=131072)
+        self.text_events = text_events
+        self.delay_s = delay_s
+        self.lock = threading.Lock()
+        self.active_requests = 0
+        self.max_active = 0
+        self.order: list[str] = []
+        self.closed_ids: list[str] = []
+        self.previous_refusal: Exception | None = None
 
-    def conferir_pedido(self, pedido: dict) -> None:
-        """Accept the request, or raise `recusa_previa`."""
-        if self.recusa_previa is not None:
-            raise self.recusa_previa
+    def check_request(self, request: dict) -> None:
+        """Accept the request, or raise `previous_refusal`."""
+        if self.previous_refusal is not None:
+            raise self.previous_refusal
 
-    def contar_tokens(self, pedido: dict) -> int:
+    def count_tokens(self, request: dict) -> int:
         """Count words as tokens."""
-        return sum(len(m["conteudo"].split()) for m in pedido["mensagens"])
+        return sum(len(m["content"].split()) for m in request["messages"])
 
-    def gerar(self, pedido: dict) -> Iterator[dict]:
-        """Yield the events of the contract, recording an early close in `fechados`."""
-        with self.trava:
-            self.ativos += 1
-            self.max_ativos = max(self.max_ativos, self.ativos)
-            self.ordem.append(pedido["id"])
-        concluiu = False
+    def generate(self, request: dict) -> Iterator[dict]:
+        """Yield the events of the contract, recording an early close in `closed_ids`."""
+        with self.lock:
+            self.active_requests += 1
+            self.max_active = max(self.max_active, self.active_requests)
+            self.order.append(request["id"])
+        completed = False
         try:
-            yield {"tipo": "inicio", "id": pedido["id"], "tokens_prompt": 10, "tokens_reaproveitados": 2}
-            yield {"tipo": "fase", "fase": "gerando"}
-            for indice in range(self.eventos_texto):
-                time.sleep(self.atraso_s)
-                yield {"tipo": "texto", "delta": f"t{indice} "}
-            concluiu = True
-            yield {"tipo": "fim", "motivo": "fim_turno", "tokens_saida": self.eventos_texto,
-                   "metricas": {"decode_tok_s": 45.0, "prefill_tok_s": 1500.0, "ttft_ms": 12.0, "mtp_aceitacao": 0.7,
-                                "duracao_ms": 99.0}}
+            yield {"type": "start", "id": request["id"], "prompt_tokens": 10, "reused_tokens": 2}
+            yield {"type": "phase", "phase": "generating"}
+            for index in range(self.text_events):
+                time.sleep(self.delay_s)
+                yield {"type": "text", "delta": f"t{index} "}
+            completed = True
+            yield {"type": "end", "reason": "end_turn", "output_tokens": self.text_events,
+                   "metrics": {"decode_tok_s": 45.0, "prefill_tok_s": 1500.0, "ttft_ms": 12.0, "mtp_acceptance": 0.7,
+                               "duration_ms": 99.0}}
         finally:
-            with self.trava:
-                self.ativos -= 1
-                if not concluiu:
-                    self.fechados.append(pedido["id"])
+            with self.lock:
+                self.active_requests -= 1
+                if not completed:
+                    self.closed_ids.append(request["id"])
 
-    def estado(self) -> dict:
+    def state(self) -> dict:
         """Return a fixed idle state."""
-        return {"estado": "ocioso", "contexto_usado": 0, "contexto_max": 131072, "modelo": "test-model",
-                "requisicao_atual": None}
+        return {"state": "idle", "context_used": 0, "max_context": 131072, "model": "test-model",
+                "current_request": None}
 
 
-class RegistroFalso:
+class FakeRegistry:
     """Registry that keeps what it receives in lists."""
 
     def __init__(self) -> None:
         """Create the empty lists."""
-        self.trava = threading.Lock()
-        self.publicados: list[tuple[str, float]] = []
-        self.linhas: list[dict] = []
+        self.lock = threading.Lock()
+        self.published: list[tuple[str, float]] = []
+        self.rows: list[dict] = []
 
-    def publicar(self, nome: str, valor: float, instante: float | None = None) -> None:
+    def publish(self, name: str, value: float, instant: float | None = None) -> None:
         """Keep a metric."""
-        with self.trava:
-            self.publicados.append((nome, valor))
+        with self.lock:
+            self.published.append((name, value))
 
-    def registrar_requisicao(self, linha: dict) -> None:
+    def record_request(self, row: dict) -> None:
         """Keep a request line."""
-        with self.trava:
-            self.linhas.append(linha)
+        with self.lock:
+            self.rows.append(row)
 
-    def instantaneo(self) -> dict:
+    def snapshot(self) -> dict:
         """Return the last value of each metric."""
-        with self.trava:
-            return dict(self.publicados)
+        with self.lock:
+            return dict(self.published)
 
-    def historico(self, janela: str) -> dict:
+    def history(self, window: str) -> dict:
         """Echo the window."""
-        return {"janela": janela}
+        return {"window": window}
 
-    def requisicoes(self, limite: int = 50) -> list[dict]:
+    def requests(self, limit: int = 50) -> list[dict]:
         """Return the last lines."""
-        with self.trava:
-            return self.linhas[-limite:]
+        with self.lock:
+            return self.rows[-limit:]
 
-    def razao_tokens(self) -> dict:
+    def token_ratio(self) -> dict:
         """Return fixed totals."""
-        return {"desde_carga": {"gerados": 1, "prefill_novo": 2, "em_cache": 3}}
+        return {"since_load": {"generated": 1, "new_prefill": 2, "cached": 3}}
 
 
 @contextmanager
-def servidor_no_ar(motor: Motor, registro: Any, **opcoes: Any) -> Iterator[ServidorInferencia]:
+def running_server(engine: Engine, registry: Any, **options: Any) -> Iterator[InferenceServer]:
     """Run a server on a free loopback port while the `with` block lasts.
 
-    @param motor Engine.
-    @param registro Registry.
-    @param opcoes Extra arguments of `criar_servidor`.
+    @param engine Engine.
+    @param registry Registry.
+    @param options Extra arguments of `create_server`.
     @return Context manager that gives the server.
     """
-    argumentos = {"troca": SemTroca(), "marca": MARCA, "politica": Politica.criar("127.0.0.1"), "silencioso": True,
-                  "intervalo_metricas_s": 0.05, **opcoes}
-    servidor = criar_servidor("127.0.0.1", 0, motor=motor, registro=registro, **argumentos)
-    threading.Thread(target=servidor.serve_forever, daemon=True).start()
+    arguments = {"switch": NoSwitch(), "brand": BRAND, "policy": Policy.create("127.0.0.1"), "quiet": True,
+                 "metrics_interval_s": 0.05, **options}
+    server = create_server("127.0.0.1", 0, engine=engine, registry=registry, **arguments)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        yield servidor
+        yield server
     finally:
-        servidor.shutdown()
-        servidor.server_close()
+        server.shutdown()
+        server.server_close()
 
 
-def requisitar(servidor: ServidorInferencia, metodo: str, caminho: str, corpo: Any = None,
-               cabecalhos: dict[str, str] | None = None, cru: bytes | None = None) -> tuple[int, dict[str, str], bytes]:
+def http_request(server: InferenceServer, method: str, path: str, body: Any = None,
+                 headers: dict[str, str] | None = None, raw: bytes | None = None) -> tuple[int, dict[str, str], bytes]:
     """Make a request on a new connection.
 
-    @param servidor Running server.
-    @param metodo HTTP method.
-    @param caminho Path with query.
-    @param corpo JSON object, or None.
-    @param cabecalhos Extra headers.
-    @param cru Raw body, which wins over `corpo`.
+    @param server Running server.
+    @param method HTTP method.
+    @param path Path with query.
+    @param body JSON object, or None.
+    @param headers Extra headers.
+    @param raw Raw body, which wins over `body`.
     @return (status, lower-case headers, body).
     """
-    conexao = http.client.HTTPConnection("127.0.0.1", servidor.server_address[1], timeout=10)
-    dados = cru if cru is not None else (json.dumps(corpo).encode() if corpo is not None else None)
-    conexao.request(metodo, caminho, body=dados, headers={"Content-Type": "application/json", **(cabecalhos or {})})
-    resposta = conexao.getresponse()
-    conteudo = resposta.read()
-    conexao.close()
-    return resposta.status, {k.lower(): v for k, v in resposta.getheaders()}, conteudo
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    connection.request(method, path, body=data, headers={"Content-Type": "application/json", **(headers or {})})
+    response = connection.getresponse()
+    content = response.read()
+    connection.close()
+    return response.status, {k.lower(): v for k, v in response.getheaders()}, content
 
 
-def gerar_pdf(paginas: list[str]) -> bytes:
+def make_pdf(pages: list[str]) -> bytes:
     """Write a valid PDF 1.4 with one line of text per page.
 
-    @param paginas Latin-1 text of each page.
+    @param pages Latin-1 text of each page.
     @return File bytes.
     """
-    filhos = " ".join(f"{4 + 2 * i} 0 R" for i in range(len(paginas)))
-    objetos = ["<< /Type /Catalog /Pages 2 0 R >>", f"<< /Type /Pages /Kids [{filhos}] /Count {len(paginas)} >>",
+    children = " ".join(f"{4 + 2 * i} 0 R" for i in range(len(pages)))
+    objects = ["<< /Type /Catalog /Pages 2 0 R >>", f"<< /Type /Pages /Kids [{children}] /Count {len(pages)} >>",
                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
-    for indice, texto in enumerate(paginas):
-        escapado = texto.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        fluxo = f"BT /F1 12 Tf 72 720 Td ({escapado}) Tj ET\n"
-        objetos.append("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-                       f"/Resources << /Font << /F1 3 0 R >> >> /Contents {5 + 2 * indice} 0 R >>")
-        objetos.append(f"<< /Length {len(fluxo)} >>\nstream\n{fluxo}\nendstream")
-    saida = bytearray(b"%PDF-1.4\n")
-    deslocamentos = []
-    for numero, objeto in enumerate(objetos, start=1):
-        deslocamentos.append(len(saida))
-        saida += f"{numero} 0 obj\n{objeto}\nendobj\n".encode("latin-1")
-    inicio = len(saida)
-    saida += f"xref\n0 {len(objetos) + 1}\n0000000000 65535 f \n".encode()
-    saida += b"".join(f"{d:010d} 00000 n \n".encode() for d in deslocamentos)
-    saida += f"trailer\n<< /Size {len(objetos) + 1} /Root 1 0 R >>\nstartxref\n{inicio}\n%%EOF\n".encode()
-    return bytes(saida)
+    for index, text in enumerate(pages):
+        escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        stream = f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET\n"
+        objects.append("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                       f"/Resources << /Font << /F1 3 0 R >> >> /Contents {5 + 2 * index} 0 R >>")
+        objects.append(f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream")
+    output = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, obj in enumerate(objects, start=1):
+        offsets.append(len(output))
+        output += f"{number} 0 obj\n{obj}\nendobj\n".encode("latin-1")
+    xref_offset = len(output)
+    output += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    output += b"".join(f"{d:010d} 00000 n \n".encode() for d in offsets)
+    output += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n".encode()
+    return bytes(output)

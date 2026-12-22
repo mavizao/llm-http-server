@@ -14,13 +14,13 @@ consecutive `assistant` ones; `tool` and late `system` messages never are.
 
 Media, in `user` and `tool` messages, always inline: `image_url` and `input_image` (images), `video_url` and `video`
 (video), `file` and `input_file` (PDF). A PDF with a text layer becomes text in any engine; the rest needs the type in
-`Capacidades.midias`.
+`Capabilities.media`.
 
 Tools:
-- `tools` becomes `ferramentas` (`strict` is accepted and ignored) and is validated even with `tool_choice: "none"`, which
+- `tools` becomes `tools` (`strict` is accepted and ignored) and is validated even with `tool_choice: "none"`, which
   then drops it. `required` and a named function force the call, which turns thinking off: combining them with
   `enable_thinking: true` or with an effort is a 400.
-- `parallel_tool_calls: false` becomes `chamada_unica`: only the first call leaves and the finish reason is still
+- `parallel_tool_calls: false` becomes `single_call`: only the first call leaves and the finish reason is still
   `tool_calls`.
 - In a stream each call takes two chunks of `delta.tool_calls`: the first with `index`, `id`, `type` and the name, the
   second with the arguments.
@@ -30,7 +30,7 @@ Thinking leaves in `reasoning_content`, never in `content` (in legacy completion
 Sampling: an omitted field takes the default of the engine for the thinking mode of the request. A parameter the engine
 does not support is validated and ignored. `max_tokens` above the engine limit is reduced by the engine, not refused.
 
-Refusals: the request goes through `Motor.conferir_pedido` before the response is opened, so a refusal is a JSON 400 even
+Refusals: the request goes through `Engine.check_request` before the response is opened, so a refusal is a JSON 400 even
 with `stream: true`. One that only comes after the start is an error block in the stream, without `[DONE]`. During a model
 switch the answer is 503 `model_switch_in_progress`.
 
@@ -39,7 +39,7 @@ The metrics of the engine leave in the last chunk of a chat stream with `stream_
 key of the brand; `timings` leaves in every answer that carries `usage`.
 
 @package llm_http_server.translators.openai
-@llmdoc Streams go through `core.keepalive.FluxoGeracao`: waiting in the queue or a long prefill does not leave
+@llmdoc Streams go through `core.keepalive.GenerationStream`: waiting in the queue or a long prefill does not leave
         the connection silent.
 """
 
@@ -50,636 +50,635 @@ import time
 import uuid
 from typing import Any, Iterator
 
-from ..contract import (RECUSA_CONTEUDO_INVALIDO, RECUSA_CONTEXTO_EXCEDIDO, RECUSA_IMAGEM_EXCEDIDA, RECUSA_MOTOR,
-                        RECUSA_VISAO_AUSENTE, ErroMidia, ErroServidorEncerrando, ErroTrocaModeloEmAndamento, Motor,
-                        Pedido, PedidoInvalido, raciocinio_ativo, tokens_do_prompt)
-from ..core.keepalive import FluxoGeracao
-from ..core.public_api import CAMINHOS_MODELOS_OPENAI, chaves_em_ingles, valor_publico_en, valores_em_ingles
-from ..tools import ferramenta_template, preparar_ferramentas, serializar_argumentos, validar_historico
-from . import ErroPadroesMotor, ParametroInvalido, abrir_geracao, ler_amostragem
-from .media import (RECUSA_AUDIO, RECUSA_URL, LeitorMidia, Pedaco, RecusaMidia, conferir_mime, decodificar_base64,
-                    e_data_uri, e_url_bloqueada, juntar_partes, ler_data_uri, nome_de_arquivo, unir_conteudos)
+from ..contract import (REFUSAL_INVALID_CONTENT, REFUSAL_CONTEXT_EXCEEDED, REFUSAL_MEDIA_EXCEEDED, REFUSAL_ENGINE,
+                        REFUSAL_VISION_MISSING, MediaError, ServerStopping, ModelSwitchInProgress, Engine,
+                        Request, InvalidRequest, thinking_active, resolve_prompt_tokens)
+from ..core.keepalive import GenerationStream
+from ..tools import template_tool, prepare_tools, serialize_arguments, validate_history
+from . import EngineDefaultsError, InvalidParameter, open_generation, read_sampling
+from .media import (AUDIO_REFUSAL, URL_REFUSAL, MediaReader, Piece, MediaRefusal, check_mime, decode_base64,
+                    is_data_uri, is_blocked_url, join_parts, read_data_uri, file_name, join_contents)
 
-MAX_PARADAS = 4
+MAX_STOPS = 4
 """Most sequences accepted in `stop`, as in the OpenAI API."""
 
-TEMPERATURA_MAX = 2.0
+MAX_TEMPERATURE = 2.0
 
-PREFIXO_ID_CHAMADA = "call_"
+CALL_ID_PREFIX = "call_"
 """Prefix of the emitted `tool_calls` ids; the engine generates the rest."""
 
-ESFORCOS_OPENAI = {"none": None, "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh",
-                   "max": "xhigh"}
+OPENAI_EFFORTS = {"none": None, "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh",
+                  "max": "xhigh"}
 """`reasoning_effort` to the effort of the chat template; None turns thinking off. The templates know three efforts, so
 `minimal` takes the shortest, and `high` and `max` the longest."""
 
-CHAVES_KWARGS_TEMPLATE = ("enable_thinking", "reasoning_effort")
+TEMPLATE_KWARGS_KEYS = ("enable_thinking", "reasoning_effort")
 """Keys accepted in `chat_template_kwargs`, with the raw values of the template."""
 
-_MOTIVO_FIM = {"fim_turno": "stop", "parada": "stop", "max_tokens": "length", "chamada": "tool_calls"}
-_CODIGO_RECUSA = {RECUSA_CONTEXTO_EXCEDIDO: "context_length_exceeded", RECUSA_MOTOR: "engine_refused_request",
-                  RECUSA_VISAO_AUSENTE: "unsupported_content", RECUSA_IMAGEM_EXCEDIDA: "invalid_value",
-                  RECUSA_CONTEUDO_INVALIDO: "invalid_value"}
-_PAPEIS_ACEITOS = ("system", "developer", "user", "assistant", "tool")
-_PARTES_MIDIA = ("image_url", "input_image", "image", "video_url", "video", "file", "input_file")
+_END_REASON = {"end_turn": "stop", "stop_sequence": "stop", "max_tokens": "length", "tool_call": "tool_calls"}
+_REFUSAL_CODE = {REFUSAL_CONTEXT_EXCEEDED: "context_length_exceeded", REFUSAL_ENGINE: "engine_refused_request",
+                 REFUSAL_VISION_MISSING: "unsupported_content", REFUSAL_MEDIA_EXCEEDED: "invalid_value",
+                 REFUSAL_INVALID_CONTENT: "invalid_value"}
+_ACCEPTED_ROLES = ("system", "developer", "user", "assistant", "tool")
+_MEDIA_PARTS = ("image_url", "input_image", "image", "video_url", "video", "file", "input_file")
 
 
-class ErroOpenAI(Exception):
+class OpenAIError(Exception):
     """Error answered in the format of the OpenAI API."""
 
-    def __init__(self, status: int, mensagem: str, tipo: str = "invalid_request_error", codigo: str | None = None,
-                 parametro: str | None = None) -> None:
+    def __init__(self, status: int, message: str, kind: str = "invalid_request_error", code: str | None = None,
+                 parameter: str | None = None) -> None:
         """Store the fields of the error.
 
         @param status HTTP status.
-        @param mensagem English message.
-        @param tipo Field `type`.
-        @param codigo Field `code`, or None.
-        @param parametro Field `param`, or None.
+        @param message English message.
+        @param kind Field `type`.
+        @param code Field `code`, or None.
+        @param parameter Field `param`, or None.
         """
-        super().__init__(mensagem)
+        super().__init__(message)
         self.status = status
-        self.mensagem = mensagem
-        self.tipo = tipo
-        self.codigo = codigo
-        self.parametro = parametro
+        self.message = message
+        self.kind = kind
+        self.code = code
+        self.parameter = parameter
 
-    def corpo(self) -> dict:
+    def body(self) -> dict:
         """Build the JSON body, used in the JSON answer and in the error block of a stream.
 
         @return `{"error": {"message", "type", "param", "code"}}`.
         """
-        return {"error": {"message": self.mensagem, "type": self.tipo, "param": self.parametro, "code": self.codigo}}
+        return {"error": {"message": self.message, "type": self.kind, "param": self.parameter, "code": self.code}}
 
 
-def _erro_motor(mensagem: str) -> ErroOpenAI:
+def _engine_error(message: str) -> OpenAIError:
     """Build the error of an engine failure.
 
-    @param mensagem English message.
+    @param message English message.
     @return 500 `engine_error`.
     """
-    return ErroOpenAI(500, mensagem, tipo="server_error", codigo="engine_error")
+    return OpenAIError(500, message, kind="server_error", code="engine_error")
 
 
-def _erro_recusa(evento: dict, parametro: str | None = None) -> ErroOpenAI:
+def _refusal_error(event: dict, parameter: str | None = None) -> OpenAIError:
     """Translate a refusal of the engine, before or during the generation.
 
-    @param evento `erro` event with `pedido_invalido`.
-    @param parametro Path of the refused part, when known.
+    @param event `error` event with `invalid_request`.
+    @param parameter Path of the refused part, when known.
     @return 400 with the code of the refusal, or 500 for an unknown one.
     """
-    mensagem = evento.get("mensagem", "no message")
-    codigo = _CODIGO_RECUSA.get(evento.get("recusa"))
-    if codigo is None:
-        return _erro_motor(f"The engine refused the request with an unknown reason `{evento.get('recusa')}`: {mensagem}")
-    return ErroOpenAI(400, f"Request refused by the engine: {mensagem}", codigo=codigo, parametro=parametro)
+    message = event.get("message", "no message")
+    code = _REFUSAL_CODE.get(event.get("refusal"))
+    if code is None:
+        return _engine_error(f"The engine refused the request with an unknown reason `{event.get('refusal')}`: {message}")
+    return OpenAIError(400, f"Request refused by the engine: {message}", code=code, parameter=parameter)
 
 
-def _resposta_erro(erro: ErroOpenAI) -> dict:
+def _error_response(error: OpenAIError) -> dict:
     """Build the route response of an error.
 
-    @param erro Error.
+    @param error Error.
     @return Response in the format of the core.
     """
-    return {"status": erro.status, "cabecalhos": {}, "json": erro.corpo()}
+    return {"status": error.status, "headers": {}, "json": error.body()}
 
 
-def _bloco_sse(dados: Any) -> str:
+def _sse_block(data: Any) -> str:
     """Format a complete SSE block. The OpenAI API uses only `data:` lines.
 
-    @param dados JSON value, or the literal string `[DONE]`.
+    @param data JSON value, or the literal string `[DONE]`.
     @return Block ended by an empty line.
     """
-    texto = dados if isinstance(dados, str) else json.dumps(dados, ensure_ascii=False)
-    return f"data: {texto}\n\n"
+    text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+    return f"data: {text}\n\n"
 
 
-def _ler_corpo(contexto: dict) -> tuple[dict, str]:
+def _read_body(context: dict) -> tuple[dict, str]:
     """Read the body and check the requested model.
 
-    @param contexto Route context.
+    @param context Route context.
     @return Body and id of the active model.
-    @throws ErroOpenAI 400 when the body is not an object or `model` is not a string; 404 `model_not_found` when the switch controller refuses the
-            model (with a null `param`, like the official API).
+    @throws OpenAIError 400 when the body is not an object or `model` is not a string; 404 `model_not_found` when the
+            switch controller refuses the model (with a null `param`, like the official API).
     """
-    corpo = contexto.get("corpo")
-    if not isinstance(corpo, dict):
-        raise ErroOpenAI(400, "The request body must be a JSON object.", codigo="invalid_body")
-    estado = contexto["motor"].metadados_modelo()
-    modelo = corpo.get("model")
-    if modelo is not None and not isinstance(modelo, str):
-        raise ErroOpenAI(400, "`model` must be a string.", codigo="invalid_type", parametro="model")
-    recusa = contexto["troca"].recusar_modelo(modelo, estado) if modelo is not None else None
-    if recusa is not None:
-        raise ErroOpenAI(404, recusa, codigo="model_not_found")
-    return corpo, estado["modelo"]
+    body = context.get("body")
+    if not isinstance(body, dict):
+        raise OpenAIError(400, "The request body must be a JSON object.", code="invalid_body")
+    state = context["engine"].model_metadata()
+    model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        raise OpenAIError(400, "`model` must be a string.", code="invalid_type", parameter="model")
+    refusal = context["switch"].refuse_model(model, state) if model is not None else None
+    if refusal is not None:
+        raise OpenAIError(404, refusal, code="model_not_found")
+    return body, state["model"]
 
 
-def _ler_pdf(parte: dict, leitor: LeitorMidia) -> Pedaco:
+def _ler_pdf(part: dict, reader: MediaReader) -> Piece:
     """Read a `file` or `input_file` part, with the fields in it or inside `file`.
 
-    @param parte Content part.
-    @param leitor Media of the request.
-    @return Text of the PDF, or a `midia` part when it is scanned.
-    @throws RecusaMidia, ErroMidia or PedidoInvalido.
+    @param part Content part.
+    @param reader Media of the request.
+    @return Text of the PDF, or a `media` part when it is scanned.
+    @throws MediaRefusal, MediaError or InvalidRequest.
     """
-    arquivo = parte["file"] if isinstance(parte.get("file"), dict) else parte
-    dados = arquivo.get("file_data")
-    if arquivo.get("file_url") is not None or arquivo.get("url") is not None or e_url_bloqueada(dados):
-        raise RecusaMidia(f"{RECUSA_URL} in `file_data`")
-    nome = nome_de_arquivo(arquivo.get("filename"))
-    if not isinstance(dados, str) or not dados.strip():
-        raise RecusaMidia(f"`{parte['type']}` requires inline base64 `file_data`")
-    if e_data_uri(dados):
-        mime, bruto = ler_data_uri(dados, "pdf")
+    file = part["file"] if isinstance(part.get("file"), dict) else part
+    data = file.get("file_data")
+    if file.get("file_url") is not None or file.get("url") is not None or is_blocked_url(data):
+        raise MediaRefusal(f"{URL_REFUSAL} in `file_data`")
+    name = file_name(file.get("filename"))
+    if not isinstance(data, str) or not data.strip():
+        raise MediaRefusal(f"`{part['type']}` requires inline base64 `file_data`")
+    if is_data_uri(data):
+        mime, raw = read_data_uri(data, "pdf")
     else:
-        mime = conferir_mime(arquivo.get("mime_type") or arquivo.get("media_type") or "application/pdf", "pdf")
-        bruto = decodificar_base64(dados)
-    return leitor.pdf(mime, bruto, nome, "PDF")
+        mime = check_mime(file.get("mime_type") or file.get("media_type") or "application/pdf", "pdf")
+        raw = decode_base64(data)
+    return reader.pdf(mime, raw, name, "PDF")
 
 
-def _ler_parte_midia(parte: dict, leitor: LeitorMidia) -> Pedaco:
+def _read_media_part(part: dict, reader: MediaReader) -> Piece:
     """Read an image, video or file part.
 
-    @param parte Content part, with `type` in _PARTES_MIDIA.
-    @param leitor Media of the request.
-    @return `midia` part, or the text of a PDF.
-    @throws RecusaMidia, ErroMidia or PedidoInvalido.
+    @param part Content part, with `type` in _MEDIA_PARTS.
+    @param reader Media of the request.
+    @return `media` part, or the text of a PDF.
+    @throws MediaRefusal, MediaError or InvalidRequest.
     """
-    tipo = parte["type"]
-    if tipo in ("file", "input_file"):
-        return _ler_pdf(parte, leitor)
-    if tipo == "image":
-        raise RecusaMidia("use `image_url` or `input_image` for images")
-    if tipo in ("video_url", "video"):
-        origem = parte["video_url"] if parte.get("video_url") is not None else parte.get("video")
-        return leitor.data_uri(origem.get("url") if isinstance(origem, dict) else origem, "video")
-    origem = parte.get("image_url")
-    if tipo == "input_image" and origem is None:
-        dados = parte.get("b64_json")
-        if dados is None:
-            raise RecusaMidia("`input_image` requires `image_url` or `b64_json`")
-        if not (e_data_uri(dados) or e_url_bloqueada(dados)):
-            return leitor.em_base64(dados, parte.get("mime_type") or parte.get("media_type") or "image/png", "imagem")
-        origem = dados
-    return leitor.data_uri(origem.get("url") if isinstance(origem, dict) else origem, "imagem")
+    kind = part["type"]
+    if kind in ("file", "input_file"):
+        return _ler_pdf(part, reader)
+    if kind == "image":
+        raise MediaRefusal("use `image_url` or `input_image` for images")
+    if kind in ("video_url", "video"):
+        origin = part["video_url"] if part.get("video_url") is not None else part.get("video")
+        return reader.data_uri(origin.get("url") if isinstance(origin, dict) else origin, "video")
+    origin = part.get("image_url")
+    if kind == "input_image" and origin is None:
+        data = part.get("b64_json")
+        if data is None:
+            raise MediaRefusal("`input_image` requires `image_url` or `b64_json`")
+        if not (is_data_uri(data) or is_blocked_url(data)):
+            return reader.to_base64(data, part.get("mime_type") or part.get("media_type") or "image/png", "image")
+        origin = data
+    return reader.data_uri(origin.get("url") if isinstance(origin, dict) else origin, "image")
 
 
-def _traduzir_parte_midia(parte: dict, caminho: str, leitor: LeitorMidia) -> Pedaco:
+def _translate_media_part(part: dict, path: str, reader: MediaReader) -> Piece:
     """Read a media part, turning its refusals into errors of the API.
 
-    @param parte Content part.
-    @param caminho Path of the part, for the message.
-    @param leitor Media of the request.
-    @return `midia` part, or the text of a PDF.
-    @throws ErroOpenAI 400 for a refusal, 500 when the engine fails to prepare the item.
+    @param part Content part.
+    @param path Path of the part, for the message.
+    @param reader Media of the request.
+    @return `media` part, or the text of a PDF.
+    @throws OpenAIError 400 for a refusal, 500 when the engine fails to prepare the item.
     """
     try:
-        return _ler_parte_midia(parte, leitor)
-    except RecusaMidia as recusa:
-        raise ErroOpenAI(400, f"`{caminho}`: {recusa}.", parametro=caminho,
-                         codigo="unsupported_content" if recusa.nao_suportado else "invalid_value") from recusa
-    except ErroMidia as erro:
-        codigo = "invalid_image" if "image" in parte["type"] else "invalid_value"
-        raise ErroOpenAI(400, f"`{caminho}`: {erro}.", codigo=codigo, parametro=caminho) from erro
-    except PedidoInvalido as recusa:
-        raise _erro_recusa(recusa.evento(), caminho) from recusa
-    except Exception as erro:
-        raise _erro_motor(f"Engine failure while preparing media: {type(erro).__name__}: {erro}") from erro
+        return _read_media_part(part, reader)
+    except MediaRefusal as refusal:
+        raise OpenAIError(400, f"`{path}`: {refusal}.", parameter=path,
+                          code="unsupported_content" if refusal.unsupported else "invalid_value") from refusal
+    except MediaError as error:
+        code = "invalid_image" if "image" in part["type"] else "invalid_value"
+        raise OpenAIError(400, f"`{path}`: {error}.", code=code, parameter=path) from error
+    except InvalidRequest as refusal:
+        raise _refusal_error(refusal.event(), path) from refusal
+    except Exception as error:
+        raise _engine_error(f"Engine failure while preparing media: {type(error).__name__}: {error}") from error
 
 
-def _ler_conteudo(conteudo: Any, parametro: str, aceitar_nulo: bool = False,
-                  leitor: LeitorMidia | None = None) -> str | list[dict]:
+def _read_content(content: Any, parameter: str, accept_null: bool = False,
+                  reader: MediaReader | None = None) -> str | list[dict]:
     """Translate the `content` of a message.
 
-    @param conteudo String or list of parts.
-    @param parametro Path of the field, for the message.
-    @param aceitar_nulo True when null counts as empty text (assistant with `tool_calls`).
-    @param leitor Media of the request, or None in the roles that do not accept media.
+    @param content String or list of parts.
+    @param parameter Path of the field, for the message.
+    @param accept_null True when null counts as empty text (assistant with `tool_calls`).
+    @param reader Media of the request, or None in the roles that do not accept media.
     @return Text, or the ordered list of parts when there is media. Texts are joined without a separator.
-    @throws ErroOpenAI 400 for an invalid or unsupported part.
+    @throws OpenAIError 400 for an invalid or unsupported part.
     """
-    if conteudo is None and aceitar_nulo:
+    if content is None and accept_null:
         return ""
-    if isinstance(conteudo, str):
-        return conteudo
-    if not isinstance(conteudo, list):
-        raise ErroOpenAI(400, f"`{parametro}` must be a string or a list of content parts.", codigo="invalid_type",
-                         parametro=parametro)
-    pedacos: list[Pedaco] = []
-    for indice, parte in enumerate(conteudo):
-        caminho = f"{parametro}[{indice}]"
-        if not isinstance(parte, dict):
-            raise ErroOpenAI(400, f"`{caminho}` must be an object with `type`.", codigo="invalid_type",
-                             parametro=caminho)
-        tipo = parte.get("type")
-        if tipo in ("text", "refusal"):
-            if not isinstance(parte.get(tipo), str):
-                raise ErroOpenAI(400, f"`{caminho}` must carry its text as a string.", codigo="invalid_type",
-                                 parametro=caminho)
-            pedacos.append(parte[tipo])
-        elif tipo in _PARTES_MIDIA:
-            if leitor is None:
-                raise ErroOpenAI(400, f"`{caminho}`: `{tipo}` parts are only accepted in user and tool messages.",
-                                 codigo="unsupported_content", parametro=caminho)
-            pedacos.append(_traduzir_parte_midia(parte, caminho, leitor))
-        elif tipo in ("input_audio", "audio"):
-            raise ErroOpenAI(400, f"`{caminho}`: {RECUSA_AUDIO}.", codigo="unsupported_content", parametro=caminho)
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise OpenAIError(400, f"`{parameter}` must be a string or a list of content parts.", code="invalid_type",
+                          parameter=parameter)
+    pieces: list[Piece] = []
+    for index, part in enumerate(content):
+        path = f"{parameter}[{index}]"
+        if not isinstance(part, dict):
+            raise OpenAIError(400, f"`{path}` must be an object with `type`.", code="invalid_type",
+                              parameter=path)
+        kind = part.get("type")
+        if kind in ("text", "refusal"):
+            if not isinstance(part.get(kind), str):
+                raise OpenAIError(400, f"`{path}` must carry its text as a string.", code="invalid_type",
+                                  parameter=path)
+            pieces.append(part[kind])
+        elif kind in _MEDIA_PARTS:
+            if reader is None:
+                raise OpenAIError(400, f"`{path}`: `{kind}` parts are only accepted in user and tool messages.",
+                                  code="unsupported_content", parameter=path)
+            pieces.append(_translate_media_part(part, path, reader))
+        elif kind in ("input_audio", "audio"):
+            raise OpenAIError(400, f"`{path}`: {AUDIO_REFUSAL}.", code="unsupported_content", parameter=path)
         else:
-            raise ErroOpenAI(400, f"`{caminho}`: unknown part type `{tipo}`.", codigo="invalid_value",
-                             parametro=caminho)
-    return juntar_partes(pedacos, "")
+            raise OpenAIError(400, f"`{path}`: unknown part type `{kind}`.", code="invalid_value",
+                              parameter=path)
+    return join_parts(pieces, "")
 
 
-def _chamadas_estruturadas(chamadas: Any, parametro: str) -> list[dict]:
+def _structured_calls(calls: Any, parameter: str) -> list[dict]:
     """Translate the `tool_calls` of an assistant message.
 
-    @param chamadas Value of `tool_calls`.
-    @param parametro Path of the field, for the message.
-    @return `[{"id", "nome", "argumentos": dict}]`. Absent or empty `arguments` count as an empty object.
-    @throws ErroOpenAI 400 for a malformed call, or arguments that are not the JSON of an object.
-    @llmdoc `validar_historico` checks ids and names later.
+    @param calls Value of `tool_calls`.
+    @param parameter Path of the field, for the message.
+    @return `[{"id", "name", "arguments": dict}]`. Absent or empty `arguments` count as an empty object.
+    @throws OpenAIError 400 for a malformed call, or arguments that are not the JSON of an object.
+    @llmdoc `validate_history` checks ids and names later.
     """
-    if not isinstance(chamadas, list):
-        raise ErroOpenAI(400, f"`{parametro}` must be a list.", codigo="invalid_type", parametro=parametro)
-    saida = []
-    for indice, chamada in enumerate(chamadas):
-        caminho = f"{parametro}[{indice}]"
-        if not isinstance(chamada, dict) or not isinstance(chamada.get("function"), dict):
-            raise ErroOpenAI(400, f"`{caminho}` must be an object with `function`.", codigo="invalid_type",
-                             parametro=caminho)
-        argumentos = chamada["function"].get("arguments")
+    if not isinstance(calls, list):
+        raise OpenAIError(400, f"`{parameter}` must be a list.", code="invalid_type", parameter=parameter)
+    output = []
+    for index, call in enumerate(calls):
+        path = f"{parameter}[{index}]"
+        if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+            raise OpenAIError(400, f"`{path}` must be an object with `function`.", code="invalid_type",
+                              parameter=path)
+        arguments = call["function"].get("arguments")
         try:
-            argumentos = {} if argumentos is None or argumentos == "" else json.loads(argumentos)
+            arguments = {} if arguments is None or arguments == "" else json.loads(arguments)
         except (TypeError, ValueError, RecursionError):
-            argumentos = None
-        if not isinstance(argumentos, dict):
-            raise ErroOpenAI(400, f"`{caminho}.function.arguments` must be a JSON string of an object.",
-                             codigo="invalid_value", parametro=f"{caminho}.function.arguments")
-        saida.append({"id": chamada.get("id"), "nome": chamada["function"].get("name"), "argumentos": argumentos})
-    return saida
+            arguments = None
+        if not isinstance(arguments, dict):
+            raise OpenAIError(400, f"`{path}.function.arguments` must be a JSON string of an object.",
+                              code="invalid_value", parameter=f"{path}.function.arguments")
+        output.append({"id": call.get("id"), "name": call["function"].get("name"), "arguments": arguments})
+    return output
 
 
-def _traduzir_mensagens(mensagens: Any, leitor: LeitorMidia) -> tuple[str, list[dict]]:
+def _translate_messages(messages: Any, reader: MediaReader) -> tuple[str, list[dict]]:
     """Translate `messages`.
 
-    @param mensagens Value of `messages`.
-    @param leitor Media of the request.
+    @param messages Value of `messages`.
+    @param reader Media of the request.
     @return System prompt (the initial `system` and `developer` messages, separated by an empty line) and the contract
             messages. An empty late `system` message is dropped.
-    @throws ErroOpenAI 400 for an empty list, unknown role, invalid content, or a `tool` message without a pending call.
+    @throws OpenAIError 400 for an empty list, unknown role, invalid content, or a `tool` message without a pending call.
     """
-    if not isinstance(mensagens, list) or not mensagens:
-        raise ErroOpenAI(400, "`messages` must be a non-empty list.", codigo="invalid_value", parametro="messages")
-    sistema: list[str] = []
-    saida: list[dict] = []
-    for indice, mensagem in enumerate(mensagens):
-        caminho = f"messages[{indice}]"
-        if not isinstance(mensagem, dict):
-            raise ErroOpenAI(400, f"`{caminho}` must be an object.", codigo="invalid_type", parametro=caminho)
-        papel = mensagem.get("role")
-        if papel not in _PAPEIS_ACEITOS:
-            raise ErroOpenAI(400, f"Invalid `{caminho}.role`: `{papel}`. Accepted: {', '.join(_PAPEIS_ACEITOS)}.",
-                             codigo="invalid_value", parametro=f"{caminho}.role")
-        conteudo = _ler_conteudo(mensagem.get("content"), f"{caminho}.content", aceitar_nulo=papel == "assistant",
-                                 leitor=leitor if papel in ("user", "tool") else None)
-        if papel in ("system", "developer"):
-            if not saida:
-                sistema.append(conteudo)
-            elif conteudo.strip():
-                saida.append({"papel": "system", "conteudo": conteudo})
+    if not isinstance(messages, list) or not messages:
+        raise OpenAIError(400, "`messages` must be a non-empty list.", code="invalid_value", parameter="messages")
+    system: list[str] = []
+    output: list[dict] = []
+    for index, message in enumerate(messages):
+        path = f"messages[{index}]"
+        if not isinstance(message, dict):
+            raise OpenAIError(400, f"`{path}` must be an object.", code="invalid_type", parameter=path)
+        role = message.get("role")
+        if role not in _ACCEPTED_ROLES:
+            raise OpenAIError(400, f"Invalid `{path}.role`: `{role}`. Accepted: {', '.join(_ACCEPTED_ROLES)}.",
+                              code="invalid_value", parameter=f"{path}.role")
+        content = _read_content(message.get("content"), f"{path}.content", accept_null=role == "assistant",
+                                reader=reader if role in ("user", "tool") else None)
+        if role in ("system", "developer"):
+            if not output:
+                system.append(content)
+            elif content.strip():
+                output.append({"role": "system", "content": content})
             continue
-        convertida = {"papel": papel, "conteudo": conteudo}
-        if papel == "assistant" and mensagem.get("tool_calls"):
-            convertida["chamadas"] = _chamadas_estruturadas(mensagem["tool_calls"], f"{caminho}.tool_calls")
-        elif papel == "tool":
-            convertida["id_chamada"] = mensagem.get("tool_call_id")
-        anterior = saida[-1] if saida else None
-        if anterior is not None and papel != "tool" and anterior["papel"] == papel:
-            anterior["conteudo"] = unir_conteudos(anterior["conteudo"], conteudo, "\n\n")
-            if convertida.get("chamadas"):
-                anterior["chamadas"] = anterior.get("chamadas", []) + convertida["chamadas"]
+        converted_message = {"role": role, "content": content}
+        if role == "assistant" and message.get("tool_calls"):
+            converted_message["tool_calls"] = _structured_calls(message["tool_calls"], f"{path}.tool_calls")
+        elif role == "tool":
+            converted_message["tool_call_id"] = message.get("tool_call_id")
+        previous = output[-1] if output else None
+        if previous is not None and role != "tool" and previous["role"] == role:
+            previous["content"] = join_contents(previous["content"], content, "\n\n")
+            if converted_message.get("tool_calls"):
+                previous["tool_calls"] = previous.get("tool_calls", []) + converted_message["tool_calls"]
         else:
-            saida.append(convertida)
-    if not saida:
-        raise ErroOpenAI(400, "`messages` needs at least one `user`, `assistant` or `tool` message.",
-                         codigo="invalid_value", parametro="messages")
+            output.append(converted_message)
+    if not output:
+        raise OpenAIError(400, "`messages` needs at least one `user`, `assistant` or `tool` message.",
+                          code="invalid_value", parameter="messages")
     try:
-        validar_historico(saida)
-    except ValueError as erro:
-        raise ErroOpenAI(400, f"`messages`: {erro}", codigo="invalid_value", parametro="messages") from erro
-    return "\n\n".join(sistema), saida
+        validate_history(output)
+    except ValueError as error:
+        raise OpenAIError(400, f"`messages`: {error}", code="invalid_value", parameter="messages") from error
+    return "\n\n".join(system), output
 
 
-def _ler_inteiro_positivo(corpo: dict, nome: str) -> int | None:
+def _read_positive_integer(body: dict, name: str) -> int | None:
     """Read an optional positive integer.
 
-    @param corpo Request body.
-    @param nome Parameter.
+    @param body Request body.
+    @param name Parameter.
     @return Value, or None when absent or null.
-    @throws ErroOpenAI 400 for anything else.
+    @throws OpenAIError 400 for anything else.
     """
-    valor = corpo.get(nome)
-    if valor is None:
+    value = body.get(name)
+    if value is None:
         return None
-    if isinstance(valor, bool) or not isinstance(valor, int) or valor < 1:
-        raise ErroOpenAI(400, f"`{nome}` must be an integer greater than zero.", codigo="invalid_value", parametro=nome)
-    return valor
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise OpenAIError(400, f"`{name}` must be an integer greater than zero.", code="invalid_value", parameter=name)
+    return value
 
 
-def _ler_parametros(corpo: dict, motor: Motor, raciocinio: bool) -> dict[str, Any]:
+def _read_parameters(body: dict, engine: Engine, thinking: bool) -> dict[str, Any]:
     """Validate the parameters shared by both generation routes.
 
-    @param corpo Request body.
-    @param motor Engine of the route.
-    @param raciocinio True when the request starts with thinking on.
-    @return Request fields: sampling, `parar` and, when the client gives a limit, `max_tokens`
+    @param body Request body.
+    @param engine Engine of the route.
+    @param thinking True when the request starts with thinking on.
+    @return Request fields: sampling, `stop` and, when the client gives a limit, `max_tokens`
             (`max_completion_tokens` wins).
-    @throws ErroOpenAI 400 for an invalid value, 500 when the engine cannot give its sampling defaults.
+    @throws OpenAIError 400 for an invalid value, 500 when the engine cannot give its sampling defaults.
     """
-    if _ler_inteiro_positivo(corpo, "n") not in (None, 1):
-        raise ErroOpenAI(400, "`n` must be 1: the server generates a single choice per request.",
-                         codigo="invalid_value", parametro="n")
-    max_tokens = _ler_inteiro_positivo(corpo, "max_completion_tokens")
+    if _read_positive_integer(body, "n") not in (None, 1):
+        raise OpenAIError(400, "`n` must be 1: the server generates a single choice per request.",
+                          code="invalid_value", parameter="n")
+    max_tokens = _read_positive_integer(body, "max_completion_tokens")
     if max_tokens is None:
-        max_tokens = _ler_inteiro_positivo(corpo, "max_tokens")
+        max_tokens = _read_positive_integer(body, "max_tokens")
     try:
-        campos = ler_amostragem(corpo, motor, raciocinio, TEMPERATURA_MAX)
-    except ParametroInvalido as erro:
-        raise ErroOpenAI(400, f"`{erro.parametro}` {erro.regra}.", parametro=erro.parametro,
-                         codigo="invalid_type" if erro.erro_de_tipo else "invalid_value") from erro
-    except ErroPadroesMotor as erro:
-        raise _erro_motor(f"Invalid sampling configuration of the engine: {erro}") from erro
+        fields = read_sampling(body, engine, thinking, MAX_TEMPERATURE)
+    except InvalidParameter as error:
+        raise OpenAIError(400, f"`{error.parameter}` {error.rule}.", parameter=error.parameter,
+                          code="invalid_type" if error.type_error else "invalid_value") from error
+    except EngineDefaultsError as error:
+        raise _engine_error(f"Invalid sampling configuration of the engine: {error}") from error
     if max_tokens is not None:
-        campos["max_tokens"] = max_tokens
-    parar = corpo.get("stop")
-    if parar is None:
-        parar = []
-    elif isinstance(parar, str):
-        parar = [parar]
-    if not isinstance(parar, list) or not all(isinstance(item, str) and item for item in parar):
-        raise ErroOpenAI(400, "`stop` must be a string or a list of non-empty strings.", codigo="invalid_value",
-                         parametro="stop")
-    if len(parar) > MAX_PARADAS:
-        raise ErroOpenAI(400, f"`stop` accepts at most {MAX_PARADAS} sequences.", codigo="invalid_value",
-                         parametro="stop")
-    campos["parar"] = parar
-    return campos
+        fields["max_tokens"] = max_tokens
+    stop = body.get("stop")
+    if stop is None:
+        stop = []
+    elif isinstance(stop, str):
+        stop = [stop]
+    if not isinstance(stop, list) or not all(isinstance(item, str) and item for item in stop):
+        raise OpenAIError(400, "`stop` must be a string or a list of non-empty strings.", code="invalid_value",
+                          parameter="stop")
+    if len(stop) > MAX_STOPS:
+        raise OpenAIError(400, f"`stop` accepts at most {MAX_STOPS} sequences.", code="invalid_value",
+                          parameter="stop")
+    fields["stop"] = stop
+    return fields
 
 
-def _ler_fluxo(corpo: dict) -> tuple[bool, bool]:
+def _read_stream(body: dict) -> tuple[bool, bool]:
     """Read `stream` and `stream_options.include_usage`.
 
-    @param corpo Request body.
+    @param body Request body.
     @return Whether to stream and whether the stream ends with a usage chunk.
-    @throws ErroOpenAI 400 for a wrong type.
+    @throws OpenAIError 400 for a wrong type.
     """
-    fluxo = corpo.get("stream")
-    if fluxo is None:
-        fluxo = False
-    if not isinstance(fluxo, bool):
-        raise ErroOpenAI(400, "`stream` must be a boolean.", codigo="invalid_type", parametro="stream")
-    opcoes = corpo.get("stream_options")
-    if opcoes is None:
-        opcoes = {}
-    if not isinstance(opcoes, dict):
-        raise ErroOpenAI(400, "`stream_options` must be an object.", codigo="invalid_type", parametro="stream_options")
-    incluir_uso = opcoes.get("include_usage", False)
-    if not isinstance(incluir_uso, bool):
-        raise ErroOpenAI(400, "`stream_options.include_usage` must be a boolean.", codigo="invalid_type",
-                         parametro="stream_options.include_usage")
-    return fluxo, incluir_uso
+    stream = body.get("stream")
+    if stream is None:
+        stream = False
+    if not isinstance(stream, bool):
+        raise OpenAIError(400, "`stream` must be a boolean.", code="invalid_type", parameter="stream")
+    options = body.get("stream_options")
+    if options is None:
+        options = {}
+    if not isinstance(options, dict):
+        raise OpenAIError(400, "`stream_options` must be an object.", code="invalid_type", parameter="stream_options")
+    include_usage = options.get("include_usage", False)
+    if not isinstance(include_usage, bool):
+        raise OpenAIError(400, "`stream_options.include_usage` must be a boolean.", code="invalid_type",
+                          parameter="stream_options.include_usage")
+    return stream, include_usage
 
 
-def _traduzir_ferramentas(corpo: dict) -> dict[str, Any]:
+def _translate_tools(body: dict) -> dict[str, Any]:
     """Translate `tools`, `tool_choice` and `parallel_tool_calls`.
 
-    @param corpo Request body.
-    @return `ferramentas`, `escolha_ferramenta` and `chamada_unica`, each only when it applies. Empty without tools or
+    @param body Request body.
+    @return `tools`, `tool_choice` and `single_call`, each only when it applies. Empty without tools or
             with `tool_choice: "none"`.
-    @throws ErroOpenAI 400 for malformed tools or choice, or a forced choice of a tool that is not in the list.
+    @throws OpenAIError 400 for malformed tools or choice, or a forced choice of a tool that is not in the list.
     """
-    ferramentas = corpo.get("tools")
-    if ferramentas is not None and not isinstance(ferramentas, list):
-        raise ErroOpenAI(400, "`tools` must be a list.", codigo="invalid_type", parametro="tools")
-    lista = []
-    for indice, ferramenta in enumerate(ferramentas or []):
-        if (not isinstance(ferramenta, dict) or ferramenta.get("type") != "function"
-                or not isinstance(ferramenta.get("function"), dict)):
-            caminho = f"tools[{indice}]"
-            raise ErroOpenAI(400, f"`{caminho}` must be `{{\"type\": \"function\", \"function\": {{\"name\": ...}}}}`.",
-                             codigo="invalid_value", parametro=caminho)
-        funcao = ferramenta["function"]
-        lista.append(ferramenta_template(funcao.get("name"), funcao.get("description"), funcao.get("parameters")))
-    escolha_bruta = corpo.get("tool_choice")
-    if escolha_bruta is None or escolha_bruta in ("auto", "none"):
-        escolha = None
-    elif escolha_bruta == "required":
-        escolha = {"tipo": "obrigatoria"}
-    elif (isinstance(escolha_bruta, dict) and escolha_bruta.get("type") == "function"
-          and isinstance(escolha_bruta.get("function"), dict)):
-        escolha = {"tipo": "especifica", "nome": escolha_bruta["function"].get("name")}
+    tools = body.get("tools")
+    if tools is not None and not isinstance(tools, list):
+        raise OpenAIError(400, "`tools` must be a list.", code="invalid_type", parameter="tools")
+    list_ = []
+    for index, tool in enumerate(tools or []):
+        if (not isinstance(tool, dict) or tool.get("type") != "function"
+            or not isinstance(tool.get("function"), dict)):
+            path = f"tools[{index}]"
+            raise OpenAIError(400, f"`{path}` must be `{{\"type\": \"function\", \"function\": {{\"name\": ...}}}}`.",
+                              code="invalid_value", parameter=path)
+        function = tool["function"]
+        list_.append(template_tool(function.get("name"), function.get("description"), function.get("parameters")))
+    raw_choice = body.get("tool_choice")
+    if raw_choice is None or raw_choice in ("auto", "none"):
+        choice = None
+    elif raw_choice == "required":
+        choice = {"type": "required"}
+    elif (isinstance(raw_choice, dict) and raw_choice.get("type") == "function"
+          and isinstance(raw_choice.get("function"), dict)):
+        choice = {"type": "specific", "name": raw_choice["function"].get("name")}
     else:
-        raise ErroOpenAI(400, "`tool_choice` accepts `none`, `auto`, `required` or "
-                         "`{\"type\": \"function\", \"function\": {\"name\": ...}}`.",
-                         codigo="invalid_value", parametro="tool_choice")
-    paralelas = corpo.get("parallel_tool_calls")
-    if paralelas is not None and not isinstance(paralelas, bool):
-        raise ErroOpenAI(400, "`parallel_tool_calls` must be a boolean.", codigo="invalid_type",
-                         parametro="parallel_tool_calls")
-    campos: dict[str, Any] = {}
-    if lista:
-        campos["ferramentas"] = lista
+        raise OpenAIError(400, "`tool_choice` accepts `none`, `auto`, `required` or "
+                          "`{\"type\": \"function\", \"function\": {\"name\": ...}}`.",
+                          code="invalid_value", parameter="tool_choice")
+    parallel = body.get("parallel_tool_calls")
+    if parallel is not None and not isinstance(parallel, bool):
+        raise OpenAIError(400, "`parallel_tool_calls` must be a boolean.", code="invalid_type",
+                          parameter="parallel_tool_calls")
+    fields: dict[str, Any] = {}
+    if list_:
+        fields["tools"] = list_
     try:
-        preparar_ferramentas(campos)
-    except ValueError as erro:
-        raise ErroOpenAI(400, f"`tools`: {erro}", codigo="invalid_value", parametro="tools") from erro
-    if escolha_bruta == "none":
+        prepare_tools(fields)
+    except ValueError as error:
+        raise OpenAIError(400, f"`tools`: {error}", code="invalid_value", parameter="tools") from error
+    if raw_choice == "none":
         return {}
-    if lista and paralelas is False:
-        campos["chamada_unica"] = True
-    if escolha is not None:
-        campos["escolha_ferramenta"] = escolha
+    if list_ and parallel is False:
+        fields["single_call"] = True
+    if choice is not None:
+        fields["tool_choice"] = choice
         try:
-            preparar_ferramentas(campos)
-        except ValueError as erro:
-            raise ErroOpenAI(400, f"`tool_choice`: {erro}", codigo="invalid_value", parametro="tool_choice") from erro
-    return campos
+            prepare_tools(fields)
+        except ValueError as error:
+            raise OpenAIError(400, f"`tool_choice`: {error}", code="invalid_value", parameter="tool_choice") from error
+    return fields
 
 
-def _opcoes_raciocinio(corpo: dict, esforcos_motor: tuple[str, ...]) -> dict[str, Any]:
+def _thinking_options(body: dict, engine_efforts: tuple[str, ...]) -> dict[str, Any]:
     """Read the thinking options of a chat request.
 
-    @param corpo Request body.
-    @param esforcos_motor Efforts of the engine (`Capacidades.esforcos_raciocinio`).
+    @param body Request body.
+    @param engine_efforts Efforts of the engine (`Capabilities.thinking_efforts`).
     @return `enable_thinking` and `reasoning_effort` as the template takes them, only the ones given.
-    @throws ErroOpenAI 400 for a wrong type, an effort the engine does not have, an unknown key in
+    @throws OpenAIError 400 for a wrong type, an effort the engine does not have, an unknown key in
             `chat_template_kwargs`, different values for the same option, or an effort with thinking off.
     @llmdoc Two sources: the body, in the vocabulary of the OpenAI API, and `chat_template_kwargs`, with the raw values of
             the template (null counts as absent). An option given in both must agree.
     """
-    do_corpo = {nome: esforco for nome, esforco in ESFORCOS_OPENAI.items()
-                if esforco is None or esforco in esforcos_motor}
-    fontes = [("", corpo, do_corpo)]
-    kwargs = corpo.get("chat_template_kwargs")
+    from_body = {name: effort for name, effort in OPENAI_EFFORTS.items()
+                 if effort is None or effort in engine_efforts}
+    sources = [("", body, from_body)]
+    kwargs = body.get("chat_template_kwargs")
     if kwargs is not None:
         if not isinstance(kwargs, dict):
-            raise ErroOpenAI(400, "`chat_template_kwargs` must be an object.", codigo="invalid_type",
-                             parametro="chat_template_kwargs")
-        desconhecidas = sorted(set(kwargs) - set(CHAVES_KWARGS_TEMPLATE))
-        if desconhecidas:
-            raise ErroOpenAI(400, "`chat_template_kwargs` only accepts " + ", ".join(CHAVES_KWARGS_TEMPLATE) + ".",
-                             codigo="invalid_value", parametro="chat_template_kwargs." + desconhecidas[0])
-        fontes.append(("chat_template_kwargs.", kwargs, {esforco: esforco for esforco in esforcos_motor}))
-    opcoes: dict[str, Any] = {}
-    for prefixo, fonte, esforcos in fontes:
-        parcial: dict[str, Any] = {}
-        if "enable_thinking" in fonte:
-            if not isinstance(fonte["enable_thinking"], bool):
-                raise ErroOpenAI(400, f"`{prefixo}enable_thinking` must be a boolean.", codigo="invalid_type",
-                                 parametro=prefixo + "enable_thinking")
-            parcial["enable_thinking"] = fonte["enable_thinking"]
-        if "reasoning_effort" in fonte:
-            esforco = fonte["reasoning_effort"]
-            if not isinstance(esforco, str) or esforco not in esforcos:
-                raise ErroOpenAI(400, f"`{prefixo}reasoning_effort` accepts " + ", ".join(esforcos) + ".",
-                                 codigo="invalid_value", parametro=prefixo + "reasoning_effort")
-            if esforcos[esforco] is None:
-                if parcial.get("enable_thinking") is True:
-                    raise ErroOpenAI(400, f"`{prefixo}reasoning_effort` `none` contradicts `enable_thinking` true.",
-                                     codigo="invalid_value", parametro=prefixo + "reasoning_effort")
-                parcial["enable_thinking"] = False
+            raise OpenAIError(400, "`chat_template_kwargs` must be an object.", code="invalid_type",
+                              parameter="chat_template_kwargs")
+        unknown_ones = sorted(set(kwargs) - set(TEMPLATE_KWARGS_KEYS))
+        if unknown_ones:
+            raise OpenAIError(400, "`chat_template_kwargs` only accepts " + ", ".join(TEMPLATE_KWARGS_KEYS) + ".",
+                              code="invalid_value", parameter="chat_template_kwargs." + unknown_ones[0])
+        sources.append(("chat_template_kwargs.", kwargs, {effort: effort for effort in engine_efforts}))
+    options: dict[str, Any] = {}
+    for prefix, source, efforts in sources:
+        partial_text: dict[str, Any] = {}
+        if "enable_thinking" in source:
+            if not isinstance(source["enable_thinking"], bool):
+                raise OpenAIError(400, f"`{prefix}enable_thinking` must be a boolean.", code="invalid_type",
+                                  parameter=prefix + "enable_thinking")
+            partial_text["enable_thinking"] = source["enable_thinking"]
+        if "reasoning_effort" in source:
+            effort = source["reasoning_effort"]
+            if not isinstance(effort, str) or effort not in efforts:
+                raise OpenAIError(400, f"`{prefix}reasoning_effort` accepts " + ", ".join(efforts) + ".",
+                                  code="invalid_value", parameter=prefix + "reasoning_effort")
+            if efforts[effort] is None:
+                if partial_text.get("enable_thinking") is True:
+                    raise OpenAIError(400, f"`{prefix}reasoning_effort` `none` contradicts `enable_thinking` true.",
+                                      code="invalid_value", parameter=prefix + "reasoning_effort")
+                partial_text["enable_thinking"] = False
             else:
-                parcial["reasoning_effort"] = esforcos[esforco]
-        for chave, valor in parcial.items():
-            if opcoes.get(chave, valor) != valor:
-                raise ErroOpenAI(400, f"`{prefixo}{chave}` differs from the value given in the body.",
-                                 codigo="invalid_value", parametro=prefixo + chave)
-            opcoes[chave] = valor
-    if opcoes.get("enable_thinking") is False and "reasoning_effort" in opcoes:
-        raise ErroOpenAI(400, "`reasoning_effort` does not apply when `enable_thinking` is false.",
-                         codigo="invalid_value", parametro="reasoning_effort")
-    return opcoes
+                partial_text["reasoning_effort"] = efforts[effort]
+        for key, value in partial_text.items():
+            if options.get(key, value) != value:
+                raise OpenAIError(400, f"`{prefix}{key}` differs from the value given in the body.",
+                                  code="invalid_value", parameter=prefix + key)
+            options[key] = value
+    if options.get("enable_thinking") is False and "reasoning_effort" in options:
+        raise OpenAIError(400, "`reasoning_effort` does not apply when `enable_thinking` is false.",
+                          code="invalid_value", parameter="reasoning_effort")
+    return options
 
 
-def _conferir_no_motor(motor: Motor, pedido: Pedido) -> None:
+def _check_in_engine(engine: Engine, request: Request) -> None:
     """Check the request in the engine before the response is opened.
 
-    @param motor Engine of the route.
-    @param pedido Complete request.
-    @throws ErroOpenAI 400 for a refusal or a malformed request; 503 `model_switch_in_progress` during a switch; 500 for
+    @param engine Engine of the route.
+    @param request Complete request.
+    @throws OpenAIError 400 for a refusal or a malformed request; 503 `model_switch_in_progress` during a switch; 500 for
             any other failure.
     """
     try:
-        motor.conferir_pedido(pedido)
-    except PedidoInvalido as recusa:
-        raise _erro_recusa(recusa.evento()) from recusa
-    except ErroTrocaModeloEmAndamento as troca:
-        raise _erro_bloqueio(str(troca), isinstance(troca, ErroServidorEncerrando)) from troca
-    except ValueError as erro:
-        raise ErroOpenAI(400, f"Invalid request: {erro}", codigo="invalid_value") from erro
-    except Exception as erro:
-        raise _erro_motor(f"Engine failure: {erro}") from erro
+        engine.check_request(request)
+    except InvalidRequest as refusal:
+        raise _refusal_error(refusal.event()) from refusal
+    except ModelSwitchInProgress as switch:
+        raise _blocked_error(str(switch), isinstance(switch, ServerStopping)) from switch
+    except ValueError as error:
+        raise OpenAIError(400, f"Invalid request: {error}", code="invalid_value") from error
+    except Exception as error:
+        raise _engine_error(f"Engine failure: {error}") from error
 
 
-def _erro_bloqueio(mensagem: str, encerrando: bool) -> ErroOpenAI:
+def _blocked_error(message: str, stopping: bool) -> OpenAIError:
     """Build the 503 of a generation blocked by a model switch or by the stop of the server.
 
-    @param mensagem English message.
-    @param encerrando True when the server is stopping.
+    @param message English message.
+    @param stopping True when the server is stopping.
     @return Error.
     """
-    return ErroOpenAI(503, mensagem, tipo="server_error",
-                      codigo="server_shutting_down" if encerrando else "model_switch_in_progress")
+    return OpenAIError(503, message, kind="server_error",
+                       code="server_shutting_down" if stopping else "model_switch_in_progress")
 
 
-class _Geracao:
+class _Generation:
     """Consumes the events of a generation and keeps what the answer needs."""
 
-    def __init__(self, contexto: dict, pedido: Pedido, fluxo: bool) -> None:
-        """Take the place of the generation in the queue. The engine is only called in `eventos`.
+    def __init__(self, context: dict, request: Request, stream: bool) -> None:
+        """Take the place of the generation in the queue. The engine is only called in `events`.
 
-        @param contexto Route context.
-        @param pedido Checked request.
-        @param fluxo True for a stream.
-        @throws ErroOpenAI 503 when it is blocked by a switch or by the stop of the server.
+        @param context Route context.
+        @param request Checked request.
+        @param stream True for a stream.
+        @throws OpenAIError 503 when it is blocked by a switch or by the stop of the server.
         """
         try:
-            self.origem = abrir_geracao(contexto["motor"], pedido,
-                                        None if fluxo else contexto.get("cliente_desconectou"))
-        except ErroTrocaModeloEmAndamento as erro:
-            raise _erro_bloqueio(str(erro), isinstance(erro, ErroServidorEncerrando)) from erro
-        self.tokens_prompt = 0
-        self.reaproveitados = 0
-        self.tokens_saida = 0
-        self.metricas: dict[str, Any] = {}
-        self.motivo: str | None = None
-        self._inicio = 0.0
-        self._primeiro_delta: float | None = None
-        self._fim = 0.0
+            self.origin = open_generation(context["engine"], request,
+                                          None if stream else context.get("client_disconnected"))
+        except ModelSwitchInProgress as error:
+            raise _blocked_error(str(error), isinstance(error, ServerStopping)) from error
+        self.prompt_tokens = 0
+        self.reused = 0
+        self.output_tokens = 0
+        self.metrics: dict[str, Any] = {}
+        self.reason: str | None = None
+        self._start = 0.0
+        self._first_delta: float | None = None
+        self._end = 0.0
 
-    def eventos(self) -> Iterator[dict]:
-        """Iterate over the `raciocinio`, `texto` and `chamada` events.
+    def events(self) -> Iterator[dict]:
+        """Iterate over the `thinking`, `text` and `tool_call` events.
 
-        @return Events in the order of the engine; at the end `motivo` holds the `finish_reason`.
-        @throws ErroOpenAI 400 for a refusal after the start, 503 for a model switch, 500 for any other failure or a
-                generation without `fim`.
+        @return Events in the order of the engine; at the end `reason` holds the `finish_reason`.
+        @throws OpenAIError 400 for a refusal after the start, 503 for a model switch, 500 for any other failure or a
+                generation without `end`.
         """
         try:
-            self._inicio = time.monotonic()
-            for evento in self.origem:
-                tipo = evento.get("tipo")
-                if tipo == "inicio":
-                    self.tokens_prompt = int(evento.get("tokens_prompt", 0))
-                    self.reaproveitados = int(evento.get("tokens_reaproveitados", 0))
-                elif tipo in ("raciocinio", "texto", "chamada"):
-                    if self._primeiro_delta is None:
-                        self._primeiro_delta = time.monotonic()
-                    yield evento
-                elif tipo == "fim":
-                    self._concluir(evento)
+            self._start = time.monotonic()
+            for event in self.origin:
+                kind = event.get("type")
+                if kind == "start":
+                    self.prompt_tokens = int(event.get("prompt_tokens", 0))
+                    self.reused = int(event.get("reused_tokens", 0))
+                elif kind in ("thinking", "text", "tool_call"):
+                    if self._first_delta is None:
+                        self._first_delta = time.monotonic()
+                    yield event
+                elif kind == "end":
+                    self._finish(event)
                     return
-                elif tipo == "erro":
-                    mensagem = evento.get("mensagem", "no message")
-                    if evento.get("pedido_invalido") is True:
-                        raise _erro_recusa(evento)
-                    if evento.get("troca_modelo") is True:
-                        raise _erro_bloqueio(mensagem, evento.get("encerrando") is True)
-                    raise _erro_motor(f"Engine error: {mensagem}")
-        except ErroOpenAI:
+                elif kind == "error":
+                    message = event.get("message", "no message")
+                    if event.get("invalid_request") is True:
+                        raise _refusal_error(event)
+                    if event.get("model_switch") is True:
+                        raise _blocked_error(message, event.get("closing") is True)
+                    raise _engine_error(f"Engine error: {message}")
+        except OpenAIError:
             raise
-        except Exception as erro:
-            raise _erro_motor(f"Engine failure: {erro}") from erro
+        except Exception as error:
+            raise _engine_error(f"Engine failure: {error}") from error
         finally:
-            self.origem.close()  # the slot is free before the end of the answer is written
-        raise _erro_motor("The engine ended the generation without the end event.")
+            self.origin.close()  # the slot is free before the end of the answer is written
+        raise _engine_error("The engine ended the generation without the end event.")
 
-    def _concluir(self, evento: dict) -> None:
-        """Keep the result of the `fim` event.
+    def _finish(self, event: dict) -> None:
+        """Keep the result of the `end` event.
 
-        @param evento `fim` event. `motor_real` adds the setup time to the metrics, and the real cache reuse replaces the
-               estimate of `inicio`.
-        @throws ErroOpenAI 500 for an unknown reason.
+        @param event `end` event. `real_engine` adds the setup time to the metrics, and the real cache reuse replaces the
+               estimate of `start`.
+        @throws OpenAIError 500 for an unknown reason.
         """
-        self._fim = time.monotonic()
-        motivo = evento.get("motivo")
-        if motivo not in _MOTIVO_FIM:
-            raise _erro_motor(f"The engine finished with an unknown reason `{motivo}`.")
-        self.motivo = _MOTIVO_FIM[motivo]
-        self.tokens_saida = int(evento.get("tokens_saida", 0))
-        self.tokens_prompt, self.reaproveitados = tokens_do_prompt(self.tokens_prompt, self.reaproveitados, evento)
-        self.metricas = dict(evento.get("metricas") or {})
-        detalhe = evento.get("motor_real") or {}
-        self.metricas.update({nome: detalhe[nome] for nome in ("preparo_ms", "ttft_com_preparo_ms") if nome in detalhe})
+        self._end = time.monotonic()
+        reason = event.get("reason")
+        if reason not in _END_REASON:
+            raise _engine_error(f"The engine finished with an unknown reason `{reason}`.")
+        self.reason = _END_REASON[reason]
+        self.output_tokens = int(event.get("output_tokens", 0))
+        self.prompt_tokens, self.reused = resolve_prompt_tokens(self.prompt_tokens, self.reused, event)
+        self.metrics = dict(event.get("metrics") or {})
+        detail = event.get("real_engine") or {}
+        self.metrics.update({name: detail[name] for name in ("setup_ms", "ttft_with_setup_ms") if name in detail})
 
-    def uso(self) -> dict:
+    def usage(self) -> dict:
         """Build the `usage` object.
 
         @return Prompt, output and total tokens, with the cached ones in `prompt_tokens_details`.
         """
-        return {"prompt_tokens": self.tokens_prompt, "completion_tokens": self.tokens_saida,
-                "total_tokens": self.tokens_prompt + self.tokens_saida,
-                "prompt_tokens_details": {"cached_tokens": self.reaproveitados}}
+        return {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.output_tokens,
+                "total_tokens": self.prompt_tokens + self.output_tokens,
+                "prompt_tokens_details": {"cached_tokens": self.reused}}
 
     def timings(self) -> dict:
         """Build the `timings` object, compatible with the one of llama.cpp.
@@ -689,316 +688,316 @@ class _Geracao:
         @llmdoc Uses the metrics of the engine, which leave out queue and setup; the clock of the server only fills what
                 the engine does not report.
         """
-        metricas = self.metricas
-        novos = max(0, self.tokens_prompt - self.reaproveitados)
-        ttft_ms = metricas.get("ttft_ms")
-        if ttft_ms is None and self._primeiro_delta is not None:
-            ttft_ms = (self._primeiro_delta - self._inicio) * 1000.0
+        metrics = self.metrics
+        new_items = max(0, self.prompt_tokens - self.reused)
+        ttft_ms = metrics.get("ttft_ms")
+        if ttft_ms is None and self._first_delta is not None:
+            ttft_ms = (self._first_delta - self._start) * 1000.0
         prompt_ms = ttft_ms if ttft_ms is not None else 0.0
-        prefill = metricas.get("prefill_tok_s")
-        if prefill is None and novos > 0 and prompt_ms > 0:
-            prefill = novos / (prompt_ms / 1000.0)
-        decode = metricas.get("decode_tok_s")
-        if decode and self.tokens_saida > 0:
-            saida_ms = self.tokens_saida / decode * 1000.0
+        prefill = metrics.get("prefill_tok_s")
+        if prefill is None and new_items > 0 and prompt_ms > 0:
+            prefill = new_items / (prompt_ms / 1000.0)
+        decode = metrics.get("decode_tok_s")
+        if decode and self.output_tokens > 0:
+            output_ms = self.output_tokens / decode * 1000.0
         else:
-            duracao_ms = metricas.get("duracao_ms")
-            if duracao_ms is None:
-                duracao_ms = (self._fim - self._inicio) * 1000.0
-            saida_ms = max(0.0, duracao_ms - prompt_ms)
-            if decode is None and self.tokens_saida > 0 and saida_ms > 0:
-                decode = self.tokens_saida / (saida_ms / 1000.0)
+            duration_ms = metrics.get("duration_ms")
+            if duration_ms is None:
+                duration_ms = (self._end - self._start) * 1000.0
+            output_ms = max(0.0, duration_ms - prompt_ms)
+            if decode is None and self.output_tokens > 0 and output_ms > 0:
+                decode = self.output_tokens / (output_ms / 1000.0)
         return {
-            "prompt_n": novos,
-            "cache_n": self.reaproveitados,
+            "prompt_n": new_items,
+            "cache_n": self.reused,
             "prompt_ms": round(prompt_ms, 2),
-            "predicted_n": self.tokens_saida,
-            "predicted_ms": round(saida_ms, 2),
+            "predicted_n": self.output_tokens,
+            "predicted_ms": round(output_ms, 2),
             "ttft_ms": round(ttft_ms, 2) if ttft_ms is not None else None,
             "prompt_per_second": round(prefill, 2) if prefill is not None else None,
             "predicted_per_second": round(decode, 2) if decode is not None else None,
         }
 
 
-def _argumentos_ou_erro(evento: dict) -> str:
-    """Serialize the arguments of a `chamada` event.
+def _arguments_or_error(event: dict) -> str:
+    """Serialize the arguments of a `tool_call` event.
 
-    @param evento `chamada` event.
+    @param event `tool_call` event.
     @return JSON string.
-    @throws ErroOpenAI 500 for a non-finite number, which is not valid JSON.
+    @throws OpenAIError 500 for a non-finite number, which is not valid JSON.
     """
     try:
-        return serializar_argumentos(evento["argumentos"])
-    except ValueError as erro:
-        raise _erro_motor(f"The arguments of the `{evento['nome']}` call are not valid JSON: {erro}") from erro
+        return serialize_arguments(event["arguments"])
+    except ValueError as error:
+        raise _engine_error(f"The arguments of the `{event['name']}` call are not valid JSON: {error}") from error
 
 
-def _chamada_openai(evento: dict) -> dict:
-    """Translate a `chamada` event into an item of `tool_calls`.
+def _openai_call(event: dict) -> dict:
+    """Translate a `tool_call` event into an item of `tool_calls`.
 
-    @param evento `chamada` event.
+    @param event `tool_call` event.
     @return `{"id", "type": "function", "function": {"name", "arguments"}}`.
-    @throws ErroOpenAI 500, as in `_argumentos_ou_erro`.
+    @throws OpenAIError 500, as in `_arguments_or_error`.
     """
-    return {"id": PREFIXO_ID_CHAMADA + evento["id"], "type": "function",
-            "function": {"name": evento["nome"], "arguments": _argumentos_ou_erro(evento)}}
+    return {"id": CALL_ID_PREFIX + event["id"], "type": "function",
+            "function": {"name": event["name"], "arguments": _arguments_or_error(event)}}
 
 
-def _juntar(eventos: list[dict], tipo: str) -> str:
+def _join(events: list[dict], kind: str) -> str:
     """Concatenate the deltas of one type.
 
-    @param eventos Events of a generation.
-    @param tipo `texto` or `raciocinio`.
+    @param events Events of a generation.
+    @param kind `text` or `thinking`.
     @return Concatenated text.
     """
-    return "".join(evento["delta"] for evento in eventos if evento["tipo"] == tipo)
+    return "".join(event["delta"] for event in events if event["type"] == kind)
 
 
-def _fluxo_chat(geracao: _Geracao, identificador: str, criado: int, incluir_uso: bool, modelo: str,
-                chave_extensao: str) -> Iterator[str]:
+def _chat_stream(generation: _Generation, identifier: str, created: int, include_usage: bool, model: str,
+                 extension_key: str) -> Iterator[str]:
     """Produce the SSE blocks of a chat stream.
 
-    @param geracao Prepared generation.
-    @param identificador Response id.
-    @param criado Creation time (Unix seconds).
-    @param incluir_uso True to end with a usage chunk and put `usage: null` in the others.
-    @param modelo Active model.
-    @param chave_extensao Key of the metrics extension.
+    @param generation Prepared generation.
+    @param identifier Response id.
+    @param created Creation time (Unix seconds).
+    @param include_usage True to end with a usage chunk and put `usage: null` in the others.
+    @param model Active model.
+    @param extension_key Key of the metrics extension.
     @return Role, `reasoning_content`, `content` and `tool_calls` deltas in order, finish reason, usage and `[DONE]`. An
             error becomes an error block and ends the stream without `[DONE]`.
     """
-    base = {"id": identificador, "object": "chat.completion.chunk", "created": criado, "model": modelo}
+    base = {"id": identifier, "object": "chat.completion.chunk", "created": created, "model": model}
 
-    def chunk(delta: dict, motivo: str | None = None) -> str:
+    def chunk(delta: dict, reason: str | None = None) -> str:
         """Build a chunk with a single choice.
 
         @param delta Value of `choices[0].delta`.
-        @param motivo `finish_reason`, or None before the end.
+        @param reason `finish_reason`, or None before the end.
         @return SSE block.
         """
-        corpo = {**base, "choices": [{"index": 0, "delta": delta, "logprobs": None, "finish_reason": motivo}]}
-        if incluir_uso:
-            corpo["usage"] = None
-        return _bloco_sse(corpo)
+        body = {**base, "choices": [{"index": 0, "delta": delta, "logprobs": None, "finish_reason": reason}]}
+        if include_usage:
+            body["usage"] = None
+        return _sse_block(body)
 
     yield chunk({"role": "assistant", "content": ""})
     try:
-        indice = 0
-        for evento in geracao.eventos():
-            if evento["tipo"] == "chamada":
-                chamada = _chamada_openai(evento)
-                argumentos = chamada["function"]["arguments"]
-                chamada["function"] = {**chamada["function"], "arguments": ""}
-                yield chunk({"tool_calls": [{"index": indice, **chamada}]})
-                yield chunk({"tool_calls": [{"index": indice, "function": {"arguments": argumentos}}]})
-                indice += 1
-            elif evento.get("delta"):
-                campo = "reasoning_content" if evento["tipo"] == "raciocinio" else "content"
-                yield chunk({campo: evento["delta"]})
-    except ErroOpenAI as erro:
-        yield _bloco_sse(erro.corpo())
+        index = 0
+        for event in generation.events():
+            if event["type"] == "tool_call":
+                call = _openai_call(event)
+                arguments = call["function"]["arguments"]
+                call["function"] = {**call["function"], "arguments": ""}
+                yield chunk({"tool_calls": [{"index": index, **call}]})
+                yield chunk({"tool_calls": [{"index": index, "function": {"arguments": arguments}}]})
+                index += 1
+            elif event.get("delta"):
+                field = "reasoning_content" if event["type"] == "thinking" else "content"
+                yield chunk({field: event["delta"]})
+    except OpenAIError as error:
+        yield _sse_block(error.body())
         return
-    yield chunk({}, geracao.motivo)
-    if incluir_uso:
-        fim = {**base, "choices": [], "usage": geracao.uso(), "timings": geracao.timings()}
-        if geracao.metricas:
-            fim[chave_extensao] = chaves_em_ingles({"metricas": geracao.metricas})
-        yield _bloco_sse(fim)
-    yield _bloco_sse("[DONE]")
+    yield chunk({}, generation.reason)
+    if include_usage:
+        end = {**base, "choices": [], "usage": generation.usage(), "timings": generation.timings()}
+        if generation.metrics:
+            end[extension_key] = {"metrics": generation.metrics}
+        yield _sse_block(end)
+    yield _sse_block("[DONE]")
 
 
-def chat_completions(contexto: dict) -> dict:
+def chat_completions(context: dict) -> dict:
     """Answer `POST /v1/chat/completions`.
 
-    @param contexto Route context.
+    @param context Route context.
     @return JSON or SSE response.
     @llmdoc Everything is validated before the response is opened, so an invalid request is a JSON 400 even with
             `stream: true`.
     """
-    motor = contexto["motor"]
+    engine = context["engine"]
     try:
-        corpo, modelo = _ler_corpo(contexto)
-        sistema, mensagens = _traduzir_mensagens(corpo.get("messages"), LeitorMidia(motor))
-        variaveis = _opcoes_raciocinio(corpo, motor.capacidades.esforcos_raciocinio)
-        ferramentas = _traduzir_ferramentas(corpo)
-        if "escolha_ferramenta" in ferramentas and (variaveis.get("enable_thinking") is True
-                                                    or "reasoning_effort" in variaveis):
-            raise ErroOpenAI(400, "A forced `tool_choice` (`required` or a named function) turns thinking off; "
-                             "do not combine it with `enable_thinking: true` or with an effort that turns thinking "
-                             "on: use `reasoning_effort: \"none\"` or omit the field.",
-                             codigo="invalid_value", parametro="tool_choice")
-        identificador = f"chatcmpl-{uuid.uuid4().hex}"
-        pedido = {"id": identificador, "modelo": modelo, "sistema": sistema, "mensagens": mensagens, **ferramentas}
-        if variaveis:
-            pedido["variaveis_template"] = variaveis
-        pedido.update(_ler_parametros(corpo, motor, raciocinio_ativo(pedido, motor.capacidades)))
-        fluxo, incluir_uso = _ler_fluxo(corpo)
-        _conferir_no_motor(motor, pedido)
-        geracao = _Geracao(contexto, pedido, fluxo)
-    except ErroOpenAI as erro:
-        return _resposta_erro(erro)
+        body, model = _read_body(context)
+        system, messages = _translate_messages(body.get("messages"), MediaReader(engine))
+        variables = _thinking_options(body, engine.capabilities.thinking_efforts)
+        tools = _translate_tools(body)
+        if "tool_choice" in tools and (variables.get("enable_thinking") is True
+                                       or "reasoning_effort" in variables):
+            raise OpenAIError(400, "A forced `tool_choice` (`required` or a named function) turns thinking off; "
+                              "do not combine it with `enable_thinking: true` or with an effort that turns thinking "
+                              "on: use `reasoning_effort: \"none\"` or omit the field.",
+                              code="invalid_value", parameter="tool_choice")
+        identifier = f"chatcmpl-{uuid.uuid4().hex}"
+        request = {"id": identifier, "model": model, "system": system, "messages": messages, **tools}
+        if variables:
+            request["template_variables"] = variables
+        request.update(_read_parameters(body, engine, thinking_active(request, engine.capabilities)))
+        stream, include_usage = _read_stream(body)
+        _check_in_engine(engine, request)
+        generation = _Generation(context, request, stream)
+    except OpenAIError as error:
+        return _error_response(error)
 
-    criado = int(time.time())
-    if fluxo:
-        return {"status": 200, "cabecalhos": {}, "sse": FluxoGeracao(
-            _fluxo_chat(geracao, identificador, criado, incluir_uso, modelo, contexto["marca"].chave_extensao),
-            geracao.origem)}
+    created = int(time.time())
+    if stream:
+        return {"status": 200, "headers": {}, "sse": GenerationStream(
+            _chat_stream(generation, identifier, created, include_usage, model, context["brand"].extension_key),
+            generation.origin)}
     try:
-        eventos = list(geracao.eventos())
-        chamadas = [_chamada_openai(evento) for evento in eventos if evento["tipo"] == "chamada"]
-    except ErroOpenAI as erro:
-        return _resposta_erro(erro)
-    texto = _juntar(eventos, "texto")
-    mensagem = {"role": "assistant", "content": None if chamadas and not texto else texto, "refusal": None}
-    raciocinio = _juntar(eventos, "raciocinio")
-    if raciocinio:
-        mensagem["reasoning_content"] = raciocinio
-    if chamadas:
-        mensagem["tool_calls"] = chamadas
-    return {"status": 200, "cabecalhos": {}, "json": {
-        "id": identificador, "object": "chat.completion", "created": criado, "model": modelo,
-        "choices": [{"index": 0, "message": mensagem, "logprobs": None, "finish_reason": geracao.motivo}],
-        "usage": geracao.uso(), "timings": geracao.timings()}}
+        events = list(generation.events())
+        calls = [_openai_call(event) for event in events if event["type"] == "tool_call"]
+    except OpenAIError as error:
+        return _error_response(error)
+    text = _join(events, "text")
+    message = {"role": "assistant", "content": None if calls and not text else text, "refusal": None}
+    thinking = _join(events, "thinking")
+    if thinking:
+        message["reasoning_content"] = thinking
+    if calls:
+        message["tool_calls"] = calls
+    return {"status": 200, "headers": {}, "json": {
+        "id": identifier, "object": "chat.completion", "created": created, "model": model,
+        "choices": [{"index": 0, "message": message, "logprobs": None, "finish_reason": generation.reason}],
+        "usage": generation.usage(), "timings": generation.timings()}}
 
 
-def _prompt_legado(corpo: dict) -> str:
+def _legacy_prompt(body: dict) -> str:
     """Read the `prompt` of the legacy completions.
 
-    @param corpo Request body.
+    @param body Request body.
     @return Text; a list with a single string is accepted.
-    @throws ErroOpenAI 400 for tokens, several prompts or an unsupported option.
+    @throws OpenAIError 400 for tokens, several prompts or an unsupported option.
     """
-    prompt = corpo.get("prompt")
+    prompt = body.get("prompt")
     if isinstance(prompt, list) and len(prompt) == 1:
         prompt = prompt[0]
     if not isinstance(prompt, str):
-        raise ErroOpenAI(400, "`prompt` must be a string (or a list with a single string); tokens are not accepted.",
-                         codigo="invalid_value", parametro="prompt")
-    if corpo.get("echo"):
-        raise ErroOpenAI(400, "`echo` is not supported.", codigo="unsupported_value", parametro="echo")
-    if corpo.get("suffix"):
-        raise ErroOpenAI(400, "`suffix` is not supported.", codigo="unsupported_value", parametro="suffix")
-    if corpo.get("logprobs") is not None:
-        raise ErroOpenAI(400, "`logprobs` is not supported.", codigo="unsupported_value", parametro="logprobs")
-    if corpo.get("best_of") not in (None, 1):
-        raise ErroOpenAI(400, "`best_of` must be 1.", codigo="unsupported_value", parametro="best_of")
+        raise OpenAIError(400, "`prompt` must be a string (or a list with a single string); tokens are not accepted.",
+                          code="invalid_value", parameter="prompt")
+    if body.get("echo"):
+        raise OpenAIError(400, "`echo` is not supported.", code="unsupported_value", parameter="echo")
+    if body.get("suffix"):
+        raise OpenAIError(400, "`suffix` is not supported.", code="unsupported_value", parameter="suffix")
+    if body.get("logprobs") is not None:
+        raise OpenAIError(400, "`logprobs` is not supported.", code="unsupported_value", parameter="logprobs")
+    if body.get("best_of") not in (None, 1):
+        raise OpenAIError(400, "`best_of` must be 1.", code="unsupported_value", parameter="best_of")
     return prompt
 
 
-def _fluxo_legado(geracao: _Geracao, identificador: str, criado: int, incluir_uso: bool, modelo: str) -> Iterator[str]:
+def _legacy_stream(generation: _Generation, identifier: str, created: int, include_usage: bool, model: str) -> Iterator[str]:
     """Produce the SSE blocks of a legacy completions stream.
 
-    @param geracao Prepared generation.
-    @param identificador Response id.
-    @param criado Creation time (Unix seconds).
-    @param incluir_uso True to end with a usage chunk.
-    @param modelo Active model.
+    @param generation Prepared generation.
+    @param identifier Response id.
+    @param created Creation time (Unix seconds).
+    @param include_usage True to end with a usage chunk.
+    @param model Active model.
     @return `text_completion` chunks and `[DONE]`; errors as in the chat stream. A thinking chunk has an empty `text`.
     """
-    base = {"id": identificador, "object": "text_completion", "created": criado, "model": modelo}
+    base = {"id": identifier, "object": "text_completion", "created": created, "model": model}
 
-    def chunk(texto: str, motivo: str | None = None, raciocinio: str = "") -> str:
+    def chunk(text: str, reason: str | None = None, thinking: str = "") -> str:
         """Build a chunk with a single choice.
 
-        @param texto Text.
-        @param motivo `finish_reason`, or None before the end.
-        @param raciocinio Thinking text; empty adds no field.
+        @param text Text.
+        @param reason `finish_reason`, or None before the end.
+        @param thinking Thinking text; empty adds no field.
         @return SSE block.
         """
-        escolha = {"index": 0, "text": texto, "logprobs": None, "finish_reason": motivo}
-        if raciocinio:
-            escolha["reasoning_content"] = raciocinio
-        return _bloco_sse({**base, "choices": [escolha]})
+        choice = {"index": 0, "text": text, "logprobs": None, "finish_reason": reason}
+        if thinking:
+            choice["reasoning_content"] = thinking
+        return _sse_block({**base, "choices": [choice]})
 
     try:
-        for evento in geracao.eventos():
-            if evento.get("delta"):
-                yield (chunk("", raciocinio=evento["delta"]) if evento["tipo"] == "raciocinio"
-                       else chunk(evento["delta"]))
-    except ErroOpenAI as erro:
-        yield _bloco_sse(erro.corpo())
+        for event in generation.events():
+            if event.get("delta"):
+                yield (chunk("", thinking=event["delta"]) if event["type"] == "thinking"
+                       else chunk(event["delta"]))
+    except OpenAIError as error:
+        yield _sse_block(error.body())
         return
-    yield chunk("", geracao.motivo)
-    if incluir_uso:
-        yield _bloco_sse({**base, "choices": [], "usage": geracao.uso(), "timings": geracao.timings()})
-    yield _bloco_sse("[DONE]")
+    yield chunk("", generation.reason)
+    if include_usage:
+        yield _sse_block({**base, "choices": [], "usage": generation.usage(), "timings": generation.timings()})
+    yield _sse_block("[DONE]")
 
 
-def completions(contexto: dict) -> dict:
+def completions(context: dict) -> dict:
     """Answer `POST /v1/completions`.
 
-    @param contexto Route context.
+    @param context Route context.
     @return JSON or SSE response.
     @llmdoc The prompt goes to the engine as a single `user` message, with the default thinking of the engine.
     """
-    motor = contexto["motor"]
+    engine = context["engine"]
     try:
-        corpo, modelo = _ler_corpo(contexto)
-        identificador = f"cmpl-{uuid.uuid4().hex}"
-        pedido = {"id": identificador, "modelo": modelo, "sistema": "",
-                  "mensagens": [{"papel": "user", "conteudo": _prompt_legado(corpo)}]}
-        pedido.update(_ler_parametros(corpo, motor, raciocinio_ativo(pedido, motor.capacidades)))
-        fluxo, incluir_uso = _ler_fluxo(corpo)
-        _conferir_no_motor(motor, pedido)
-        geracao = _Geracao(contexto, pedido, fluxo)
-    except ErroOpenAI as erro:
-        return _resposta_erro(erro)
+        body, model = _read_body(context)
+        identifier = f"cmpl-{uuid.uuid4().hex}"
+        request = {"id": identifier, "model": model, "system": "",
+                   "messages": [{"role": "user", "content": _legacy_prompt(body)}]}
+        request.update(_read_parameters(body, engine, thinking_active(request, engine.capabilities)))
+        stream, include_usage = _read_stream(body)
+        _check_in_engine(engine, request)
+        generation = _Generation(context, request, stream)
+    except OpenAIError as error:
+        return _error_response(error)
 
-    criado = int(time.time())
-    if fluxo:
-        return {"status": 200, "cabecalhos": {}, "sse": FluxoGeracao(
-            _fluxo_legado(geracao, identificador, criado, incluir_uso, modelo), geracao.origem)}
+    created = int(time.time())
+    if stream:
+        return {"status": 200, "headers": {}, "sse": GenerationStream(
+            _legacy_stream(generation, identifier, created, include_usage, model), generation.origin)}
     try:
-        eventos = list(geracao.eventos())
-    except ErroOpenAI as erro:
-        return _resposta_erro(erro)
-    escolha = {"index": 0, "text": _juntar(eventos, "texto"), "logprobs": None, "finish_reason": geracao.motivo}
-    raciocinio = _juntar(eventos, "raciocinio")
-    if raciocinio:
-        escolha["reasoning_content"] = raciocinio
-    return {"status": 200, "cabecalhos": {}, "json": {
-        "id": identificador, "object": "text_completion", "created": criado, "model": modelo, "choices": [escolha],
-        "usage": geracao.uso(), "timings": geracao.timings()}}
+        events = list(generation.events())
+    except OpenAIError as error:
+        return _error_response(error)
+    choice = {"index": 0, "text": _join(events, "text"), "logprobs": None, "finish_reason": generation.reason}
+    thinking = _join(events, "thinking")
+    if thinking:
+        choice["reasoning_content"] = thinking
+    return {"status": 200, "headers": {}, "json": {
+        "id": identifier, "object": "text_completion", "created": created, "model": model, "choices": [choice],
+        "usage": generation.usage(), "timings": generation.timings()}}
 
 
-def modelos(contexto: dict) -> dict:
+def models(context: dict) -> dict:
     """Answer `GET /v1/models`.
 
-    @param contexto Route context.
-    @return Models of the switch controller, with the keys and values in English.
-    @throws Exception A failure of `estado()`, which the core answers with 500: listing a model as active without knowing
+    @param context Route context.
+    @return Models of the switch controller.
+    @throws Exception A failure of `state()`, which the core answers with 500: listing a model as active without knowing
             the engine would be a lie.
     """
-    itens = contexto["troca"].modelos_openai(contexto["motor"].estado())
-    return {"status": 200, "cabecalhos": {}, "json": {
-        "object": "list", "data": chaves_em_ingles(valores_em_ingles(itens, CAMINHOS_MODELOS_OPENAI))}}
+    items = context["switch"].openai_models(context["engine"].state())
+    return {"status": 200, "headers": {}, "json": {
+        "object": "list", "data": items}}
 
 
-def saude(contexto: dict) -> dict:
+def health(context: dict) -> dict:
     """Answer `GET /health`.
 
-    @param contexto Route context.
-    @return 200 with `status`, `engine` (state in English) and `queue`; 503 when the engine is in error or cannot tell its
+    @param context Route context.
+    @return 200 with `status`, `engine` (state) and `queue`; 503 when the engine is in error or cannot tell its
             state.
     """
     try:
-        estado = contexto["motor"].estado()
-    except Exception as erro:
-        return _resposta_erro(ErroOpenAI(503, f"Engine unavailable: {erro}", tipo="server_error",
-                                         codigo="engine_unavailable"))
-    if estado["estado"] == "erro":
-        return _resposta_erro(ErroOpenAI(503, "The engine is in an error state.", tipo="server_error",
-                                         codigo="engine_unavailable"))
-    return {"status": 200, "cabecalhos": {}, "json": {
-        "status": "ok", "engine": valor_publico_en("estado_motor", estado["estado"]), "queue": estado.get("fila")}}
+        state = context["engine"].state()
+    except Exception as error:
+        return _error_response(OpenAIError(503, f"Engine unavailable: {error}", kind="server_error",
+                                           code="engine_unavailable"))
+    if state["state"] == "error":
+        return _error_response(OpenAIError(503, "The engine is in an error state.", kind="server_error",
+                                           code="engine_unavailable"))
+    return {"status": 200, "headers": {}, "json": {
+        "status": "ok", "engine": state["state"], "queue": state.get("queue")}}
 
 
-def registrar_rotas(rotas: Any) -> None:
+def register_routes(routes: Any) -> None:
     """Register the routes of the OpenAI API.
 
-    @param rotas Router with `registrar(metodo, caminho, funcao)`.
+    @param routes Router with `register(method, path, function)`.
     """
-    rotas.registrar("POST", "/v1/chat/completions", chat_completions)
-    rotas.registrar("POST", "/v1/completions", completions)
-    rotas.registrar("GET", "/v1/models", modelos)
-    rotas.registrar("GET", "/health", saude)
+    routes.register("POST", "/v1/chat/completions", chat_completions)
+    routes.register("POST", "/v1/completions", completions)
+    routes.register("GET", "/v1/models", models)
+    routes.register("GET", "/health", health)

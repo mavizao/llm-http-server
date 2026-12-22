@@ -1,11 +1,11 @@
 """Translators between the public HTTP APIs and the engine contract.
 
 Responsibilities:
-- Host one module per API (`openai`, `anthropic`), each with `registrar_rotas(rotas)`, and the media reader they share
+- Host one module per API (`openai`, `anthropic`), each with `register_routes(routes)`, and the media reader they share
   (`media`).
 - Validate the sampling parameters both APIs accept and fill the omitted ones with the defaults of the engine
-  (`ler_amostragem`).
-- Open a generation, taking its place in the queue before the response starts (`abrir_geracao`).
+  (`read_sampling`).
+- Open a generation, taking its place in the queue before the response starts (`open_generation`).
 
 @package llm_http_server.translators
 @llmdoc A shared reader raises an error without the format of any API; each translator writes it in its own.
@@ -16,121 +16,121 @@ from __future__ import annotations
 import math
 from typing import Any, Callable, Iterator
 
-from ..contract import Evento, Motor, Pedido
+from ..contract import Event, Engine, Request
 
 TOP_K_MAX = 0xFFFFFFFF
-CAMPOS_COM_PADRAO = {"temperature": "temperatura", "top_p": "top_p", "top_k": "top_k",
-                     "presence_penalty": "presence_penalty"}
+FIELDS_WITH_DEFAULT = {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k",
+                       "presence_penalty": "presence_penalty"}
 """Body fields the engine may fill when omitted, mapped to the request field."""
 
 
-def abrir_geracao(motor: Motor, pedido: Pedido, desistiu: Callable[[], bool] | None = None) -> Iterator[Evento]:
+def open_generation(engine: Engine, request: Request, gave_up: Callable[[], bool] | None = None) -> Iterator[Event]:
     """Open a generation.
 
-    @param motor Engine of the route: the queue, or an engine used directly.
-    @param pedido Checked request.
-    @param desistiu Says whether the client has left, asked while the request waits. None for a stream, whose writes
+    @param engine Engine of the route: the queue, or an engine used directly.
+    @param request Checked request.
+    @param gave_up Says whether the client has left, asked while the request waits. None for a stream, whose writes
            already tell.
     @return Events. The caller must close them, even without reading any.
-    @throws ErroTrocaModeloEmAndamento The queue is reserved for a switch, or the server is stopping.
+    @throws ModelSwitchInProgress The queue is reserved for a switch, or the server is stopping.
     """
-    admitir = getattr(motor, "admitir", None)
-    return motor.gerar(pedido) if admitir is None else admitir(pedido, desistiu)
+    admit = getattr(engine, "admit", None)
+    return engine.generate(request) if admit is None else admit(request, gave_up)
 
 
-class ParametroInvalido(Exception):
+class InvalidParameter(Exception):
     """A sampling parameter of the body is out of the accepted type or range.
 
-    @llmdoc `regra` completes the sentence that starts with the name of the parameter ("must be ...").
+    @llmdoc `rule` completes the sentence that starts with the name of the parameter ("must be ...").
     """
 
-    def __init__(self, parametro: str, regra: str, erro_de_tipo: bool = False) -> None:
+    def __init__(self, parameter: str, rule: str, type_error: bool = False) -> None:
         """Store the parameter and the rule.
 
-        @param parametro Name in the body.
-        @param regra Rule it breaks, in English.
-        @param erro_de_tipo True when the type is wrong, False when the value is.
+        @param parameter Name in the body.
+        @param rule Rule it breaks, in English.
+        @param type_error True when the type is wrong, False when the value is.
         """
-        super().__init__(f"{parametro} {regra}")
-        self.parametro = parametro
-        self.regra = regra
-        self.erro_de_tipo = erro_de_tipo
+        super().__init__(f"{parameter} {rule}")
+        self.parameter = parameter
+        self.rule = rule
+        self.type_error = type_error
 
 
-class ErroPadroesMotor(Exception):
+class EngineDefaultsError(Exception):
     """The engine has an invalid sampling configuration. It is a server error, not a client one."""
 
 
-def _numero(corpo: dict, nome: str, minimo: float, maximo: float) -> float | None:
+def _number(body: dict, name: str, minimum: float, maximum: float) -> float | None:
     """Read an optional finite number.
 
-    @param corpo Request body.
-    @param nome Parameter.
-    @param minimo Lowest accepted value.
-    @param maximo Highest accepted value.
+    @param body Request body.
+    @param name Parameter.
+    @param minimum Lowest accepted value.
+    @param maximum Highest accepted value.
     @return Value, or None when absent or null. A negative zero becomes zero.
-    @throws ParametroInvalido Not a finite number in the range. A huge integer that overflows a float is also refused.
+    @throws InvalidParameter Not a finite number in the range. A huge integer that overflows a float is also refused.
     """
-    valor = corpo.get(nome)
-    if valor is None:
+    value = body.get(name)
+    if value is None:
         return None
-    if isinstance(valor, (int, float)) and not isinstance(valor, bool):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         try:
-            numero = float(valor)
+            number = float(value)
         except OverflowError:
-            numero = math.inf
-        if math.isfinite(numero) and minimo <= numero <= maximo:
-            return numero + 0.0
-    raise ParametroInvalido(nome, f"must be a number between {minimo:g} and {maximo:g}")
+            number = math.inf
+        if math.isfinite(number) and minimum <= number <= maximum:
+            return number + 0.0
+    raise InvalidParameter(name, f"must be a number between {minimum:g} and {maximum:g}")
 
 
-def _inteiro(valor: Any) -> bool:
+def _integer(value: Any) -> bool:
     """Say whether a JSON value is an integer.
 
-    @param valor Value of the body.
+    @param value Value of the body.
     @return True for int, False for bool and everything else.
     """
-    return isinstance(valor, int) and not isinstance(valor, bool)
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
-def ler_amostragem(corpo: dict, motor: Motor, raciocinio: bool, temperatura_max: float) -> dict[str, Any]:
+def read_sampling(body: dict, engine: Engine, thinking: bool, max_temperature: float) -> dict[str, Any]:
     """Validate the sampling parameters of a body and build the fields of the request.
 
-    @param corpo Request body.
-    @param motor Engine, which gives the defaults and declares the parameters it supports.
-    @param raciocinio True when the request starts with thinking on.
-    @param temperatura_max Highest temperature of the API.
+    @param body Request body.
+    @param engine Engine, which gives the defaults and declares the parameters it supports.
+    @param thinking True when the request starts with thinking on.
+    @param max_temperature Highest temperature of the API.
     @return Fields to add to the request. A field given neither by the client nor by the engine stays out, and so does a
-            parameter outside `capacidades.parametros` (`temperatura` is always supported).
-    @throws ParametroInvalido Invalid value, even for a parameter the engine does not support.
-    @throws ErroPadroesMotor The engine cannot give its defaults.
+            parameter outside `capabilities.parameters` (`temperature` is always supported).
+    @throws InvalidParameter Invalid value, even for a parameter the engine does not support.
+    @throws EngineDefaultsError The engine cannot give its defaults.
     """
-    campos: dict[str, Any] = {
-        "temperatura": _numero(corpo, "temperature", 0, temperatura_max),
-        "top_p": _numero(corpo, "top_p", 0, 1),
-        "top_k": corpo.get("top_k"),
-        "seed": corpo.get("seed"),
-        "presence_penalty": _numero(corpo, "presence_penalty", -2, 2),
-        "thinking_budget": corpo.get("thinking_budget"),
-        "anti_loop": corpo.get("anti_loop"),
+    fields: dict[str, Any] = {
+        "temperature": _number(body, "temperature", 0, max_temperature),
+        "top_p": _number(body, "top_p", 0, 1),
+        "top_k": body.get("top_k"),
+        "seed": body.get("seed"),
+        "presence_penalty": _number(body, "presence_penalty", -2, 2),
+        "thinking_budget": body.get("thinking_budget"),
+        "anti_loop": body.get("anti_loop"),
     }
-    if campos["top_k"] is not None and not (_inteiro(campos["top_k"]) and 0 <= campos["top_k"] <= TOP_K_MAX):
-        raise ParametroInvalido("top_k", f"must be an integer between 0 and {TOP_K_MAX}")
-    if campos["seed"] is not None and not _inteiro(campos["seed"]):
-        raise ParametroInvalido("seed", "must be an integer", erro_de_tipo=True)
-    if campos["thinking_budget"] is not None and not (_inteiro(campos["thinking_budget"])
-                                                      and campos["thinking_budget"] > 0):
-        raise ParametroInvalido("thinking_budget", "must be an integer greater than zero")
-    if campos["anti_loop"] is not None and not isinstance(campos["anti_loop"], bool):
-        raise ParametroInvalido("anti_loop", "must be a boolean", erro_de_tipo=True)
+    if fields["top_k"] is not None and not (_integer(fields["top_k"]) and 0 <= fields["top_k"] <= TOP_K_MAX):
+        raise InvalidParameter("top_k", f"must be an integer between 0 and {TOP_K_MAX}")
+    if fields["seed"] is not None and not _integer(fields["seed"]):
+        raise InvalidParameter("seed", "must be an integer", type_error=True)
+    if fields["thinking_budget"] is not None and not (_integer(fields["thinking_budget"])
+                                                      and fields["thinking_budget"] > 0):
+        raise InvalidParameter("thinking_budget", "must be an integer greater than zero")
+    if fields["anti_loop"] is not None and not isinstance(fields["anti_loop"], bool):
+        raise InvalidParameter("anti_loop", "must be a boolean", type_error=True)
 
-    if any(corpo.get(nome) is None for nome in CAMPOS_COM_PADRAO):
+    if any(body.get(name) is None for name in FIELDS_WITH_DEFAULT):
         try:
-            padroes = motor.padroes_amostragem(raciocinio)
-        except ValueError as erro:
-            raise ErroPadroesMotor(str(erro)) from erro
-        for campo in CAMPOS_COM_PADRAO.values():
-            if campos[campo] is None:
-                campos[campo] = padroes.get(campo)
-    aceitos = motor.capacidades.parametros | {"temperatura"}
-    return {campo: valor for campo, valor in campos.items() if valor is not None and campo in aceitos}
+            defaults = engine.sampling_defaults(thinking)
+        except ValueError as error:
+            raise EngineDefaultsError(str(error)) from error
+        for field in FIELDS_WITH_DEFAULT.values():
+            if fields[field] is None:
+                fields[field] = defaults.get(field)
+    accepted = engine.capabilities.parameters | {"temperature"}
+    return {field: value for field, value in fields.items() if value is not None and field in accepted}

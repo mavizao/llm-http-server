@@ -2,7 +2,7 @@
 
 Responsibilities:
 - Check the `/proc` reader and the AMD sysfs reader on fake directory trees, including the absence of the files.
-- Check the collector with fake readers: precedence, a reader that fails, invalid values and `fontes()`.
+- Check the collector with fake readers: precedence, a reader that fails, invalid values and `sources()`.
 - Check the real polling thread.
 
 @package tests.test_collector
@@ -16,94 +16,94 @@ from pathlib import Path
 
 import pytest
 
-from llm_http_server.metrics.collector import METRICAS_SISTEMA, ColetorSistema
-from llm_http_server.metrics.linux_readers import LeitorHostLinux, LeitorSysfsAmd
+from llm_http_server.metrics.collector import SYSTEM_METRICS, SystemCollector
+from llm_http_server.metrics.linux_readers import LinuxHostReader, AmdSysfsReader
 
 GIB = 2**30
 
 
-class RegistroFalso:
+class FakeRegistry:
     """Minimal registry that keeps every publication in a list."""
 
     def __init__(self) -> None:
         """Start empty."""
-        self.publicados: list[tuple[str, float, float | None]] = []
+        self.published: list[tuple[str, float, float | None]] = []
 
-    def publicar(self, nome: str, valor: float, instante: float | None = None) -> None:
+    def publish(self, name: str, value: float, instant: float | None = None) -> None:
         """Keep the publication.
 
-        @param nome Metric.
-        @param valor Value.
-        @param instante Unix time.
+        @param name Metric.
+        @param value Value.
+        @param instant Unix time.
         """
-        self.publicados.append((nome, valor, instante))
+        self.published.append((name, value, instant))
 
 
-class LeitorFalso:
+class FakeReader:
     """Reader with fixed values that can fail on demand."""
 
-    def __init__(self, nome: str, valores: dict, erro: Exception | None = None,
-                 erro_partida: Exception | None = None) -> None:
+    def __init__(self, name: str, values: dict, error: Exception | None = None,
+                 start_error: Exception | None = None) -> None:
         """Configure the reader.
 
-        @param nome Text of `fonte`.
-        @param valores Metrics it covers and returns.
-        @param erro Exception raised by `amostrar`, or None.
-        @param erro_partida Exception raised by `iniciar`, or None.
+        @param name Text of `source`.
+        @param values Metrics it covers and returns.
+        @param error Exception raised by `sample`, or None.
+        @param start_error Exception raised by `start`, or None.
         """
-        self.nome, self.valores, self.erro, self.erro_partida = nome, valores, erro, erro_partida
-        self.leituras = 0
-        self.parado = False
+        self.name, self.values, self.error, self.start_error = name, values, error, start_error
+        self.readings = 0
+        self.stopped = False
 
-    def iniciar(self) -> None:
+    def start(self) -> None:
         """Raise the configured start error, if any."""
-        if self.erro_partida:
-            raise self.erro_partida
+        if self.start_error:
+            raise self.start_error
 
-    def amostrar(self) -> dict:
+    def sample(self) -> dict:
         """Return the fixed values, or raise the configured error."""
-        self.leituras += 1
-        if self.erro:
-            raise self.erro
-        return self.valores
+        self.readings += 1
+        if self.error:
+            raise self.error
+        return self.values
 
-    def fontes(self) -> dict:
+    def sources(self) -> dict:
         """Describe the metrics it covers, without a reason of its own."""
-        return {nome: {"fonte": self.nome, "disponivel": True, "motivo": ""} for nome in self.valores}
+        return {name: {"source": self.name, "available": True, "reason": ""} for name in self.values}
 
-    def parar(self) -> None:
+    def stop(self) -> None:
         """Record the call."""
-        self.parado = True
+        self.stopped = True
 
 
-def _arvore(raiz: Path, arquivos: dict[str, str]) -> None:
+def _tree(root: Path, files: dict[str, str]) -> None:
     """Write a tree of small files.
 
-    @param raiz Root directory.
-    @param arquivos Relative path to content.
+    @param root Root directory.
+    @param files Relative path to content.
     """
-    for caminho, conteudo in arquivos.items():
-        destino = raiz / caminho
-        destino.parent.mkdir(parents=True, exist_ok=True)
-        destino.write_text(conteudo, encoding="ascii")
+    for path, content in files.items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="ascii")
 
 
 def test_host_reader(tmp_path) -> None:
     """CPU from the change of `/proc/stat`, without the guest fields; memory tolerates a line without a value."""
-    _arvore(tmp_path, {"stat": "cpu 100 0 0 900 0 0 0 0 50 0\n",
-                       "meminfo": "MemTotal: 8388608 kB\nBroken:\nMemAvailable: 2097152 kB\n"})
-    leitor = LeitorHostLinux(tmp_path)
-    leitor.iniciar()
-    assert leitor.amostrar() == {"ram_total_gb": 8.0, "ram_usada_gb": 6.0}
-    assert leitor.fontes()["cpu_pct"]["motivo"] == "CPU usage needs two samples"
-    _arvore(tmp_path, {"stat": "cpu 175 0 0 925 0 0 0 0 125 0\n"})
-    assert leitor.amostrar()["cpu_pct"] == pytest.approx(75.0)
-    assert all(info["disponivel"] and not info["motivo"] for info in leitor.fontes().values())
+    _tree(tmp_path, {"stat": "cpu 100 0 0 900 0 0 0 0 50 0\n",
+                     "meminfo": "MemTotal: 8388608 kB\nBroken:\nMemAvailable: 2097152 kB\n"})
+    reader = LinuxHostReader(tmp_path)
+    reader.start()
+    assert reader.sample() == {"ram_total_gb": 8.0, "ram_used_gb": 6.0}
+    assert reader.sources()["cpu_pct"]["reason"] == "CPU usage needs two samples"
+    _tree(tmp_path, {"stat": "cpu 175 0 0 925 0 0 0 0 125 0\n"})
+    assert reader.sample()["cpu_pct"] == pytest.approx(75.0)
+    assert all(info["available"] and not info["reason"] for info in reader.sources().values())
 
 
 def test_sysfs_reader_picks_the_gpu_by_index(tmp_path) -> None:
     """Only AMD cards count, ordered by card number; every metric comes from the chosen one."""
-    _arvore(tmp_path, {
+    _tree(tmp_path, {
         "card0/device/vendor": "0x8086\n",
         "card0-DP-1/device/vendor": "0x1002\n",
         "card10/device/vendor": "0x1002\n",
@@ -119,76 +119,76 @@ def test_sysfs_reader_picks_the_gpu_by_index(tmp_path) -> None:
         "card2/device/hwmon/hwmon1/temp2_input": "40000\n",
         "card2/device/hwmon/hwmon1/power1_input": "20000000\n",
     })
-    segunda = LeitorSysfsAmd(indice_gpu=1, raiz_drm=tmp_path)
-    assert segunda.amostrar() == {
-        "gpu_uso_pct": 42.0, "gpu_mem_dedicada_gb": 3.0, "gpu_mem_compartilhada_gb": 2.0, "gpu_mem_total_gb": 16.0,
-        "gpu_temp_c": 51.0, "potencia_w": 95.0, "gpu_sclk_mhz": 2100.0}
-    assert all(info["disponivel"] for info in segunda.fontes().values())
-    primeira = LeitorSysfsAmd(raiz_drm=tmp_path)
-    assert primeira.amostrar() == {"gpu_uso_pct": 7.0, "gpu_temp_c": 40.0, "potencia_w": 20.0}
-    assert primeira.fontes()["gpu_sclk_mhz"] == {
-        "fonte": "sysfs amdgpu pp_dpm_sclk (Linux)", "disponivel": False,
-        "motivo": "not exposed by the amdgpu driver"}
+    second_one = AmdSysfsReader(gpu_index=1, drm_root=tmp_path)
+    assert second_one.sample() == {
+        "gpu_usage_pct": 42.0, "gpu_mem_dedicated_gb": 3.0, "gpu_mem_shared_gb": 2.0, "gpu_mem_total_gb": 16.0,
+        "gpu_temp_c": 51.0, "power_w": 95.0, "gpu_sclk_mhz": 2100.0}
+    assert all(info["available"] for info in second_one.sources().values())
+    first_one = AmdSysfsReader(drm_root=tmp_path)
+    assert first_one.sample() == {"gpu_usage_pct": 7.0, "gpu_temp_c": 40.0, "power_w": 20.0}
+    assert first_one.sources()["gpu_sclk_mhz"] == {
+        "source": "sysfs amdgpu pp_dpm_sclk (Linux)", "available": False,
+        "reason": "not exposed by the amdgpu driver"}
 
 
 def test_readers_explain_a_missing_source(tmp_path) -> None:
     """Outside Linux, or without an AMD GPU, the readers return nothing and say why."""
-    ausente = tmp_path / "missing"
-    for leitor in (LeitorHostLinux(ausente), LeitorSysfsAmd(raiz_drm=ausente)):
-        leitor.iniciar()
-        assert leitor.amostrar() == {}
-        assert all(not info["disponivel"] and "available on Linux only" in info["motivo"]
-                   for info in leitor.fontes().values())
-    sem_gpu = LeitorSysfsAmd(raiz_drm=tmp_path)
-    assert sem_gpu.amostrar() == {}
-    assert "AMD GPU 0 not found: 0 AMD GPU(s)" in sem_gpu.fontes()["gpu_uso_pct"]["motivo"]
+    absent = tmp_path / "missing"
+    for reader in (LinuxHostReader(absent), AmdSysfsReader(drm_root=absent)):
+        reader.start()
+        assert reader.sample() == {}
+        assert all(not info["available"] and "available on Linux only" in info["reason"]
+                   for info in reader.sources().values())
+    without_gpu = AmdSysfsReader(drm_root=tmp_path)
+    assert without_gpu.sample() == {}
+    assert "AMD GPU 0 not found: 0 AMD GPU(s)" in without_gpu.sources()["gpu_usage_pct"]["reason"]
 
 
 def test_first_reader_wins_and_a_failure_stays_in_its_source() -> None:
     """The first reader of the list wins; one that raises only makes its own metrics unavailable."""
-    primeiro = LeitorFalso("first", {"cpu_pct": 10.0, "gpu_temp_c": float("nan")})
-    quebrado = LeitorFalso("broken", {"cpu_pct": 0.0, "potencia_w": 0.0}, erro=OSError("sensor gone"))
-    ultimo = LeitorFalso("last", {"cpu_pct": 99.0, "ram_total_gb": 8, "unknown_metric": 1.0})
-    coletor = ColetorSistema(RegistroFalso(), [primeiro, quebrado, ultimo])
-    assert coletor.fontes()["cpu_pct"]["motivo"] == "no sample yet"
-    assert coletor.amostrar() == {"cpu_pct": 10.0, "ram_total_gb": 8.0}
-    fontes = coletor.fontes()
-    assert set(fontes) == set(METRICAS_SISTEMA)
-    assert fontes["cpu_pct"] == {"fonte": "first", "disponivel": True, "motivo": ""}
-    assert fontes["ram_total_gb"] == {"fonte": "last", "disponivel": True, "motivo": ""}
-    assert fontes["potencia_w"] == {"fonte": "broken", "disponivel": False,
-                                    "motivo": "read failed: OSError: sensor gone"}
-    assert fontes["gpu_temp_c"]["motivo"] == "reader returned an invalid value for gpu_temp_c: nan"
-    assert fontes["npu_uso_pct"] == {"fonte": "", "disponivel": False,
-                                     "motivo": "no metrics reader covers this metric"}
-    primeiro.erro = RuntimeError("down")
-    assert coletor.amostrar()["cpu_pct"] == 99.0
-    assert coletor.fontes()["cpu_pct"]["fonte"] == "last"
+    first = FakeReader("first", {"cpu_pct": 10.0, "gpu_temp_c": float("nan")})
+    broken = FakeReader("broken", {"cpu_pct": 0.0, "power_w": 0.0}, error=OSError("sensor gone"))
+    last = FakeReader("last", {"cpu_pct": 99.0, "ram_total_gb": 8, "unknown_metric": 1.0})
+    collector = SystemCollector(FakeRegistry(), [first, broken, last])
+    assert collector.sources()["cpu_pct"]["reason"] == "no sample yet"
+    assert collector.sample() == {"cpu_pct": 10.0, "ram_total_gb": 8.0}
+    sources = collector.sources()
+    assert set(sources) == set(SYSTEM_METRICS)
+    assert sources["cpu_pct"] == {"source": "first", "available": True, "reason": ""}
+    assert sources["ram_total_gb"] == {"source": "last", "available": True, "reason": ""}
+    assert sources["power_w"] == {"source": "broken", "available": False,
+                                  "reason": "read failed: OSError: sensor gone"}
+    assert sources["gpu_temp_c"]["reason"] == "reader returned an invalid value for gpu_temp_c: nan"
+    assert sources["npu_usage_pct"] == {"source": "", "available": False,
+                                        "reason": "no metrics reader covers this metric"}
+    first.error = RuntimeError("down")
+    assert collector.sample()["cpu_pct"] == 99.0
+    assert collector.sources()["cpu_pct"]["source"] == "last"
 
 
 def test_thread_polls_and_publishes() -> None:
     """The thread survives failing readers, publishes at the interval and closes every reader."""
-    registro = RegistroFalso()
-    bom = LeitorFalso("good", {"cpu_pct": 10.0, "unknown_metric": 1.0})
-    quebrado = LeitorFalso("broken", {"potencia_w": 0.0}, erro=OSError("sensor gone"))
-    sem_partida = LeitorFalso("closed", {"gpu_temp_c": 50.0}, erro_partida=OSError("no device"))
-    coletor = ColetorSistema(registro, [quebrado, sem_partida, bom], intervalo_s=0.05)
-    coletor.iniciar()
+    registry = FakeRegistry()
+    bom = FakeReader("good", {"cpu_pct": 10.0, "unknown_metric": 1.0})
+    broken = FakeReader("broken", {"power_w": 0.0}, error=OSError("sensor gone"))
+    without_start = FakeReader("closed", {"gpu_temp_c": 50.0}, start_error=OSError("no device"))
+    collector = SystemCollector(registry, [broken, without_start, bom], interval_s=0.05)
+    collector.start()
     try:
-        limite = time.monotonic() + 5
-        while len(registro.publicados) < 3 and time.monotonic() < limite:
+        limit = time.monotonic() + 5
+        while len(registry.published) < 3 and time.monotonic() < limit:
             time.sleep(0.01)
     finally:
-        coletor.parar()
-    assert len(registro.publicados) >= 3
-    assert {(nome, valor) for nome, valor, _ in registro.publicados} == {("cpu_pct", 10.0)}
-    assert quebrado.leituras >= 3
-    assert sem_partida.leituras == 0
-    assert coletor.fontes()["gpu_temp_c"]["motivo"] == "reader failed to start: OSError: no device"
-    assert all(leitor.parado for leitor in (bom, quebrado, sem_partida))
+        collector.stop()
+    assert len(registry.published) >= 3
+    assert {(name, value) for name, value, _ in registry.published} == {("cpu_pct", 10.0)}
+    assert broken.readings >= 3
+    assert without_start.readings == 0
+    assert collector.sources()["gpu_temp_c"]["reason"] == "reader failed to start: OSError: no device"
+    assert all(reader.stopped for reader in (bom, broken, without_start))
 
 
 def test_invalid_interval() -> None:
     """An interval that is not positive raises ValueError."""
     with pytest.raises(ValueError):
-        ColetorSistema(RegistroFalso(), [], intervalo_s=0)
+        SystemCollector(FakeRegistry(), [], interval_s=0)
