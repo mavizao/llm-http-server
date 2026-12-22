@@ -1,0 +1,171 @@
+<!doctype html>
+<!--
+  Chat page, served at `GET /chat`.
+
+  Responsibilities:
+  - Lay out the chat list in a side column (a drawer on narrow screens) and the chat in a centered reading column, with
+    the composer fixed at the bottom.
+  - Keep only the title, the engine state and the access to settings and theme at the top of the chat.
+  - Offer the settings in a dialog, so they do not compete with the messages.
+  - Load every asset with the same version, including the shared dialog and dropdown.
+
+  @package llm_http_server.ui.chat
+  @llmdoc The IDs link this file to chat.js, and the server fills the `{{...}}` placeholders. The thinking options, the
+          output limits, the accepted file types and the attachment texts are written by chat.js from the capabilities of
+          the loaded engine; what is here holds until they arrive. `?demo=1` turns the demo mode on (sample chats and a
+          simulated stream, without a server), which also works in a local file.
+-->
+<html lang="en" data-tema="escuro" data-brand="{{BRAND_NAME}}" data-brand-letter="{{BRAND_LETTER}}" data-storage-prefix="{{STORAGE_PREFIX}}" data-extension-key="{{EXTENSION_KEY}}" data-auth="{{AUTH_MODE}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Chat · {{BRAND_NAME}}</title>
+  <script>
+    if (location.protocol !== 'file:' && !/\/static\/chat\//.test(location.pathname)) {
+      document.write('<base href="/static/chat/">');
+    }
+  </script>
+  <script src="../common/session.js?v={{ASSET_VERSION}}"></script>
+  <link rel="stylesheet" href="style.css?v={{ASSET_VERSION}}">
+  <link rel="stylesheet" href="../common/modal.css?v={{ASSET_VERSION}}">
+  <link rel="stylesheet" href="../common/selector.css?v={{ASSET_VERSION}}">
+  <script defer src="markdown.js?v={{ASSET_VERSION}}"></script>
+  <script defer src="../common/modal.js?v={{ASSET_VERSION}}"></script>
+  <script defer src="../common/selector.js?v={{ASSET_VERSION}}"></script>
+  <script defer src="chat.js?v={{ASSET_VERSION}}"></script>
+</head>
+<body>
+  <aside id="painel-conversas" class="lateral" aria-label="Chats">
+    <div class="lateral-topo">
+      <a class="marca" href="/" title="Engine dashboard"><span class="selo-marca" aria-hidden="true" data-marca="letra">{{BRAND_LETTER}}</span><span data-marca="nome">{{BRAND_NAME}}</span></a>
+      <a class="link-painel" href="/">Dashboard</a>
+    </div>
+    <button id="botao-nova" class="botao botao-nova" type="button">
+      <svg class="icone" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New chat
+    </button>
+    <nav class="lateral-lista" aria-label="Chat history">
+      <ul id="lista-conversas" class="lista-conversas"></ul>
+    </nav>
+    <button type="button" class="botao botao-fantasma botao-sair" data-sair hidden>Sign out</button>
+    <p class="lateral-rodape"><small id="resumo-cache">History stays in this browser.</small></p>
+  </aside>
+  <div id="veu-lateral" class="veu-lateral" aria-hidden="true"></div>
+
+  <main id="area-principal" class="principal">
+    <div id="zona-soltar" class="zona-soltar" hidden aria-hidden="true">
+      <div class="zona-soltar-cartao">
+        <svg class="icone" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        <strong>Drop to attach to the message</strong>
+        <span id="ajuda-soltar">Text, source code or PDF files (up to 25 MiB)</span>
+      </div>
+    </div>
+    <header class="cabecalho-conversa">
+      <button id="abrir-conversas" class="botao botao-icone botao-fantasma" type="button" aria-controls="painel-conversas" aria-expanded="false" title="Show or hide chats" aria-label="Chats">
+        <svg class="icone" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      </button>
+      <h1 id="titulo-conversa">New chat</h1>
+      <span id="selo-demo" class="selo-demo" hidden title="Sample chat; nothing is sent to the engine">Demo</span>
+      <div class="cabecalho-acoes">
+        <div id="selo-modelo" class="selo-modelo seletor-app" data-com-ponto="sim" data-aria-label="Active model"></div>
+        <div id="selo-perfil" class="selo-perfil seletor-app" data-aria-label="Slots and context profile"></div>
+        <span id="estado-motor" class="estado-motor" data-estado="unknown" role="status">
+          <span class="ponto" aria-hidden="true"></span><span id="estado-texto">Connecting to the engine…</span>
+        </span>
+        <button id="abrir-parametros" class="botao botao-fantasma" type="button" aria-haspopup="dialog" aria-controls="painel-parametros" aria-expanded="false" title="Settings for this chat">
+          <svg class="icone" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg><span class="rotulo-botao">Settings</span>
+        </button>
+        <button id="botao-tema" class="botao botao-icone botao-fantasma" type="button" title="Toggle light and dark theme" aria-label="Toggle theme">
+          <svg class="icone" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" class="preenchido"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="palco">
+      <div class="rolagem" id="rolagem-chat">
+        <div id="mensagens" class="mensagens" role="log" aria-live="off"></div>
+      </div>
+      <button id="ir-fim" class="ir-fim" type="button" hidden title="Jump to the latest message">
+        <svg class="icone" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg>Latest
+      </button>
+    </div>
+
+    <div class="base-compositor">
+      <div id="erro-anexo" class="erro-anexo" role="alert" hidden></div>
+      <div id="lista-anexos" class="lista-anexos" hidden aria-label="Attached files"></div>
+      <form id="compositor" class="compositor">
+        <input id="entrada-arquivos" type="file" multiple hidden accept=".pdf,.txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.toml,.ini,.conf,.cfg,.log,.sql,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.html,.htm,.css,.scss,.php,.c,.h,.cpp,.cc,.hpp,.hh,.rs,.go,.java,.kt,.cs,.rb,.sh,.bash,.zsh,.ps1,.bat,.cmd,.diff,.patch,.env,text/*,application/pdf,application/json">
+        <button id="botao-anexar" class="botao-circular anexar" type="button" title="Attach a text, code or PDF file" aria-label="Attach file">
+          <svg class="icone" viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-8.49 8.49a6 6 0 0 1-8.49-8.49l8.49-8.49a4 4 0 0 1 5.66 5.66l-8.49 8.49a2 2 0 0 1-2.83-2.83l7.78-7.78"/></svg>
+        </button>
+        <label for="entrada" class="so-leitor">Your message</label>
+        <textarea id="entrada" rows="1" placeholder="Message the model…" autocomplete="off"></textarea>
+        <button id="botao-parar" class="botao-circular parar" type="button" hidden title="Stop generating (Esc)" aria-label="Stop generating">
+          <svg class="icone" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" class="preenchido"/></svg>
+        </button>
+        <button id="botao-enviar" class="botao-circular enviar" type="submit" title="Send (Enter)" aria-label="Send" disabled>
+          <svg class="icone" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+        </button>
+      </form>
+      <div class="dicas-compositor">
+        <span id="atalho-teclado" class="atalho-teclado"><kbd>Enter</kbd> sends · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line</span>
+        <div class="controles-rapidos">
+          <label class="controle-rapido" title="Thinking and effort for this chat">
+            <span class="so-leitor">Thinking and effort</span>
+            <select id="rapido-raciocinio"></select>
+          </label>
+          <label class="controle-rapido" title="Maximum output tokens, thinking included">
+            <span class="so-leitor">Response limit</span>
+            <select id="rapido-max-tokens"></select>
+          </label>
+          <button id="resumo-parametros" class="resumo-parametros" type="button" title="Open the settings for this chat"></button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <div id="progresso-motor" class="progresso-motor" hidden>
+    <span class="avatar avatar-pulsando" aria-hidden="true" data-marca="letra">{{BRAND_LETTER}}</span>
+    <div class="progresso-conteudo">
+      <div class="progresso-rotulo">
+        <span class="pontos-espera" aria-hidden="true"><i></i><i></i><i></i></span><span id="progresso-rotulo" role="status">Sending…</span><time id="progresso-tempo"></time>
+      </div>
+      <div id="progresso-trilho" class="progresso-trilho"><div class="progresso-barra" id="progresso-barra"></div></div>
+    </div>
+  </div>
+
+  <dialog class="painel" id="painel-parametros" aria-labelledby="titulo-parametros">
+    <div class="painel-cabecalho">
+      <div><p class="sobretitulo">This chat only</p><h2 id="titulo-parametros">Settings</h2></div>
+      <form method="dialog"><button class="botao botao-icone botao-fantasma" aria-label="Close settings">
+        <svg class="icone" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button></form>
+    </div>
+    <label class="campo">
+      <span>Thinking and effort</span>
+      <select id="param-raciocinio" aria-describedby="dica-raciocinio"></select>
+      <small id="dica-raciocinio">Choose a direct answer or adjust the thinking effort.</small>
+    </label>
+    <label class="campo">
+      <span>Response limit</span>
+      <input id="param-max-tokens" type="number" min="1" max="32000" step="1" placeholder="Server default" aria-describedby="dica-limite">
+      <small id="dica-limite">Total output tokens, thinking included. Leave blank for the server default.</small>
+    </label>
+    <details class="opcoes-avancadas">
+      <summary>Advanced controls</summary>
+      <label class="campo">
+        <span>System instruction</span>
+        <textarea id="param-sistema" rows="4" placeholder="Optional"></textarea>
+      </label>
+      <label class="campo">
+        <span>Temperature <output id="saida-temperatura"></output></span>
+        <input id="param-temperatura" type="range" min="0" max="2" step="0.05" value="0.7">
+      </label>
+      <label class="campo">
+        <span>Stop sequences</span>
+        <textarea id="param-parar" rows="3" placeholder="One per line"></textarea>
+      </label>
+    </details>
+    <p class="dica">Changes are saved in this chat and apply to the next message.</p>
+  </dialog>
+</body>
+</html>

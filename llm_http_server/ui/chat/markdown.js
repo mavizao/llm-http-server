@@ -1,0 +1,248 @@
+/**
+ * Minimal and safe Markdown renderer for the chat page.
+ *
+ * Responsibilities:
+ * - Turn the model text into HTML, escaping the whole content before any markup is applied, so no tag written by the
+ *   model ever reaches the DOM.
+ * - Support fenced code blocks (including the one still open while streaming), GFM tables with alignment, headings,
+ *   lists, quotes, rules, paragraphs, inline code, bold, italics, strikethrough and http/https links.
+ * - Build the header of each code block with its language and the copy button (the click is handled by delegation in
+ *   `chat.js`).
+ *
+ * @package llm_http_server.ui.chat
+ * @llmdoc Exposes `window.RenderizadorMarkdown.renderizar(texto)`; no dependencies, no `innerHTML` of raw text.
+ */
+(function () {
+  'use strict';
+
+  const ICONE_COPIAR = '<svg class="icone" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>';
+  const SEPARADOR_TABELA = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+
+  /**
+   * Escape the HTML special characters.
+   *
+   * @param {string} texto Raw text.
+   * @return {string} Text that is safe to insert as HTML.
+   * @llmdoc Foundation of the renderer's safety: everything goes through here before it gets markup.
+   */
+  function escaparHTML(texto) {
+    return texto
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  /**
+   * Apply inline markup (code, links, bold, italics and strikethrough) to a piece of raw text.
+   *
+   * @param {string} texto Raw piece of a line or paragraph.
+   * @return {string} Safe HTML.
+   * @llmdoc Inline code and links are replaced by markers first, so emphasis never acts inside them.
+   */
+  function renderizarEmLinha(texto) {
+    const trechosCodigo = [];
+    let html = escaparHTML(texto).replace(/`([^`]+)`/g, function (_, conteudo) {
+      trechosCodigo.push('<code>' + conteudo + '</code>');
+      return '\u0000' + (trechosCodigo.length - 1) + '\u0000';
+    });
+    html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (_, rotulo, endereco) {
+      trechosCodigo.push('<a href="' + endereco + '" target="_blank" rel="noopener noreferrer">' + rotulo + '</a>');
+      return '\u0000' + (trechosCodigo.length - 1) + '\u0000';
+    });
+    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    html = html.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+    html = html.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+    html = html.replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>');
+    html = html.replace(/(^|[^\w_])_([^_\s][^_]*)_(?!\w)/g, '$1<em>$2</em>');
+    return html.replace(/\u0000(\d+)\u0000/g, function (_, indice) {
+      return trechosCodigo[Number(indice)];
+    });
+  }
+
+  /**
+   * Build the HTML of a fenced code block, with its header and copy button.
+   *
+   * @param {string} linguagem Language written after the fence (may be empty).
+   * @param {string} conteudo Raw code.
+   * @return {string} Safe HTML of the block.
+   * @llmdoc The button has the class `copiar-codigo` and its label in `.rotulo`; `chat.js` copies the sibling `<code>`.
+   */
+  function montarBlocoCodigo(linguagem, conteudo) {
+    return '<div class="bloco-codigo"><div class="cabecalho-codigo"><span class="linguagem">' +
+      escaparHTML(linguagem || 'text') +
+      '</span><button type="button" class="botao-mini copiar-codigo" title="Copy code">' + ICONE_COPIAR +
+      '<span class="rotulo">Copy</span></button></div><pre><code>' +
+      escaparHTML(conteudo) + '</code></pre></div>';
+  }
+
+  /**
+   * Split a GFM table line into cells, accepting optional border pipes and an escaped `\|`.
+   *
+   * @param {string} linha Raw table line.
+   * @return {Array<string>} Raw content of each cell, trimmed.
+   * @llmdoc An escaped pipe becomes a literal pipe inside the cell.
+   */
+  function dividirLinhaTabela(linha) {
+    let conteudo = linha.trim();
+    if (conteudo.startsWith('|')) conteudo = conteudo.slice(1);
+    if (conteudo.endsWith('|') && !conteudo.endsWith('\\|')) conteudo = conteudo.slice(0, -1);
+    return conteudo.split(/(?<!\\)\|/).map(function (celula) {
+      return celula.trim().replace(/\\\|/g, '|');
+    });
+  }
+
+  /**
+   * Build the HTML of a table from its header, separator line and body lines.
+   *
+   * @param {string} cabecalho Raw header line.
+   * @param {string} separador Raw line with the dashes and the alignment colons.
+   * @param {Array<string>} linhasCorpo Raw body lines.
+   * @return {string} Safe HTML of the table, inside a container that scrolls sideways.
+   * @llmdoc The header sets the number of columns: short lines get empty cells and long ones are cut.
+   */
+  function montarTabela(cabecalho, separador, linhasCorpo) {
+    const titulos = dividirLinhaTabela(cabecalho);
+    const alinhamentos = dividirLinhaTabela(separador).map(function (celula) {
+      if (celula.startsWith(':') && celula.endsWith(':')) return ' class="alinhar-centro"';
+      if (celula.endsWith(':')) return ' class="alinhar-direita"';
+      return '';
+    });
+    const celulas = function (valores, marca) {
+      return titulos.map(function (_, indice) {
+        return '<' + marca + (alinhamentos[indice] || '') + '>' + renderizarEmLinha(valores[indice] || '') + '</' + marca + '>';
+      }).join('');
+    };
+    const corpo = linhasCorpo.map(function (linha) {
+      return '<tr>' + celulas(dividirLinhaTabela(linha), 'td') + '</tr>';
+    }).join('');
+    return '<div class="tabela-rolavel"><table><thead><tr>' + celulas(titulos, 'th') + '</tr></thead><tbody>' +
+      corpo + '</tbody></table></div>';
+  }
+
+  /**
+   * Turn a whole Markdown text into safe HTML.
+   *
+   * @param {string} texto Markdown text, possibly incomplete (streaming).
+   * @return {string} Safe HTML.
+   * @llmdoc Goes line by line. A code block without a closing fence is rendered up to the end of the text. A table is only
+   *         recognized once its separator line has arrived.
+   */
+  function renderizar(texto) {
+    const linhas = String(texto || '').replace(/\r\n?/g, '\n').split('\n');
+    const saida = [];
+    let paragrafo = [];
+    let lista = null;
+
+    /**
+     * Emit the paragraph collected so far, if any.
+     *
+     * @return {void}
+     * @llmdoc Consecutive lines become one `<p>` with `<br>` between them.
+     */
+    function fecharParagrafo() {
+      if (paragrafo.length) {
+        saida.push('<p>' + paragrafo.map(renderizarEmLinha).join('<br>') + '</p>');
+        paragrafo = [];
+      }
+    }
+    /**
+     * Emit the list collected so far, if any.
+     *
+     * @return {void}
+     * @llmdoc Produces `<ul>` or `<ol>` according to the first item of the run.
+     */
+    function fecharLista() {
+      if (lista) {
+        saida.push('<' + lista.tipo + '>' + lista.itens.map(function (item) {
+          return '<li>' + renderizarEmLinha(item) + '</li>';
+        }).join('') + '</' + lista.tipo + '>');
+        lista = null;
+      }
+    }
+
+    for (let i = 0; i < linhas.length; i++) {
+      const linha = linhas[i];
+      const cerca = linha.match(/^\s*(```|~~~)\s*([\w+#.-]*)\s*$/);
+      if (cerca) {
+        fecharParagrafo();
+        fecharLista();
+        const codigo = [];
+        let j = i + 1;
+        while (j < linhas.length && !new RegExp('^\\s*' + cerca[1] + '\\s*$').test(linhas[j])) {
+          codigo.push(linhas[j]);
+          j++;
+        }
+        saida.push(montarBlocoCodigo(cerca[2], codigo.join('\n')));
+        i = j;
+        continue;
+      }
+      if (/^\s*$/.test(linha)) {
+        fecharParagrafo();
+        fecharLista();
+        continue;
+      }
+      if (linha.includes('|') && i + 1 < linhas.length && SEPARADOR_TABELA.test(linhas[i + 1]) &&
+          (linhas[i + 1].includes('|') || linha.trim().startsWith('|'))) {
+        fecharParagrafo();
+        fecharLista();
+        const corpo = [];
+        let j = i + 2;
+        while (j < linhas.length && linhas[j].includes('|') && !/^\s*$/.test(linhas[j])) {
+          corpo.push(linhas[j]);
+          j++;
+        }
+        saida.push(montarTabela(linha, linhas[i + 1], corpo));
+        i = j - 1;
+        continue;
+      }
+      const titulo = linha.match(/^(#{1,6})\s+(.*)$/);
+      if (titulo) {
+        fecharParagrafo();
+        fecharLista();
+        const nivel = Math.min(titulo[1].length, 4);
+        saida.push('<h' + nivel + '>' + renderizarEmLinha(titulo[2]) + '</h' + nivel + '>');
+        continue;
+      }
+      if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(linha)) {
+        fecharParagrafo();
+        fecharLista();
+        saida.push('<hr>');
+        continue;
+      }
+      const citacao = linha.match(/^\s*>\s?(.*)$/);
+      if (citacao) {
+        fecharParagrafo();
+        fecharLista();
+        saida.push('<blockquote>' + renderizarEmLinha(citacao[1]) + '</blockquote>');
+        continue;
+      }
+      const itemNaoOrdenado = linha.match(/^\s*[-*+]\s+(.*)$/);
+      const itemOrdenado = linha.match(/^\s*\d+[.)]\s+(.*)$/);
+      if (itemNaoOrdenado || itemOrdenado) {
+        fecharParagrafo();
+        const tipo = itemOrdenado ? 'ol' : 'ul';
+        if (lista && lista.tipo !== tipo) {
+          fecharLista();
+        }
+        if (!lista) {
+          lista = { tipo: tipo, itens: [] };
+        }
+        lista.itens.push((itemOrdenado || itemNaoOrdenado)[1]);
+        continue;
+      }
+      if (lista && /^\s{2,}\S/.test(linha)) {
+        lista.itens[lista.itens.length - 1] += ' ' + linha.trim();
+        continue;
+      }
+      fecharLista();
+      paragrafo.push(linha);
+    }
+    fecharParagrafo();
+    fecharLista();
+    return saida.join('');
+  }
+
+  window.RenderizadorMarkdown = { renderizar: renderizar, escaparHTML: escaparHTML };
+})();

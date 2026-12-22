@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-http-server"
+description = "HTTP server for local inference engines: OpenAI and Anthropic APIs, dashboard and chat"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dynamic = ["version"]
+dependencies = []
+
+[project.optional-dependencies]
+pdf = ["pypdf>=4.0"]
+dev = ["pytest>=8.0", "pypdf>=4.0"]
+
+[tool.setuptools.dynamic]
+version = { attr = "llm_http_server.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["llm_http_server*"]
+
+[tool.setuptools.package-data]
+llm_http_server = ["ui/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
