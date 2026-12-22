@@ -180,6 +180,9 @@ def executar(composicao: Composicao, opcoes: OpcoesServidor) -> int:
             print(f"{marca.nome}: cannot listen on {opcoes.endereco}:{opcoes.porta}: {erro}", file=sys.stderr,
                   flush=True)
             return 1
+        except ValueError as erro:  # the sampling defaults of the engine are read here
+            print(f"{marca.nome}: invalid engine configuration: {erro}", file=sys.stderr, flush=True)
+            return CODIGO_CONFIGURACAO
         coletor.iniciar()
         with _Sinais(servidor) as sinais:
             try:

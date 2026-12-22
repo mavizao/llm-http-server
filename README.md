@@ -11,6 +11,14 @@ HTTP server for local inference engines. One package gives an engine:
 The package knows nothing about any engine. An engine imports it, implements a small interface and hands it over.
 It runs on Windows and Linux with Python 3.11 or later, and has no required dependency.
 
+## Install
+
+```bash
+pip install llm-http-server
+```
+
+NAPKIN and REDLINE install it with their own installers.
+
 ## Try it
 
 The simulated engine needs no GPU:

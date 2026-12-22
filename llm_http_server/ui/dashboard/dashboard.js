@@ -166,6 +166,7 @@
     vivo: null,
     geometriaVivo: null,
     destaqueVivo: null,
+    mouseVivo: null,
     htmlDicas: new WeakMap(),
     geometriaVazao: null,
     destaqueVazao: null,
@@ -785,6 +786,7 @@
     const vivo = painel.vivo = montarVivo();
     const vazio = el('vazio-vivo');
     if (!vivo) {
+      esconderDicaVivo();
       vazio.style.display = 'grid';
       vazio.textContent = conexao.estado !== 'vivo' ? 'Telemetry disconnected: no live data.'
         : painel.vazao ? 'No request in flight.' : 'Waiting for live_throughput from /api/metricas…';
@@ -848,6 +850,7 @@
       : '<span><i style="background: var(--serie-2)"></i>Prefill</span><span><i style="background: var(--serie-1)"></i>Decode</span>';
     desenharCanvasesVivo();
     if (el('dados-vivo').closest('details').open) renderizarDadosVivo();
+    atualizarDicaVivo();
   }
 
   /**
@@ -923,19 +926,18 @@
   /**
    * Show the tooltip of the live chart at the second closest to the mouse, with the guide line in both charts.
    * @param {'prefill'|'decode'} lado Canvas that got the mouse.
-   * @param {MouseEvent} evento Mouse movement.
+   * @param {number} clientX Horizontal position of the mouse in the window.
    * @returns {void}
    * @llmdoc Lists time, prefill and decode (in a batch, the total and each slot, up to 8). It is positioned inside the common
    *         frame, so the edges of the column do not cut it.
    */
-  function mostrarDicaVivo(lado, evento) {
+  function mostrarDicaVivo(lado, clientX) {
     const g = painel.geometriaVivo && painel.geometriaVivo[lado];
     const vivo = painel.vivo;
     const dica = el('dica-vivo');
     if (!g || !vivo) { dica.style.display = 'none'; return; }
-    const canvas = evento.currentTarget;
-    const caixa = canvas.getBoundingClientRect();
-    const xMouse = evento.clientX - caixa.left;
+    const caixa = el(`grafico-vivo-${lado}`).getBoundingClientRect();
+    const xMouse = clientX - caixa.left;
     if (xMouse < g.area.esq || xMouse > g.area.dir) { esconderDicaVivo(); return; }
     const t = g.inicio + ((xMouse - g.area.esq) / (g.area.dir - g.area.esq)) * (g.fim - g.inicio);
     const perto = (pontos) => Graficos.pontosNaJanela(pontos, g.inicio, g.fim)
@@ -986,9 +988,40 @@
   }
 
   /**
-   * Hide the tooltip of the live chart and its guide line.
+   * Keep the mouse position over the live chart and show the tooltip there.
+   * @param {'prefill'|'decode'} lado Canvas that got the mouse.
+   * @param {MouseEvent} evento Mouse movement.
+   * @returns {void}
+   * @llmdoc The position is kept for `atualizarDicaVivo`.
+   */
+  function moverMouseVivo(lado, evento) {
+    painel.mouseVivo = { lado, clientX: evento.clientX };
+    atualizarDicaVivo();
+  }
+
+  /**
+   * Forget the mouse and hide the tooltip of the live chart.
    * @returns {void}
    * @llmdoc Mouse leaving the canvas.
+   */
+  function sairMouseVivo() {
+    painel.mouseVivo = null;
+    esconderDicaVivo();
+  }
+
+  /**
+   * Show the tooltip of the live chart again for a mouse that did not move.
+   * @returns {void}
+   * @llmdoc The window of the chart moves on every event, so the second under a still mouse changes.
+   */
+  function atualizarDicaVivo() {
+    if (painel.mouseVivo) mostrarDicaVivo(painel.mouseVivo.lado, painel.mouseVivo.clientX);
+  }
+
+  /**
+   * Hide the tooltip of the live chart and its guide line.
+   * @returns {void}
+   * @llmdoc Mouse outside the chart area, or no value near it.
    */
   function esconderDicaVivo() {
     el('dica-vivo').style.display = 'none';
@@ -2156,7 +2189,7 @@
       .reduce((m, p) => (!m || Math.abs(p.t - t) < Math.abs(m.t - t) ? p : m), null);
     const pd = proximo(h.series.decode_tok_s);
     const pp = proximo(h.series.prefill_tok_s);
-    const ref = pd || pp;
+    const ref = pp && (!pd || Math.abs(pp.t - t) < Math.abs(pd.t - t)) ? pp : pd;
     if (!ref || Math.abs(ref.t - t) > h.baldeS * 1.5) { esconderDicaVazao(); return; }
     if (painel.destaqueVazao !== ref.t) {
       painel.destaqueVazao = ref.t;
@@ -2235,11 +2268,11 @@
     canvasVazao.addEventListener('mousemove', mostrarDicaVazao);
     canvasVazao.addEventListener('mouseleave', esconderDicaVazao);
     const canvasPrefill = el('grafico-vivo-prefill');
-    canvasPrefill.addEventListener('mousemove', (e) => mostrarDicaVivo('prefill', e));
-    canvasPrefill.addEventListener('mouseleave', esconderDicaVivo);
+    canvasPrefill.addEventListener('mousemove', (e) => moverMouseVivo('prefill', e));
+    canvasPrefill.addEventListener('mouseleave', sairMouseVivo);
     const canvasDecode = el('grafico-vivo-decode');
-    canvasDecode.addEventListener('mousemove', (e) => mostrarDicaVivo('decode', e));
-    canvasDecode.addEventListener('mouseleave', esconderDicaVivo);
+    canvasDecode.addEventListener('mousemove', (e) => moverMouseVivo('decode', e));
+    canvasDecode.addEventListener('mouseleave', sairMouseVivo);
     el('dados-vivo').closest('details').addEventListener('toggle', renderizarDadosVivo);
     let espera = null;
     window.addEventListener('resize', () => { clearTimeout(espera); espera = setTimeout(renderizarTudo, 120); });

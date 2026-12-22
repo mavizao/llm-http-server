@@ -48,7 +48,7 @@ import math
 import re
 import uuid
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .reasoning import FIM_RACIOCINIO, FIM_RACIOCINIO_MISTRAL, separar_raciocinio, sufixo_parcial
 
@@ -58,6 +58,9 @@ ABERTURA_PARAMETRO = "<parameter="
 FECHAMENTO_PARAMETRO = "</parameter>"
 ABERTURA_CHAMADA_MISTRAL = "[TOOL_CALLS]"
 MARCA_ARGS_MISTRAL = "[ARGS]"
+ANINHAMENTO_MAXIMO = 200
+"""Levels of lists and objects accepted in the arguments of a call. Far below the limits of `json`, which differ between
+reading, writing and Python versions."""
 MARCA_ID_CHAMADA_MISTRAL = "[CALL_ID]"
 FORMATOS_CHAMADA = ("qwen", "mistral")
 TIPOS_ESCOLHA = ("auto", "obrigatoria", "especifica")
@@ -246,8 +249,9 @@ def validar_historico(mensagens: list[dict]) -> None:
                     raise ValueError(f"{onde}: name must be a non-empty string without spaces, '<' or '>'")
                 if not isinstance(chamada.get("argumentos"), dict):
                     raise ValueError(f"{onde}: arguments must be an object")
-                if not _finito(chamada["argumentos"]):
-                    raise ValueError(f"{onde}: arguments with a non-finite number")
+                defeito = _defeito(chamada["argumentos"])
+                if defeito is not None:
+                    raise ValueError(f"{onde}: arguments with {defeito}")
                 ids.add(chamada["id"])
             pendentes = ids
         elif papel == "assistant":
@@ -334,20 +338,42 @@ def _tipos_do_esquema(esquema: Any) -> list[str]:
     return tipos
 
 
-def _finito(valor: Any) -> bool:
-    """Say whether a decoded JSON value has only finite numbers, at any depth.
+def _ler_json(texto: str, ler: Callable[[str], Any] = json.loads) -> Any:
+    """Read JSON written by the model.
+
+    @param texto JSON text.
+    @param ler `json.loads`, or `raw_decode` of a decoder.
+    @return Result of `ler`.
+    @throws ValueError Invalid JSON, too many digits in an integer, or nesting beyond what Python reads.
+    """
+    try:
+        return ler(texto)
+    except RecursionError:
+        raise json.JSONDecodeError("value nested too deeply", "", 0) from None
+
+
+def _defeito(valor: Any, niveis_acima: int = 0) -> str | None:
+    """Look for what a decoded JSON value cannot have, at any depth.
 
     @param valor Value from `json.loads`, which accepts `NaN` and `Infinity` and turns `1e999` into infinity.
-    @return False when any number is `NaN` or infinite.
+    @param niveis_acima Levels around the value: 1 for the value of one argument, which goes inside an object.
+    @return `a non-finite number`, `more than N levels of nesting`, or None.
+    @llmdoc Keeps one iterator per open level: no recursion, because the nesting comes from the client, and no copy of a
+            long list.
     """
-    pendentes = [valor]  # a stack, not recursion: the nesting comes from the client
-    while pendentes:
-        item = pendentes.pop()
-        if isinstance(item, float) and not math.isfinite(item):
-            return False
-        if isinstance(item, (dict, list)):
-            pendentes.extend(item.values() if isinstance(item, dict) else item)
-    return True
+    abertos = [iter((valor,))]
+    while abertos:
+        for item in abertos[-1]:
+            if isinstance(item, float) and not math.isfinite(item):
+                return "a non-finite number"
+            if isinstance(item, (dict, list)):
+                if len(abertos) + niveis_acima > ANINHAMENTO_MAXIMO:
+                    return f"more than {ANINHAMENTO_MAXIMO} levels of nesting"
+                abertos.append(iter(item.values() if isinstance(item, dict) else item))
+                break
+        else:
+            abertos.pop()
+    return None
 
 
 def _igual_json(valor: Any, permitido: Any) -> bool:
@@ -390,7 +416,8 @@ def converter_valor(texto: str, esquema: Any) -> Any:
     @param texto Value as the model wrote it, without the line breaks the format puts around it.
     @param esquema Parameter schema, or None.
     @return Text (type `string` or no type) or the JSON value of the requested type.
-    @throws ErroInterpretacao Not finite JSON of the requested type, outside `enum`/`const`, or unknown type.
+    @throws ErroInterpretacao Not finite JSON of the requested type, too many levels, outside `enum`/`const`, or unknown
+            type.
     @llmdoc In a union, JSON types are tried first and text is the fallback when `string` is accepted; with
             `enum`/`const`, the first candidate that belongs to them wins.
     """
@@ -403,13 +430,14 @@ def converter_valor(texto: str, esquema: Any) -> Any:
     motivo = f"value is not {' or '.join(nao_texto)}"
     if nao_texto:
         try:
-            valor = json.loads(texto)
+            valor = _ler_json(texto)
         except ValueError:
             # JSONDecodeError, and the plain ValueError of the CPython limit on integer digits.
             pass
         else:
-            if not _finito(valor):
-                motivo = "value with a non-finite number (NaN or Infinity)"
+            defeito = _defeito(valor, niveis_acima=1)
+            if defeito is not None:
+                motivo = f"value with {defeito}"
             elif any(_tem_tipo(valor, tipo) for tipo in nao_texto):
                 candidatos.append(valor)
     if not nao_texto or "string" in tipos:
@@ -507,10 +535,12 @@ def _validar_argumentos_json(nome: str, argumentos: dict, esquema: Any) -> dict:
     @param argumentos Decoded arguments.
     @param esquema `parameters` schema of the tool, or None.
     @return The same `argumentos`.
-    @throws ErroInterpretacao Non-finite number, parameter outside the schema, wrong type, or value outside `enum`/`const`.
+    @throws ErroInterpretacao Non-finite number, too many levels, parameter outside the schema, wrong type, or value outside
+            `enum`/`const`.
     """
-    if not _finito(argumentos):
-        raise ErroInterpretacao(f"arguments with a non-finite number in function {_nome_curto(nome)}")
+    defeito = _defeito(argumentos)
+    if defeito is not None:
+        raise ErroInterpretacao(f"arguments with {defeito} in function {_nome_curto(nome)}")
     for parametro, valor in argumentos.items():
         onde = f"parameter {_nome_curto(str(parametro))} of function {_nome_curto(nome)}"
         esquema_parametro = _esquema_do_parametro(parametro, esquema, onde)
@@ -576,7 +606,7 @@ def interpretar_chamadas_mistral(trecho: str, esquemas: dict) -> list[tuple[str,
     resultados: list[tuple[str, dict, str | None]] = []
     if corpo.startswith("["):
         try:
-            lista = json.loads(corpo)
+            lista = _ler_json(corpo)
         except ValueError as erro:
             raise ErroInterpretacao(f"invalid JSON in [TOOL_CALLS]: {_motivo_json(erro)}") from erro
         if not isinstance(lista, list) or not lista:
@@ -590,7 +620,7 @@ def interpretar_chamadas_mistral(trecho: str, esquemas: dict) -> list[tuple[str,
             argumentos = item.get("arguments", {})
             if isinstance(argumentos, str):
                 try:
-                    argumentos = json.loads(argumentos)
+                    argumentos = _ler_json(argumentos)
                 except ValueError as erro:
                     raise ErroInterpretacao(f"invalid JSON arguments in function {_nome_curto(nome)}: "
                                             f"{_motivo_json(erro)}") from erro
@@ -618,7 +648,7 @@ def interpretar_chamadas_mistral(trecho: str, esquemas: dict) -> list[tuple[str,
             raise ErroInterpretacao(f"unknown function: {_nome_curto(nome)}")
         resto = resto.lstrip()
         try:
-            argumentos, fim = decodificador.raw_decode(resto)
+            argumentos, fim = _ler_json(resto, decodificador.raw_decode)
         except ValueError as erro:
             raise ErroInterpretacao(f"invalid JSON after [ARGS] in function {_nome_curto(nome)}: "
                                     f"{_motivo_json(erro)}") from erro
@@ -686,25 +716,28 @@ class InterpretadorChamadas:
         """Take a `chamada` event of an engine that separates the calls from the text by itself.
 
         @param evento Event `{"tipo": "chamada", "id", "nome", "argumentos"}`; without `id`, one is created.
-        @return The text held until now, followed by the call. An invalid call returns as text, `name(arguments)`.
+        @return The text held until now, followed by the call. An invalid call returns as text, `name(arguments)`,
+                after the whitespace the model wrote before it.
         @llmdoc The same rules of the calls found in the text apply: schema, `chamada_unica` and `nome_exigido`. The prefix
                 of a forced call is dropped when the model wrote nothing after it, because the call arrived in this form.
         """
         eventos: list[dict] = []
+        espacos = ""
         if self._so_prefixo:
             self._so_prefixo = False
             self._buffer = ""
         else:
             if self._modo == "texto":
-                self._buffer = self._buffer.rstrip()
+                texto = self._buffer.rstrip()
+                self._buffer, espacos = texto, self._buffer[len(texto):]
             eventos = self._processar(final=True)
         self._modo = "texto"
         nome, argumentos = evento.get("nome"), evento.get("argumentos")
         try:
             argumentos = validar_chamada_pronta(nome, argumentos, self.esquemas)
         except ErroInterpretacao as erro:
-            self._espacos_antes = ""
-            self._cair_para_texto(eventos, f"{nome}({json.dumps(argumentos, ensure_ascii=False, default=str)})", str(erro))
+            self._espacos_antes = espacos
+            self._cair_para_texto(eventos, _chamada_como_texto(nome, argumentos), str(erro))
             return eventos
         self._emitir_chamada(eventos, nome, argumentos, evento.get("id"))
         return eventos
@@ -836,6 +869,39 @@ class InterpretadorChamadas:
             self._emitir_chamada(eventos, nome, argumentos, id_chamada)
 
 
+def _chamada_como_texto(nome: Any, argumentos: Any) -> str:
+    """Write a refused call as text.
+
+    @param nome Function name, as the engine sent it.
+    @param argumentos Arguments, as the engine sent them.
+    @return `name(arguments)`, with `...` in place of arguments nested beyond what Python writes.
+    """
+    try:
+        escritos = json.dumps(argumentos, ensure_ascii=False, default=str)
+    except RecursionError:
+        escritos = "..."
+    return f"{nome}({escritos})"
+
+
+def _chamadas_sem_ferramentas(eventos: Iterator[dict]) -> Iterator[dict]:
+    """Turn into text the calls an engine separated in a request without tools, which has no use for them.
+
+    @param eventos Events, with the thinking already split.
+    @return The events without `chamada`; the reason of `fim` is never `chamada`, and `diagnostico_ferramentas` has one
+            line per call.
+    """
+    diagnosticos: list[str] = []
+    for evento in eventos:
+        if evento.get("tipo") == "chamada":
+            diagnosticos.append(f"call of function {_nome_curto(str(evento.get('nome')))} in a request without tools")
+            evento = {"tipo": "texto", "delta": _chamada_como_texto(evento.get("nome"), evento.get("argumentos"))}
+        elif evento.get("tipo") == "fim" and diagnosticos:
+            evento = dict(evento, diagnostico_ferramentas=diagnosticos)
+            if evento["motivo"] == "chamada":
+                evento["motivo"] = "fim_turno"
+        yield evento
+
+
 def interpretar_eventos(eventos: Iterator[dict], preparo: PreparoFerramentas, raciocinio_aberto: bool,
                         formato: str = "qwen") -> Iterator[dict]:
     """Wrap the events of an engine: split the thinking and interpret the tool calls of the answer.
@@ -850,7 +916,7 @@ def interpretar_eventos(eventos: Iterator[dict], preparo: PreparoFerramentas, ra
             reported a call and none was accepted; `diagnostico_ferramentas` lists fallbacks and drops, when there were
             any.
     @throws ValueError Forced prefix with open thinking, or unknown format, on the first `next()`.
-    @llmdoc Without tools it only splits the thinking. Closing this generator closes the one of the engine, which relies on
+    @llmdoc Without tools it splits the thinking and turns any `chamada` into text. Closing this generator closes the one of the engine, which relies on
             it to release the slot.
     """
     if formato not in FORMATOS_CHAMADA:
@@ -862,7 +928,10 @@ def interpretar_eventos(eventos: Iterator[dict], preparo: PreparoFerramentas, ra
     marca_fim = FIM_RACIOCINIO_MISTRAL if formato == "mistral" else FIM_RACIOCINIO
     eventos = separar_raciocinio(eventos, raciocinio_aberto, fim_raciocinio=marca_fim)
     if not preparo.esquemas:
-        yield from eventos
+        try:
+            yield from _chamadas_sem_ferramentas(eventos)
+        finally:
+            eventos.close()
         return
     interpretador = InterpretadorChamadas(preparo.esquemas, preparo.prefixo, preparo.chamada_unica, formato=formato,
                                           nome_exigido=preparo.nome_exigido)

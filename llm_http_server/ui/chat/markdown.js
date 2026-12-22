@@ -41,30 +41,31 @@
    *
    * @param {string} texto Raw piece of a line or paragraph.
    * @return {string} Safe HTML.
-   * @llmdoc Inline code and links are replaced by markers first (`\u0000C…\u0000` and `\u0000L…\u0000`), so emphasis never
-   *         acts inside them. Links are restored before code, which allows code in the label of a link. A NUL written by
-   *         the model is removed, so it cannot fake a marker.
+   * @llmdoc Inline code and links are replaced by markers first (`\u0000C…\u0001` and `\u0000L…\u0001`), so emphasis never
+   *         acts inside them. Links are restored before code, which allows code in the label of a link. The two control
+   *         characters are removed from the text of the model, and a marker opens and closes with different ones, so
+   *         neither the text nor the space between two markers can be taken for a marker.
    */
   function renderizarEmLinha(texto) {
     const trechosCodigo = [];
     const trechosLinks = [];
-    let html = escaparHTML(texto).replace(/\u0000/g, '').replace(/`([^`]+)`/g, function (_, conteudo) {
+    let html = escaparHTML(texto).replace(/[\u0000\u0001]/g, '').replace(/`([^`]+)`/g, function (_, conteudo) {
       trechosCodigo.push('<code>' + conteudo + '</code>');
-      return '\u0000C' + (trechosCodigo.length - 1) + '\u0000';
+      return '\u0000C' + (trechosCodigo.length - 1) + '\u0001';
     });
     html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)\u0000]+)\)/g, function (_, rotulo, endereco) {
       trechosLinks.push('<a href="' + endereco + '" target="_blank" rel="noopener noreferrer">' + rotulo + '</a>');
-      return '\u0000L' + (trechosLinks.length - 1) + '\u0000';
+      return '\u0000L' + (trechosLinks.length - 1) + '\u0001';
     });
     html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     html = html.replace(/__([^_]+)__/g, '<strong>$1</strong>');
     html = html.replace(/~~([^~]+)~~/g, '<del>$1</del>');
     html = html.replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>');
     html = html.replace(/(^|[^\w_])_([^_\s][^_]*)_(?!\w)/g, '$1<em>$2</em>');
-    html = html.replace(/\u0000L(\d+)\u0000/g, function (_, indice) {
+    html = html.replace(/\u0000L(\d+)\u0001/g, function (_, indice) {
       return trechosLinks[Number(indice)];
     });
-    return html.replace(/\u0000C(\d+)\u0000/g, function (_, indice) {
+    return html.replace(/\u0000C(\d+)\u0001/g, function (_, indice) {
       return trechosCodigo[Number(indice)];
     });
   }
@@ -135,7 +136,8 @@
    * @param {string} texto Markdown text, possibly incomplete (streaming).
    * @return {string} Safe HTML.
    * @llmdoc Goes line by line. A code block without a closing fence is rendered up to the end of the text. A table is only
-   *         recognized once its separator line has arrived.
+   *         recognized once its separator line has arrived. A list number has at most nine digits, as in CommonMark; a longer
+   *         one is plain text.
    */
   function renderizar(texto) {
     const linhas = String(texto || '').replace(/\r\n?/g, '\n').split('\n');
@@ -228,7 +230,7 @@
         continue;
       }
       const itemNaoOrdenado = linha.match(/^\s*[-*+]\s+(.*)$/);
-      const itemOrdenado = linha.match(/^\s*(\d+)[.)]\s+(.*)$/);
+      const itemOrdenado = linha.match(/^\s*(\d{1,9})[.)]\s+(.*)$/);
       if (itemNaoOrdenado || itemOrdenado) {
         fecharParagrafo();
         const tipo = itemOrdenado ? 'ol' : 'ul';

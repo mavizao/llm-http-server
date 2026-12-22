@@ -311,7 +311,7 @@ def _chamadas_estruturadas(chamadas: Any, parametro: str) -> list[dict]:
         argumentos = chamada["function"].get("arguments")
         try:
             argumentos = {} if argumentos is None or argumentos == "" else json.loads(argumentos)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             argumentos = None
         if not isinstance(argumentos, dict):
             raise ErroOpenAI(400, f"`{caminho}.function.arguments` must be a JSON string of an object.",

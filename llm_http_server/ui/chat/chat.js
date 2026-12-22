@@ -551,7 +551,7 @@
         });
         localStorage.setItem(CHAVE_CONVERSAS, JSON.stringify(compacto));
         localStorage.setItem(CHAVE_ATIVA, estado.ativaId || '');
-        mostrarErroAnexo('History exceeded the browser quota; older attachments were compacted in local storage.');
+        mostrarErroAnexo('The storage of the browser is full. The attachments of every chat, the newest included, were saved without their media and with shortened text; this page keeps them until it is reloaded.');
       } catch (erro2) {
         console.warn('Could not save the whole history to localStorage:', erro2);
         mostrarErroAnexo('The storage of the browser is full and this chat could not be saved. Delete older chats to free space.');
@@ -600,17 +600,21 @@
    *
    * @param {string} id Identifier of the chat.
    * @return {void}
-   * @llmdoc Does nothing during a generation, so the answer in progress is not lost.
+   * @llmdoc Does nothing during a generation, so the answer in progress is not lost. Deleting another chat redraws only the
+   *         list, so a message being edited in the open one keeps its draft.
    */
   function apagarConversa(id) {
     if (estado.gerando) {
       return;
     }
-    estado.editandoIndice = -1;
     estado.conversas = estado.conversas.filter(function (conversa) { return conversa.id !== id; });
-    if (estado.ativaId === id) {
-      estado.ativaId = estado.conversas.length ? estado.conversas[0].id : null;
+    if (estado.ativaId !== id) {
+      salvarConversas();
+      renderizarLista();
+      return;
     }
+    estado.editandoIndice = -1;
+    estado.ativaId = estado.conversas.length ? estado.conversas[0].id : null;
     if (!estado.conversas.length) {
       criarConversa();
     }
@@ -1833,6 +1837,17 @@
   }
 
   /**
+   * Tell whether an attachment still has content the loaded engine can receive.
+   *
+   * @param {Object} anexo Attachment of a saved message.
+   * @return {boolean} False for media whose data left the storage, or of a type the engine does not read.
+   * @llmdoc Media that fails here goes to the engine only as a text note. A text attachment always goes.
+   */
+  function temConteudoParaMotor(anexo) {
+    return !ehAnexoVisual(anexo) || (Boolean(anexo.data_url) && suportaMidia(anexo.categoria));
+  }
+
+  /**
    * Estimate the decoded size of a visual attachment.
    *
    * @param {Object} anexo Visual attachment.
@@ -1994,7 +2009,7 @@
       const teto = i === ultimoUsuarioIdx ? LIMITE_MIDIA_TOTAL_BYTES : ORCAMENTO_MIDIA_HISTORICO_BYTES;
       for (let j = mensagem.anexos.length - 1; j >= 0; j -= 1) {
         const anexo = mensagem.anexos[j];
-        if (!ehAnexoVisual(anexo) || !anexo.data_url || !suportaMidia(anexo.categoria)) continue;
+        if (!ehAnexoVisual(anexo) || !temConteudoParaMotor(anexo)) continue;
         const tamanho = estimarBytesMidia(anexo);
         if (bytesAcumulados + tamanho <= teto) {
           midiasPermitidas.add(anexo);
@@ -2399,7 +2414,8 @@
    * @param {number} indice Index of the edited message.
    * @param {string} texto New content.
    * @return {void}
-   * @llmdoc Cuts the answers that came after the edited message. Does nothing during a generation.
+   * @llmdoc Cuts the answers that came after the edited message. Does nothing during a generation. An empty text is only
+   *         accepted with an attachment that will really be sent.
    */
   function salvarEdicao(indice, texto) {
     const conversa = obterConversaAtiva();
@@ -2407,8 +2423,9 @@
     if (estado.gerando || !msgAlvo) {
       return;
     }
-    const temAnexos = Array.isArray(msgAlvo.anexos) && msgAlvo.anexos.length > 0;
-    if (!texto.trim() && !temAnexos) {
+    const anexos = Array.isArray(msgAlvo.anexos) ? msgAlvo.anexos : [];
+    if (!texto.trim() && !anexos.some(temConteudoParaMotor)) {
+      if (anexos.length) mostrarErroAnexo('Write a message: the media attached to this one can no longer be sent.');
       return;
     }
     msgAlvo.conteudo = texto;

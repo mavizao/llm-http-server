@@ -804,7 +804,7 @@ class RotasAPI:
     def modelos(self, contexto: dict[str, Any]) -> dict[str, Any]:
         """`GET /api/modelos`: model catalog, active profile and current switch."""
         troca, estado = contexto["troca"], contexto["motor"].estado()
-        corpo = {"modelo_ativo": estado["modelo"], "perfil_ativo": troca.perfil_ativo(estado),
+        corpo = {"modelo_ativo": estado["modelo_ativo"]["id"], "perfil_ativo": troca.perfil_ativo(estado),
                  "modelos": troca.catalogo(estado), "troca": troca.estado_troca(estado),
                  "troca_habilitada": bool(troca.habilitada), "switch_timeout_s": troca.prazo_s}
         return _json(200, public_api.publicar(corpo, public_api.CAMINHOS_CATALOGO))
