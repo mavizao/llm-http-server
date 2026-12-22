@@ -87,8 +87,9 @@ do not trust, put a TLS proxy in front.
   not limited.
 - The server accepts 256 connections at a time and answers 503 above that.
 - A request body can have 64 MiB.
-- A request leaves the queue when its client disconnects. Without a stream, a client that closes only its sending side while
-  it waits counts as disconnected.
+- When its client disconnects, a request leaves the queue or stops generating, within about a second. Without a stream, a
+  client that closes only its sending side counts as disconnected. A prompt being read is only interrupted when the engine
+  hands over the next event.
 
 On SIGTERM or Ctrl+C the server refuses new generations and waits up to 30 seconds for the responses in progress. A second
 Ctrl+C, or a second SIGTERM at least 2 seconds later, stops it at once. Give a service manager more than 30 seconds before

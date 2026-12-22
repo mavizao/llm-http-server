@@ -29,8 +29,8 @@ def open_generation(engine: Engine, request: Request, gave_up: Callable[[], bool
 
     @param engine Engine of the route: the queue, or an engine used directly.
     @param request Checked request.
-    @param gave_up Says whether the client has left, asked while the request waits. None for a stream, whose writes
-           already tell.
+    @param gave_up Says whether the client has left, asked while the request waits and generates. None for a
+           stream, whose writes already tell.
     @return Events. The caller must close them, even without reading any.
     @throws ModelSwitchInProgress The queue is reserved for a switch, or the server is stopping.
     """

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1 (unreleased)
+
+- A request without a stream stops generating when its client disconnects. Until now only a request still waiting in the
+  queue was stopped, and an abandoned generation held its slot until the end.
+
 ## 1.0.0 (2026-12-22)
 
 First version, merged from the HTTP servers of NAPKIN and REDLINE.

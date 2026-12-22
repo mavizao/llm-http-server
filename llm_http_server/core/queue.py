@@ -35,7 +35,7 @@ STATUS_MODEL_SWITCH = 503
 SWITCH_MESSAGE = "A model switch is in progress; new generations are blocked until it finishes."
 STOPPING_MESSAGE = "The server is shutting down."
 CLIENT_CHECK_INTERVAL_S = 1.0
-"""Time between checks of the connection of a request without a stream, while it waits."""
+"""Time between checks of the connection of a request without a stream."""
 RECORDED_PARAMETERS = ("temperature", "top_p", "top_k", "presence_penalty")
 OPTIONAL_ROW_METRICS = ("prefill_tok_s", "engram_misses", "engram_wait_ms", "time_per_token_ms", "setup_ms",
                         "ttft_with_setup_ms")
@@ -410,7 +410,10 @@ class MultiplexedQueue(Engine):
         @param request Request.
         @param place Place already taken; given back at the end.
         @param gave_up As in `_wait`.
-        @return Events of the engine. A generation cut by the stop of the server ends with an `error` event.
+        @return Events of the engine. A generation cut by the stop of the server ends with an `error` event; one whose
+                client has left ends without `end`.
+        @llmdoc `gave_up` is asked between two events of the engine, at most once per CLIENT_CHECK_INTERVAL_S. A result
+                that is already complete is recorded as such.
         """
         summary = _empty_summary(request)
         start_time = time.time()
@@ -424,9 +427,16 @@ class MultiplexedQueue(Engine):
                     yield self._blocked_event(ServerStopping(STOPPING_MESSAGE))
                 return
             start_time = time.time()
+            next_check = time.monotonic() + CLIENT_CHECK_INTERVAL_S
             generator = self._engine.generate(request)
             for event in generator:
                 kind = event.get("type")
+                if gave_up is not None and kind not in ("end", "error") and time.monotonic() >= next_check:
+                    if gave_up():
+                        self._record_row(CANCELLED_STATUS, "cancelled", summary, {}, 0, start_time)
+                        closed = True
+                        return
+                    next_check = time.monotonic() + CLIENT_CHECK_INTERVAL_S
                 if self._interrupted and kind not in ("end", "error"):
                     self._record_row(CANCELLED_STATUS, "cancelled", summary, {}, 0, start_time)
                     closed = True
