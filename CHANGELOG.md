@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 (unreleased)
+
+- `min_p`, from 0 to 1, is accepted by both APIs and reaches an engine that declares it in `Capabilities.parameters`. The
+  engine may also give its default in `sampling_defaults`.
+- An engine whose thinking efforts are `low`, `high` and `max` gets the level the client asked for: `high` stays `high`,
+  `medium` becomes `high` and `xhigh` becomes `max`. Nothing changes for engines with `low`, `medium` and `xhigh`.
+
 ## 1.0.1 (2026-12-22)
 
 - A request without a stream stops generating when its client disconnects. Until now only a request still waiting in the

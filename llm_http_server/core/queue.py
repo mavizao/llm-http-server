@@ -36,7 +36,7 @@ SWITCH_MESSAGE = "A model switch is in progress; new generations are blocked unt
 STOPPING_MESSAGE = "The server is shutting down."
 CLIENT_CHECK_INTERVAL_S = 1.0
 """Time between checks of the connection of a request without a stream."""
-RECORDED_PARAMETERS = ("temperature", "top_p", "top_k", "presence_penalty")
+RECORDED_PARAMETERS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty")
 OPTIONAL_ROW_METRICS = ("prefill_tok_s", "engram_misses", "engram_wait_ms", "time_per_token_ms", "setup_ms",
                         "ttft_with_setup_ms")
 

@@ -26,9 +26,9 @@ treat them as part of the public API.
 | `slots` | Simultaneous generations |
 | `max_context` | Context tokens per slot |
 | `media` | Media the engine reads: `image`, `video`, `pdf` (scanned) |
-| `parameters` | Optional request parameters it uses: `top_p`, `top_k`, `seed`, `presence_penalty`, `thinking_budget`, `anti_loop` |
+| `parameters` | Optional request parameters it uses: `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `thinking_budget`, `anti_loop` |
 | `default_thinking` | Thinking on when the client does not choose |
-| `thinking_efforts` | Thinking efforts it accepts |
+| `thinking_efforts` | Thinking efforts it accepts: `low`, `medium` and `xhigh`, or `low`, `high` and `max` |
 | `thinking_effort_labels` | Names the chat shows for those efforts, such as `{"medium": "High"}`; without a name, the usual one |
 | `default_max_tokens`, `max_output_tokens` | Default and largest output |
 | `max_media_tokens` | Media tokens per request, or None |

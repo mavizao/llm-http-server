@@ -20,8 +20,8 @@ Request (`Request`)::
      "messages": [{"role": "system|user|assistant|tool", "content": "text or parts"}],
      "max_tokens": 1024,                      # absent = engine default
      "temperature": 0.7, "stop": ["</end>"],
-     "top_p", "top_k", "seed", "presence_penalty", "thinking_budget", "anti_loop",   # only the ones declared in
-                                                                                     # Capabilities.parameters
+     "top_p", "top_k", "min_p", "seed", "presence_penalty", "thinking_budget", "anti_loop",   # only the ones declared
+                                                                                              # in Capabilities.parameters
      "tools": [{"type": "function", "function": {"name", "description", "parameters"}}],
      "tool_choice": {"type": "auto|required|specific", "name": "only for specific"},
      "single_call": false,
@@ -79,7 +79,7 @@ ROLES = ("system", "user", "assistant", "tool")
 METRICS_KEYS = ("prefill_tok_s", "decode_tok_s", "ttft_ms", "time_per_token_ms", "mtp_acceptance", "engram_misses",
                 "engram_wait_ms", "duration_ms")
 MEDIA_TYPES = ("image", "video", "pdf")
-OPTIONAL_PARAMETERS = ("top_p", "top_k", "seed", "presence_penalty", "thinking_budget", "anti_loop")
+OPTIONAL_PARAMETERS = ("top_p", "top_k", "min_p", "seed", "presence_penalty", "thinking_budget", "anti_loop")
 """Request parameters an engine may support. One that is not in `Capabilities.parameters` is accepted from the client,
 validated and ignored."""
 
@@ -378,8 +378,8 @@ class Engine(ABC):
         """Return the sampling values used for the fields the client omits.
 
         @param thinking True when the request starts with thinking on.
-        @return Dictionary with `temperature` and, when the engine wants them filled, `top_p`, `top_k` and
-                `presence_penalty`. A field left out reaches the engine as absent.
+        @return Dictionary with `temperature` and, when the engine wants them filled, `top_p`, `top_k`,
+                `min_p` and `presence_penalty`. A field left out reaches the engine as absent.
         @throws ValueError Invalid configuration of the engine; answered as a server error.
         """
         return {"temperature": 0.7}

@@ -194,7 +194,7 @@ class Registry:
         @param row Dictionary with `status`, `prompt`, `reused` and `output` (required); `time` (default: the
                clock); `tok_s`, `duration_ms`, `ttft_ms` and `mtp_acceptance` (optional, may be None); and `reingestion`
                (optional bool, stated by the engine). Any other key (`id`, `model`, `reason`, the sampling fields
-               `temperature`, `top_p`, `top_k` and `presence_penalty`...) is stored in `extras` and comes back in
+               `temperature`, `top_p`, `top_k`, `min_p`...) is stored in `extras` and comes back in
                `requests()`.
         @throws KeyError A required field is missing.
         @throws TypeError A numeric field is not a number, or an extra value is not JSON serializable.

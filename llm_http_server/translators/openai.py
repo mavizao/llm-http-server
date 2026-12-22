@@ -67,10 +67,10 @@ MAX_TEMPERATURE = 2.0
 CALL_ID_PREFIX = "call_"
 """Prefix of the emitted `tool_calls` ids; the engine generates the rest."""
 
-OPENAI_EFFORTS = {"none": None, "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh",
-                  "max": "xhigh"}
-"""`reasoning_effort` to the effort of the chat template; None turns thinking off. The templates know three efforts, so
-`minimal` takes the shortest, and `high` and `max` the longest."""
+OPENAI_EFFORTS = {"minimal": ("low",), "low": ("low",), "medium": ("medium", "high"), "high": ("high", "xhigh"),
+                  "xhigh": ("xhigh", "max"), "max": ("max", "xhigh")}
+"""`reasoning_effort` to the efforts of the chat template, best first: the request takes the first one the engine has. The
+templates know three efforts, `low`, `medium` and `xhigh` or `low`, `high` and `max`. `none` turns thinking off."""
 
 TEMPLATE_KWARGS_KEYS = ("enable_thinking", "reasoning_effort")
 """Keys accepted in `chat_template_kwargs`, with the raw values of the template."""
@@ -517,8 +517,11 @@ def _thinking_options(body: dict, engine_efforts: tuple[str, ...]) -> dict[str, 
     @llmdoc Two sources: the body, in the vocabulary of the OpenAI API, and `chat_template_kwargs`, with the raw values of
             the template (null counts as absent). An option given in both must agree.
     """
-    from_body = {name: effort for name, effort in OPENAI_EFFORTS.items()
-                 if effort is None or effort in engine_efforts}
+    from_body: dict[str, str | None] = {"none": None}
+    for name, candidates in OPENAI_EFFORTS.items():
+        effort = next((candidate for candidate in candidates if candidate in engine_efforts), None)
+        if effort is not None:
+            from_body[name] = effort
     sources = [("", body, from_body)]
     kwargs = body.get("chat_template_kwargs")
     if kwargs is not None:

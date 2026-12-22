@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterator
 from ..contract import Event, Engine, Request
 
 TOP_K_MAX = 0xFFFFFFFF
-FIELDS_WITH_DEFAULT = {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k",
+FIELDS_WITH_DEFAULT = {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "min_p": "min_p",
                        "presence_penalty": "presence_penalty"}
 """Body fields the engine may fill when omitted, mapped to the request field."""
 
@@ -109,6 +109,7 @@ def read_sampling(body: dict, engine: Engine, thinking: bool, max_temperature: f
         "temperature": _number(body, "temperature", 0, max_temperature),
         "top_p": _number(body, "top_p", 0, 1),
         "top_k": body.get("top_k"),
+        "min_p": _number(body, "min_p", 0, 1),
         "seed": body.get("seed"),
         "presence_penalty": _number(body, "presence_penalty", -2, 2),
         "thinking_budget": body.get("thinking_budget"),

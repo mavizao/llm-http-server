@@ -338,7 +338,7 @@ def test_thinking_options(extra, expected) -> None:
     engine = StubEngine()
     assert chat(engine, **extra)["status"] == 200
     assert engine.last_request.get("template_variables") == expected
-    assert {v for v in openai.OPENAI_EFFORTS.values() if v} == set(THINKING_EFFORTS)
+    assert {v for candidates in openai.OPENAI_EFFORTS.values() for v in candidates} >= set(THINKING_EFFORTS)
 
 
 @pytest.mark.parametrize("extra, parameter", [
