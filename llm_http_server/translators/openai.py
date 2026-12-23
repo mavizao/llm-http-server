@@ -3,7 +3,8 @@
 Responsibilities:
 - `POST /v1/chat/completions`: validate the body, translate `messages` and the parameters into a contract request, and
   answer a `chat.completion` or a stream of `chat.completion.chunk` ended by `data: [DONE]`.
-- `POST /v1/completions`: legacy completions, with a text `prompt` only.
+- `POST /v1/completions`: legacy completions. An engine with `Capabilities.raw_prompt` takes the `prompt`, text or token
+  ids, without the chat template, and reports `logprobs` up to `Capabilities.max_logprobs`.
 - `GET /v1/models`: the models of the switch controller, the active one first.
 - `GET /health`: short state of the engine.
 - Errors always as `{"error": {"message", "type", "param", "code"}}`.
@@ -621,7 +622,7 @@ class _Generation:
         self._end = 0.0
 
     def events(self) -> Iterator[dict]:
-        """Iterate over the `thinking`, `text` and `tool_call` events.
+        """Iterate over the `thinking`, `text`, `tool_call` and `logprobs` events.
 
         @return Events in the order of the engine; at the end `reason` holds the `finish_reason`.
         @throws OpenAIError 400 for a refusal after the start, 503 for a model switch, 500 for any other failure or a
@@ -634,7 +635,7 @@ class _Generation:
                 if kind == "start":
                     self.prompt_tokens = int(event.get("prompt_tokens", 0))
                     self.reused = int(event.get("reused_tokens", 0))
-                elif kind in ("thinking", "text", "tool_call"):
+                elif kind in ("thinking", "text", "tool_call", "logprobs"):
                     if self._first_delta is None:
                         self._first_delta = time.monotonic()
                     yield event
@@ -863,28 +864,99 @@ def chat_completions(context: dict) -> dict:
         "usage": generation.usage(), "timings": generation.timings()}}
 
 
-def _legacy_prompt(body: dict) -> str:
+def _legacy_prompt(body: dict, engine: Engine) -> str | list[int]:
     """Read the `prompt` of the legacy completions.
 
     @param body Request body.
-    @return Text; a list with a single string is accepted.
-    @throws OpenAIError 400 for tokens, several prompts or an unsupported option.
+    @param engine Engine of the route.
+    @return Text or token ids; a list with a single prompt is accepted.
+    @throws OpenAIError 400 for an empty or malformed prompt, several prompts, token ids on an engine without
+            `raw_prompt`, or an unsupported option.
     """
     prompt = body.get("prompt")
-    if isinstance(prompt, list) and len(prompt) == 1:
+    if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], (str, list)):
         prompt = prompt[0]
-    if not isinstance(prompt, str):
-        raise OpenAIError(400, "`prompt` must be a string (or a list with a single string); tokens are not accepted.",
+    is_ids = (isinstance(prompt, list) and bool(prompt)
+              and all(isinstance(item, int) and not isinstance(item, bool) and item >= 0 for item in prompt))
+    if not isinstance(prompt, str) and not is_ids:
+        raise OpenAIError(400, "`prompt` must be a single prompt: a string or a list of token ids.",
                           code="invalid_value", parameter="prompt")
+    if is_ids and not engine.capabilities.raw_prompt:
+        raise OpenAIError(400, "This engine does not accept token ids in `prompt`; send a string.",
+                          code="unsupported_value", parameter="prompt")
+    if not prompt and engine.capabilities.raw_prompt:
+        raise OpenAIError(400, "`prompt` must not be empty.", code="invalid_value", parameter="prompt")
     if body.get("echo"):
         raise OpenAIError(400, "`echo` is not supported.", code="unsupported_value", parameter="echo")
     if body.get("suffix"):
         raise OpenAIError(400, "`suffix` is not supported.", code="unsupported_value", parameter="suffix")
-    if body.get("logprobs") is not None:
-        raise OpenAIError(400, "`logprobs` is not supported.", code="unsupported_value", parameter="logprobs")
     if body.get("best_of") not in (None, 1):
         raise OpenAIError(400, "`best_of` must be 1.", code="unsupported_value", parameter="best_of")
     return prompt
+
+
+def _read_logprobs(body: dict, engine: Engine) -> int | None:
+    """Read how many log probabilities per token the client wants from the legacy completions.
+
+    @param body Request body.
+    @param engine Engine of the route.
+    @return Alternatives per token, or None when the client asks for none.
+    @throws OpenAIError 400 for a wrong type, a value out of range or an engine without them.
+    @llmdoc `logprobs: N` is the form of this route. `logprobs: true` with `top_logprobs: N`, the form of the chat route, is
+            also accepted, because the other local servers accept it here. An integer `logprobs` wins over `top_logprobs`.
+    """
+    value, parameter = body.get("logprobs"), "logprobs"
+    if value is None or value is False:
+        return None
+    if value is True:
+        value, parameter = body.get("top_logprobs"), "top_logprobs"
+        if value is None:
+            value = 0
+    largest = engine.capabilities.max_logprobs
+    if not largest:
+        raise OpenAIError(400, "This engine does not report `logprobs`.", code="unsupported_value", parameter="logprobs")
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= largest:
+        raise OpenAIError(400, f"`{parameter}` must be an integer between 0 and {largest}.", code="invalid_value",
+                          parameter=parameter)
+    return value
+
+
+class _LegacyLogprobs:
+    """Builds the `logprobs` objects of the legacy completions from the `logprobs` events of the engine."""
+
+    def __init__(self) -> None:
+        """Start before the first token."""
+        self._offset = 0
+        self._waiting: list[dict] = []
+
+    def add(self, event: dict) -> None:
+        """Keep the tokens of an event until the next answer block.
+
+        @param event `logprobs` event.
+        """
+        self._waiting.extend(event["tokens"])
+
+    def take(self) -> dict | None:
+        """Build the object of the tokens waiting and forget them.
+
+        @return `tokens`, `token_logprobs`, `top_logprobs` and `text_offset`, or None without waiting tokens.
+        @llmdoc `top_logprobs` has the generated token too, so it may have one entry more than asked. Tokens with the same
+                text share one entry, the most likely, as in the other servers.
+        """
+        if not self._waiting:
+            return None
+        result: dict[str, list] = {"tokens": [], "token_logprobs": [], "top_logprobs": [], "text_offset": []}
+        for item in self._waiting:
+            best: dict[str, float] = {}
+            for text, logprob in [*item["top"], (item["token"], item["logprob"])]:
+                best[text] = max(logprob, best.get(text, logprob))
+            result["tokens"].append(item["token"])
+            result["token_logprobs"].append(item["logprob"])
+            result["top_logprobs"].append(best)
+            result["text_offset"].append(self._offset)
+            self._offset += len(item["token"])
+        self._waiting = []
+        return result
 
 
 def _legacy_stream(generation: _Generation, identifier: str, created: int, include_usage: bool, model: str) -> Iterator[str]:
@@ -895,9 +967,11 @@ def _legacy_stream(generation: _Generation, identifier: str, created: int, inclu
     @param created Creation time (Unix seconds).
     @param include_usage True to end with a usage chunk.
     @param model Active model.
-    @return `text_completion` chunks and `[DONE]`; errors as in the chat stream. A thinking chunk has an empty `text`.
+    @return `text_completion` chunks and `[DONE]`; errors as in the chat stream. A thinking chunk has an empty `text`. The
+            log probabilities of the tokens since the last chunk go with the next one.
     """
     base = {"id": identifier, "object": "text_completion", "created": created, "model": model}
+    logprobs = _LegacyLogprobs()
 
     def chunk(text: str, reason: str | None = None, thinking: str = "") -> str:
         """Build a chunk with a single choice.
@@ -907,14 +981,16 @@ def _legacy_stream(generation: _Generation, identifier: str, created: int, inclu
         @param thinking Thinking text; empty adds no field.
         @return SSE block.
         """
-        choice = {"index": 0, "text": text, "logprobs": None, "finish_reason": reason}
+        choice = {"index": 0, "text": text, "logprobs": logprobs.take(), "finish_reason": reason}
         if thinking:
             choice["reasoning_content"] = thinking
         return _sse_block({**base, "choices": [choice]})
 
     try:
         for event in generation.events():
-            if event.get("delta"):
+            if event["type"] == "logprobs":
+                logprobs.add(event)
+            elif event.get("delta"):
                 yield (chunk("", thinking=event["delta"]) if event["type"] == "thinking"
                        else chunk(event["delta"]))
     except OpenAIError as error:
@@ -931,15 +1007,24 @@ def completions(context: dict) -> dict:
 
     @param context Route context.
     @return JSON or SSE response.
-    @llmdoc The prompt goes to the engine as a single `user` message, with the default thinking of the engine.
+    @llmdoc An engine with `raw_prompt` gets the prompt as it came, without the chat template and with the sampling
+            defaults of an answer without thinking. In the others the text goes as a single `user` message, with the
+            default thinking of the engine.
     """
     engine = context["engine"]
     try:
         body, model = _read_body(context)
         identifier = f"cmpl-{uuid.uuid4().hex}"
-        request = {"id": identifier, "model": model, "system": "",
-                   "messages": [{"role": "user", "content": _legacy_prompt(body)}]}
-        request.update(_read_parameters(body, engine, thinking_active(request, engine.capabilities)))
+        prompt, wanted_logprobs = _legacy_prompt(body, engine), _read_logprobs(body, engine)
+        if engine.capabilities.raw_prompt:
+            request = {"id": identifier, "model": model, "prompt": prompt}
+            thinking = False
+        else:
+            request = {"id": identifier, "model": model, "system": "", "messages": [{"role": "user", "content": prompt}]}
+            thinking = thinking_active(request, engine.capabilities)
+        request.update(_read_parameters(body, engine, thinking))
+        if wanted_logprobs is not None:
+            request["logprobs"] = wanted_logprobs
         stream, include_usage = _read_stream(body)
         _check_in_engine(engine, request)
         generation = _Generation(context, request, stream)
@@ -954,10 +1039,14 @@ def completions(context: dict) -> dict:
         events = list(generation.events())
     except OpenAIError as error:
         return _error_response(error)
-    choice = {"index": 0, "text": _join(events, "text"), "logprobs": None, "finish_reason": generation.reason}
-    thinking = _join(events, "thinking")
-    if thinking:
-        choice["reasoning_content"] = thinking
+    logprobs = _LegacyLogprobs()
+    for event in events:
+        if event["type"] == "logprobs":
+            logprobs.add(event)
+    choice = {"index": 0, "text": _join(events, "text"), "logprobs": logprobs.take(), "finish_reason": generation.reason}
+    thinking_text = _join(events, "thinking")
+    if thinking_text:
+        choice["reasoning_content"] = thinking_text
     return {"status": 200, "headers": {}, "json": {
         "id": identifier, "object": "text_completion", "created": created, "model": model, "choices": [choice],
         "usage": generation.usage(), "timings": generation.timings()}}

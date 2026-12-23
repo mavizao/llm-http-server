@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0 (unreleased)
+
+- `/v1/completions` can hand the prompt to the engine as it came, without the chat template, as text or as a list of token
+  ids. It needs an engine that declares `Capabilities.raw_prompt`; the others keep getting the text as a `user` message.
+- `/v1/completions` answers `logprobs`, asked with `logprobs: N` or with `logprobs: true` and `top_logprobs: N`, in an engine
+  that declares `Capabilities.max_logprobs`.
+- `ignore_eos` and `cache_prompt` are accepted by both OpenAI routes and by the Anthropic API, and reach an engine that
+  declares them in `Capabilities.parameters`.
+
 ## 1.1.0 (2026-12-22)
 
 - `min_p`, from 0 to 1, is accepted by both APIs and reaches an engine that declares it in `Capabilities.parameters`. The

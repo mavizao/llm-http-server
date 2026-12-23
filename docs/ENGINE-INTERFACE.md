@@ -26,14 +26,30 @@ treat them as part of the public API.
 | `slots` | Simultaneous generations |
 | `max_context` | Context tokens per slot |
 | `media` | Media the engine reads: `image`, `video`, `pdf` (scanned) |
-| `parameters` | Optional request parameters it uses: `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `thinking_budget`, `anti_loop` |
+| `parameters` | Optional request parameters it uses: `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `thinking_budget`, `anti_loop`, `ignore_eos`, `cache_prompt` |
 | `default_thinking` | Thinking on when the client does not choose |
 | `thinking_efforts` | Thinking efforts it accepts: `low`, `medium` and `xhigh`, or `low`, `high` and `max` |
 | `thinking_effort_labels` | Names the chat shows for those efforts, such as `{"medium": "High"}`; without a name, the usual one |
 | `default_max_tokens`, `max_output_tokens` | Default and largest output |
 | `max_media_tokens` | Media tokens per request, or None |
+| `raw_prompt` | The engine takes the `prompt` of `/v1/completions` without the chat template |
+| `max_logprobs` | Largest `logprobs` of `/v1/completions`; 0 when the engine does not report them |
 
 A parameter outside `parameters` is validated, then ignored. The chat page enables attachments from `media`.
+
+## Raw completions
+
+With `raw_prompt`, `/v1/completions` hands over a request with `prompt` (text or a list of token ids) in place of `system` and
+`messages`. The engine tokenizes the text without the chat template and without adding a token, and sends the output as
+plain `text`, without going through `parse_events`. Without `raw_prompt` the text goes as one `user` message and token ids are
+refused.
+
+When the request has `logprobs`, the engine sends a `logprobs` event before the text of the same tokens, with one item per
+generated token: its text, its log probability and the `logprobs` most likely tokens. The values come from the
+distribution of the model, before temperature, `top_p` and `top_k`.
+
+`ignore_eos` and `cache_prompt: false` make measurements repeatable: an answer of exactly `max_tokens` tokens and a prompt
+computed from the start.
 
 ## Methods
 

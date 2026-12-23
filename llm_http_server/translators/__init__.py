@@ -114,6 +114,8 @@ def read_sampling(body: dict, engine: Engine, thinking: bool, max_temperature: f
         "presence_penalty": _number(body, "presence_penalty", -2, 2),
         "thinking_budget": body.get("thinking_budget"),
         "anti_loop": body.get("anti_loop"),
+        "ignore_eos": body.get("ignore_eos"),
+        "cache_prompt": body.get("cache_prompt"),
     }
     if fields["top_k"] is not None and not (_integer(fields["top_k"]) and 0 <= fields["top_k"] <= TOP_K_MAX):
         raise InvalidParameter("top_k", f"must be an integer between 0 and {TOP_K_MAX}")
@@ -122,8 +124,9 @@ def read_sampling(body: dict, engine: Engine, thinking: bool, max_temperature: f
     if fields["thinking_budget"] is not None and not (_integer(fields["thinking_budget"])
                                                       and fields["thinking_budget"] > 0):
         raise InvalidParameter("thinking_budget", "must be an integer greater than zero")
-    if fields["anti_loop"] is not None and not isinstance(fields["anti_loop"], bool):
-        raise InvalidParameter("anti_loop", "must be a boolean", type_error=True)
+    for name in ("anti_loop", "ignore_eos", "cache_prompt"):
+        if fields[name] is not None and not isinstance(fields[name], bool):
+            raise InvalidParameter(name, "must be a boolean", type_error=True)
 
     if any(body.get(name) is None for name in FIELDS_WITH_DEFAULT):
         try:

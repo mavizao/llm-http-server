@@ -27,6 +27,18 @@ Request (`Request`)::
      "single_call": false,
      "template_variables": {"enable_thinking": true, "reasoning_effort": "medium"}}
 
+Raw completion (`POST /v1/completions` on an engine with `Capabilities.raw_prompt`)::
+
+    {"id": "cmpl-01", "model": "model id", "prompt": "text" | [token ids], "logprobs": 20, ...}
+
+- `prompt` replaces `system`, `messages`, `tools` and `template_variables`, which are absent. The engine tokenizes the text
+  without the chat template and without adding any token, or takes the ids as they are. The output is plain text: no
+  thinking and no tool calls are read from it.
+- `logprobs` is present only when the client asks for it: how many of the most likely tokens to report per position, from
+  0 to `Capabilities.max_logprobs`.
+- `ignore_eos` keeps generating after an end token, until `max_tokens`; `cache_prompt: false` computes the whole prompt,
+  without reusing a cached prefix. Both are optional parameters and also reach chat requests.
+
 - `content` is text or, in `user` and `tool` messages that carry media, the ordered list of parts
   `{"type": "text", "text": str}` and `{"type": "media", "media": object}`. `object` is whatever
   `Engine.prepare_media` returned for that item.
@@ -41,8 +53,13 @@ Events yielded by `Engine.generate`, in order::
     {"type": "phase", "phase": "reading", "progress": 0.0..1.0}
     {"type": "phase", "phase": "generating"}
     {"type": "thinking", "delta"} | {"type": "text", "delta"} | {"type": "tool_call", "id", "name", "arguments"}
+    {"type": "logprobs", "tokens": [{"token": str, "logprob": float, "top": [(str, float), ...]}]}
     {"type": "end", "reason": one of END_REASONS, "output_tokens", "metrics": {...}}
     {"type": "error", "message", "invalid_request"?: true, "refusal"?: str, "tokens_needed"?: int}
+
+`logprobs` only exists in a request that asked for it: one item per generated token, the end token included, before the
+`text` those tokens produce. `logprob` is the natural logarithm of the probability of the token in the distribution of the
+model, before temperature and any cut, and `top` has the most likely tokens, best first.
 
 `end` may also carry `real_engine`, `batch`, `usage`, `matched_stop` and `tool_diagnostics`.
 
@@ -71,7 +88,7 @@ Event = dict[str, Any]
 State = dict[str, Any]
 """Engine state in the contract format (see the module documentation)."""
 
-EVENT_TYPES = ("start", "phase", "thinking", "text", "tool_call", "end", "error")
+EVENT_TYPES = ("start", "phase", "thinking", "text", "tool_call", "logprobs", "end", "error")
 PHASES = ("reading", "generating")
 END_REASONS = ("end_turn", "max_tokens", "stop_sequence", "tool_call")
 STATES = ("idle", "reading", "generating", "queued", "error")
@@ -79,7 +96,8 @@ ROLES = ("system", "user", "assistant", "tool")
 METRICS_KEYS = ("prefill_tok_s", "decode_tok_s", "ttft_ms", "time_per_token_ms", "mtp_acceptance", "engram_misses",
                 "engram_wait_ms", "duration_ms")
 MEDIA_TYPES = ("image", "video", "pdf")
-OPTIONAL_PARAMETERS = ("top_p", "top_k", "min_p", "seed", "presence_penalty", "thinking_budget", "anti_loop")
+OPTIONAL_PARAMETERS = ("top_p", "top_k", "min_p", "seed", "presence_penalty", "thinking_budget", "anti_loop", "ignore_eos",
+                       "cache_prompt")
 """Request parameters an engine may support. One that is not in `Capabilities.parameters` is accepted from the client,
 validated and ignored."""
 
@@ -183,7 +201,9 @@ class Capabilities:
     @llmdoc `max_context` is per slot. `max_media_tokens` limits the media tokens of one request (None = only the
             context limits them). The chat page enables its attachment buttons from `media`. `thinking_effort_labels` maps an
             effort of `thinking_efforts` to the name the pages show, for a model that calls its levels something
-            else; the API keeps the values of `thinking_efforts`.
+            else; the API keeps the values of `thinking_efforts`. `raw_prompt` says the engine takes the `prompt` of a
+            raw completion, text or token ids; without it, `/v1/completions` sends the text as a `user` message.
+            `max_logprobs` is the largest `logprobs` of a raw completion, 0 when the engine does not report them.
     """
 
     slots: int
@@ -196,12 +216,19 @@ class Capabilities:
     max_output_tokens: int = MAX_OUTPUT
     max_media_tokens: int | None = None
     thinking_effort_labels: dict[str, str] = field(default_factory=dict)
+    raw_prompt: bool = False
+    max_logprobs: int = 0
 
     def __post_init__(self) -> None:
         """Validate the declaration, so a wrong adapter fails at startup.
 
-        @throws ValueError Non positive numbers, unknown media type or parameter, or a label of an effort not declared.
+        @throws ValueError Non positive numbers, unknown media type or parameter, a label of an effort not declared, or
+                log probabilities without raw prompts.
         """
+        if isinstance(self.max_logprobs, bool) or not isinstance(self.max_logprobs, int) or self.max_logprobs < 0:
+            raise ValueError(f"engine capabilities: max_logprobs must be an integer >= 0, got {self.max_logprobs!r}")
+        if self.max_logprobs and not self.raw_prompt:
+            raise ValueError("engine capabilities: max_logprobs needs raw_prompt")
         for name in ("slots", "max_context", "default_max_tokens", "max_output_tokens"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:

@@ -35,7 +35,7 @@ def main(arguments: list[str] | None = None) -> int:
     try:
         capabilities = Capabilities(slots=options.slots, max_context=options.context,
                                     media=frozenset(MEDIA_TYPES if options.media else ()),
-                                    parameters=frozenset(OPTIONAL_PARAMETERS))
+                                    parameters=frozenset(OPTIONAL_PARAMETERS), raw_prompt=True, max_logprobs=20)
     except ValueError as error:
         parser.error(str(error))
     composition = Composition(brand=DEMO_BRAND, engine=SimulatedEngine(capabilities=capabilities),

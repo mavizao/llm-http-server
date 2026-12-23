@@ -10,6 +10,7 @@ Responsibilities:
   `reused_tokens` and costs no prefill.
 - Read the media types declared in `capabilities.media`, each item counting a fixed number of tokens.
 - Interpret thinking and tool calls through `tools.parse_events`, like a real engine.
+- Accept raw prompts and report log probabilities of a made up distribution, when the capabilities declare them.
 - Fail on purpose in a chosen phase, to test the failure path.
 
 Time: every duration is computed in simulated time and the engine really sleeps `duration × time_scale`. With 1.0 the
@@ -24,6 +25,7 @@ Tokens: about 4 characters per token over the serialized prompt. It is an approx
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import random
@@ -298,6 +300,12 @@ class SimulatedEngine(Engine):
         """
         if not isinstance(request, dict):
             raise ValueError("request must be an object")
+        if "prompt" in request:
+            prompt = request["prompt"]
+            if not self.capabilities.raw_prompt or not prompt:
+                raise ValueError("raw prompt empty or not declared in the capabilities")
+            text = prompt if isinstance(prompt, str) else "".join(f"{item % 0x10000:04x}" for item in prompt)
+            return prepare_tools({}), text
         messages = request.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("request without messages")
@@ -386,12 +394,13 @@ class SimulatedEngine(Engine):
         if self.time_scale > 0 and simulated_seconds > 0:
             time.sleep(simulated_seconds * self.time_scale)
 
-    def _enter(self, request_id: str, prompt_text: str, prompt_tokens: int) -> int | None:
+    def _enter(self, request_id: str, prompt_text: str, prompt_tokens: int, use_cache: bool = True) -> int | None:
         """Take the free slot whose cache shares the longest beginning with the prompt.
 
         @param request_id Request id.
         @param prompt_text Serialized prompt.
         @param prompt_tokens Prompt tokens.
+        @param use_cache False computes the whole prompt (`cache_prompt: false`).
         @return Slot, or None when all are busy.
         """
         with self._lock:
@@ -400,7 +409,8 @@ class SimulatedEngine(Engine):
                 return None
             slot = max(free_slots, key=lambda v: _common_prefix(prompt_text, self._caches[v]))
             # At least one token is always computed.
-            base = min(_common_prefix(prompt_text, self._caches[slot]) // CHARS_PER_TOKEN, prompt_tokens - 1)
+            base = (min(_common_prefix(prompt_text, self._caches[slot]) // CHARS_PER_TOKEN, prompt_tokens - 1)
+                    if use_cache else 0)
             self._order += 1
             self._failed = False
             self._sequences[slot] = {
@@ -450,14 +460,16 @@ class SimulatedEngine(Engine):
             yield self._error(injected_error[1])
             return
         request_id = str(request.get("id") or "req_simulated")
-        slot = self._enter(request_id, prompt_text, prompt_tokens)
+        slot = self._enter(request_id, prompt_text, prompt_tokens, request.get("cache_prompt") is not False)
         if slot is None:
             yield {"type": "error", "message": "engine busy: the server core must queue requests"}
             return
         try:
-            yield from parse_events(
-                self._simulate(request, slot, prompt_text, prompt_tokens, max_tokens, injected_error), prepared,
-                thinking_active(request, self.capabilities))
+            events = self._simulate(request, slot, prompt_text, prompt_tokens, max_tokens, injected_error)
+            if "prompt" in request:
+                yield from events
+            else:
+                yield from parse_events(events, prepared, thinking_active(request, self.capabilities))
         finally:
             with self._lock:
                 self._sequences[slot] = None
@@ -502,6 +514,8 @@ class SimulatedEngine(Engine):
             natural_length, pieces = len(fixed_ones), iter(fixed_ones)
         else:
             natural_length, pieces = draw.randint(*self.answer_tokens), self._pieces(draw)
+        if request.get("ignore_eos"):
+            natural_length, pieces = max_tokens, itertools.chain(pieces, self._pieces(draw))
         self._update(slot, state="generating", progress=0.0)
         yield {"type": "phase", "phase": "generating"}
 
@@ -518,8 +532,11 @@ class SimulatedEngine(Engine):
             decode_time += interval
             if output_tokens == 0:
                 first_token = interval
-            accumulated += next(pieces)
+            piece = next(pieces)
+            accumulated += piece
             output_tokens += 1
+            if request.get("logprobs") is not None:
+                yield {"type": "logprobs", "tokens": [self._logprobs(piece, request["logprobs"])]}
             if injected_error and injected_error[0] == "generating" and output_tokens * 2 >= min(natural_length, max_tokens):
                 yield self._error(injected_error[1])
                 return
@@ -558,6 +575,17 @@ class SimulatedEngine(Engine):
             "engram_wait_ms": 0.0,
             "duration_ms": round((prefill_duration + decode_time) * 1000.0, 3),
         }, **({"matched_stop": stop_sequence} if reason == "stop_sequence" else {})}
+
+    @staticmethod
+    def _logprobs(piece: str, alternatives: int) -> dict[str, Any]:
+        """Build a distribution for a simulated token: each alternative has half the probability of the one before.
+
+        @param piece Text of the token.
+        @param alternatives Tokens wanted in `top`.
+        @return Item of a `logprobs` event, with the generated token as the most likely.
+        """
+        top = [(piece if rank == 0 else f"alternative{rank}", -(rank + 1) * math.log(2)) for rank in range(alternatives)]
+        return {"token": piece, "logprob": -math.log(2), "top": top}
 
     @staticmethod
     def _pieces(draw: random.Random) -> Iterator[str]:
