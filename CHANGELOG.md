@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.0 (unreleased)
+## 1.2.0 (2026-12-23)
 
 - `/v1/completions` can hand the prompt to the engine as it came, without the chat template, as text or as a list of token
   ids. It needs an engine that declares `Capabilities.raw_prompt`; the others keep getting the text as a `user` message.
