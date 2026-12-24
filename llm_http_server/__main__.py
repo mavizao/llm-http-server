@@ -10,7 +10,7 @@ import argparse
 import sys
 
 from .app import add_options, run, options_from
-from .contract import OPTIONAL_PARAMETERS, MEDIA_TYPES, Capabilities, Composition, Brand
+from .contract import OPTIONAL_PARAMETERS, MEDIA_TYPES, STRUCTURED_OUTPUTS, Capabilities, Composition, Brand
 from .metrics.linux_readers import LinuxHostReader, AmdSysfsReader
 from .mock import SimulatedEngine
 
@@ -35,7 +35,9 @@ def main(arguments: list[str] | None = None) -> int:
     try:
         capabilities = Capabilities(slots=options.slots, max_context=options.context,
                                     media=frozenset(MEDIA_TYPES if options.media else ()),
-                                    parameters=frozenset(OPTIONAL_PARAMETERS), raw_prompt=True, max_logprobs=20)
+                                    parameters=frozenset(OPTIONAL_PARAMETERS), raw_prompt=True, max_logprobs=20,
+                                    thinking_history=True, structured_output=frozenset(STRUCTURED_OUTPUTS),
+                                    fill_in_middle=True)
     except ValueError as error:
         parser.error(str(error))
     composition = Composition(brand=DEMO_BRAND, engine=SimulatedEngine(capabilities=capabilities),

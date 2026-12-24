@@ -6,7 +6,7 @@ Responsibilities:
   decides what fits.
 - Extract PDF text page by page with `pypdf`; without it, with the `pdftotext` program; without both, with a small
   parser that handles simple files.
-- Tell a PDF with a text layer from a scanned one, for the API translators.
+- Tell a PDF with a text layer from a scanned one and from one that mixes both kinds of page (`read_pdf`).
 - Decode text files (UTF-8 with or without BOM, UTF-16 with BOM, CP1252) and refuse binary content.
 
 @package llm_http_server.core.attachments
@@ -26,7 +26,10 @@ import subprocess
 import tempfile
 import threading
 import zlib
+from dataclasses import dataclass
 from typing import Any, BinaryIO
+
+from .pdf_scan import find_scanned_pages
 
 ATTACHMENT_LIMIT_BYTES = 25 * 1024 * 1024
 STREAM_DECOMPRESSION_LIMIT_BYTES = 16 * 1024 * 1024
@@ -35,6 +38,9 @@ PDFTOTEXT_STDERR_LIMIT_BYTES = 4 * 1024
 PDFTOTEXT_TIMEOUT_S = 30.0
 MIN_ALNUM_TEXT_PAGE = 40
 """A page with fewer letters and digits than this has no useful text: only a page number or a header."""
+UNREAD_PAGE_NOTE = "[Note: this page has no text layer and was not read.]"
+UNREAD_IMAGE_NOTE = "[Note: only the text above was read; any image or drawing on this page was not.]"
+"""Notes that take the place of a scanned page when only the text of the file is used."""
 
 EXACT_CODE_NAMES = {
     "dockerfile": "dockerfile", "makefile": "makefile", ".env": "dotenv", ".gitignore": "ini", ".editorconfig": "ini",
@@ -373,30 +379,76 @@ def _extract_pdf_pages(data: bytes) -> tuple[list[str], str]:
     return _pure_python_pages(data), "internal"
 
 
-def _join_pages(pages: list[str]) -> str:
-    """Join the pages, with a `--- Page N ---` heading when there is more than one.
+@dataclass(frozen=True)
+class PdfContent:
+    """Text of a PDF and which of its pages are scanned.
 
-    @param pages Text of each page.
-    @return Single text, without the empty pages.
+    @llmdoc `pages` has the text of each page, empty for a page without any. `scanned_pages` has the numbers, starting at 1, of
+            the pages without useful text that draw something, such as a scan or a chart, in a file that also has pages with
+            useful text; it is empty in every other file. `is_scanned` says that the whole file is a scanned document.
     """
-    return "\n\n".join(f"--- Page {number} ---\n{text}" if len(pages) > 1 else text
-                       for number, text in enumerate(pages, start=1) if text)
+
+    pages: list[str]
+    scanned_pages: tuple[int, ...]
+    is_scanned: bool
+    extractor: str
+
+    def text(self) -> str:
+        """Join the pages, with a `--- Page N ---` heading when there is more than one.
+
+        @return Single text, without the blank pages and with a note in each scanned page of `scanned_pages`.
+        """
+        blocks = []
+        for number, text in enumerate(self.pages, start=1):
+            if number in self.scanned_pages:
+                text = f"{text}\n{UNREAD_IMAGE_NOTE}" if text else UNREAD_PAGE_NOTE
+            if text:
+                blocks.append(f"--- Page {number} ---\n{text}" if len(self.pages) > 1 else text)
+        return "\n\n".join(blocks)
+
+    def page_texts(self, header: str) -> tuple[str, ...]:
+        """Write what goes to the model for each page when the engine reads the scanned ones.
+
+        @param header Text before the first page, such as `[PDF: name]` and a line break.
+        @return Value of `Media.page_texts`: the heading and the text of a page with text, only the heading of a scanned one,
+                whose image comes after it, and an empty text for a blank one.
+        """
+        blocks = []
+        before = f"\n{header}"
+        for number, text in enumerate(self.pages, start=1):
+            is_scanned = number in self.scanned_pages
+            if not text and not is_scanned:
+                blocks.append("")
+                continue
+            blocks.append(f"{before}--- Page {number} ---\n{'' if is_scanned else text}")
+            before = "\n\n"
+        if self.pages[-1] and len(self.pages) not in self.scanned_pages:
+            blocks[-1] += "\n"
+        return tuple(blocks)
 
 
-def extract_pdf_text_or_flag_scanned(data: bytes) -> tuple[str | None, int, bool]:
-    """Extract the text of a PDF, or say that it is a scanned document.
+def read_pdf(data: bytes) -> PdfContent:
+    """Extract the text of a PDF and find its scanned pages.
 
     @param data PDF bytes.
-    @return (text, pages, False), or (None, pages, True) when at least half of the pages have no useful text.
+    @return Content of the file. A file is mixed when at least one page has useful text and another is scanned. Of the others, a
+            file with at least half of the pages without useful text is a scanned document.
     @throws AttachmentError 422 when the content is not a readable PDF.
+    @llmdoc Without `pypdf` nothing tells what a page draws, and every page without useful text counts as scanned in a file that
+            also has useful text. The internal extractor does not know which page a text came from, so it never points at one.
     """
     if not data:
         raise AttachmentError(422, "empty file")
-    pages, _extractor = _extract_pdf_pages(data)
-    without_text = sum(1 for text in pages if sum(map(str.isalnum, text)) < MIN_ALNUM_TEXT_PAGE)
-    if without_text * 2 >= len(pages):
-        return None, len(pages), True
-    return _join_pages(pages), len(pages), False
+    pages, extractor = _extract_pdf_pages(data)
+    without_text = [number for number, text in enumerate(pages, start=1)
+                    if sum(map(str.isalnum, text)) < MIN_ALNUM_TEXT_PAGE]
+    scanned: tuple[int, ...] = ()
+    if 0 < len(without_text) < len(pages) and extractor != "internal":
+        try:
+            scanned = find_scanned_pages(data, pages, without_text)
+        except ImportError:
+            scanned = tuple(without_text)
+    return PdfContent(pages, scanned, not scanned and len(without_text) * 2 >= len(pages), extractor)
 
 
 def _decode_text(data: bytes) -> str:
@@ -429,9 +481,10 @@ def extract_attachment(body: Any) -> dict[str, Any]:
     """Process the body of `POST /api/attachments/extract`.
 
     @param body JSON object with `name` and `content_base64`.
-    @return Text and metadata (`name`, `category`, `extension`, `language`, `size_bytes`, `pages`, `characters`, `original_characters`, `truncated`, `estimated_tokens`, `extractor`, `text`).
+    @return Text and metadata (`name`, `category`, `extension`, `language`, `size_bytes`, `pages`, `scanned_pages`, `characters`, `original_characters`, `truncated`, `estimated_tokens`, `extractor`, `text`).
     @throws AttachmentError With the HTTP status of the answer.
-    @llmdoc `truncated` is always false and stays in the answer for the clients that read it.
+    @llmdoc `truncated` is always false and stays in the answer for the clients that read it. `scanned_pages` counts the scanned
+            pages of a PDF that also has text, each with a note in `text`: a client whose model reads them sends the file itself.
     """
     if not isinstance(body, dict):
         raise AttachmentError(400, "the JSON body must be an object with name and content_base64")
@@ -444,10 +497,11 @@ def extract_attachment(body: Any) -> dict[str, Any]:
     is_pdf = extension == ".pdf" or data.lstrip().startswith(b"%PDF-")
     if not is_pdf and extension in BLOCKED_BINARY_EXTENSIONS:
         raise AttachmentError(415, f"unsupported extension {extension}; send text, source code or PDF files")
-    pages = None
+    pages, scanned_pages = None, 0
     if is_pdf:
-        list_, extractor = _extract_pdf_pages(data)
-        pages, text = len(list_), _join_pages(list_)
+        content = read_pdf(data)
+        pages, scanned_pages, extractor, text = (len(content.pages), len(content.scanned_pages), content.extractor,
+                                                 content.text())
         if not text:
             raise AttachmentError(422, "PDF without extractable text (it may be a scanned image document)")
         category, language = "pdf", "text"
@@ -458,6 +512,6 @@ def extract_attachment(body: Any) -> dict[str, Any]:
         language = EXACT_CODE_NAMES.get(lower_name) or CODE_EXTENSIONS.get(extension, "")
         category = "code" if language else "text"
     return {"name": name, "category": category, "extension": extension, "language": language,
-            "size_bytes": len(data), "pages": pages, "characters": len(text),
+            "size_bytes": len(data), "pages": pages, "scanned_pages": scanned_pages, "characters": len(text),
             "original_characters": len(text), "truncated": False, "estimated_tokens": max(1, (len(text) + 3) // 4),
             "extractor": extractor, "text": text}

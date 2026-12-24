@@ -21,11 +21,27 @@ Request (`Request`)::
      "max_tokens": 1024,                      # absent = engine default
      "temperature": 0.7, "stop": ["</end>"],
      "top_p", "top_k", "min_p", "seed", "presence_penalty", "thinking_budget", "anti_loop",   # only the ones declared
-                                                                                              # in Capabilities.parameters
+     "frequency_penalty", "repetition_penalty", "logit_bias",                                 # in Capabilities.parameters
+     "logprobs": 5,                           # only when the client asks for it
+     "response_format": {"type": "json_schema", "name": "answer", "schema": {...}, "strict": true},
      "tools": [{"type": "function", "function": {"name", "description", "parameters"}}],
      "tool_choice": {"type": "auto|required|specific", "name": "only for specific"},
      "single_call": false,
-     "template_variables": {"enable_thinking": true, "reasoning_effort": "medium"}}
+     "template_variables": {"enable_thinking": true, "reasoning_effort": "medium", "preserve_thinking": true,
+                            "add_vision_id": false}}
+
+Every field below is optional; an absent one keeps the default of the engine.
+
+- `seed`: 64-bit signed integer. `frequency_penalty`: from -2 to 2. `repetition_penalty`: from 0.01 to 2.
+  `logit_bias`: `dict[int, float]`, token id to a value from -100 to 100. `thinking_budget`: most tokens of thinking, 0 or
+  more; 0 closes the thinking at once. The translators leave out the values that change nothing (`frequency_penalty` 0,
+  `repetition_penalty` 1, an empty `logit_bias`), so the engine only sees a field that has work to do.
+- `response_format`: `{"type": "json_object"}`, or `{"type": "json_schema", "name": str, "schema": dict, "strict": bool}`.
+  Only the types of `Capabilities.structured_output` get here.
+- `logprobs`: how many of the most likely tokens to report per position, from 0 to `Capabilities.max_logprobs`, in a chat
+  request or in a raw completion.
+- `template_variables` only has the keys the client gave. `preserve_thinking` keeps the thinking of every turn of the
+  history in the prompt; `add_vision_id` numbers the images and the videos in it.
 
 Raw completion (`POST /v1/completions` on an engine with `Capabilities.raw_prompt`)::
 
@@ -34,10 +50,12 @@ Raw completion (`POST /v1/completions` on an engine with `Capabilities.raw_promp
 - `prompt` replaces `system`, `messages`, `tools` and `template_variables`, which are absent. The engine tokenizes the text
   without the chat template and without adding any token, or takes the ids as they are. The output is plain text: no
   thinking and no tool calls are read from it.
-- `logprobs` is present only when the client asks for it: how many of the most likely tokens to report per position, from
-  0 to `Capabilities.max_logprobs`.
+- `suffix`, on an engine with `Capabilities.fill_in_middle`, is the text that comes after the answer: the engine fills the
+  gap between `prompt` and `suffix`. It only comes with a text `prompt`, which may then be empty.
 - `ignore_eos` keeps generating after an end token, until `max_tokens`; `cache_prompt: false` computes the whole prompt,
   without reusing a cached prefix. Both are optional parameters and also reach chat requests.
+
+Messages:
 
 - `content` is text or, in `user` and `tool` messages that carry media, the ordered list of parts
   `{"type": "text", "text": str}` and `{"type": "media", "media": object}`. `object` is whatever
@@ -46,6 +64,8 @@ Raw completion (`POST /v1/completions` on an engine with `Capabilities.raw_promp
   before it stays identical between turns. The engine adapter renders it in the form its chat template accepts.
 - An `assistant` message may carry `tool_calls` (`[{"id", "name", "arguments": dict}]`); a `tool` message carries
   `tool_call_id`.
+- An `assistant` message may carry `thinking`, the text of the thinking of that answer as the engine sent it, without
+  marks. It is never empty, and only comes to an engine with `Capabilities.thinking_history`.
 
 Events yielded by `Engine.generate`, in order::
 
@@ -68,7 +88,8 @@ State returned by `Engine.state()` (required keys)::
     {"state": one of STATES, "context_used": int, "max_context": int, "current_request": dict | None,
      "model": "real model id", "model_name": "display name", "active_model": {"id": "real model id", "name": ...}}
 
-Optional keys: `sequences`, `prefix_cache`, `real_engine` and `batch`. Engine specific telemetry may be added under
+Optional keys: `engine_version` (name and version of the loaded engine, shown in the dashboard), `sequences`, `prefix_cache`,
+`real_engine` and `batch`. The server adds its own version as `server_version`. Engine specific telemetry may be added under
 English keys, which pass through unchanged.
 
 @package llm_http_server.contract
@@ -96,13 +117,22 @@ ROLES = ("system", "user", "assistant", "tool")
 METRICS_KEYS = ("prefill_tok_s", "decode_tok_s", "ttft_ms", "time_per_token_ms", "mtp_acceptance", "engram_misses",
                 "engram_wait_ms", "duration_ms")
 MEDIA_TYPES = ("image", "video", "pdf")
+MEDIA_OPTIONS = ("fps", "max_frames", "do_sample_frames", "min_pixels", "max_pixels")
+"""Keys of `Media.options`."""
+EXTENDED_PARAMETERS = ("frequency_penalty", "repetition_penalty", "logit_bias")
+"""Optional parameters added in version 1.3.0 (see `Capabilities.extended`)."""
 OPTIONAL_PARAMETERS = ("top_p", "top_k", "min_p", "seed", "presence_penalty", "thinking_budget", "anti_loop", "ignore_eos",
-                       "cache_prompt")
-"""Request parameters an engine may support. One that is not in `Capabilities.parameters` is accepted from the client,
-validated and ignored."""
+                       "cache_prompt", *EXTENDED_PARAMETERS)
+"""Request parameters an engine may support. One that is not in `Capabilities.parameters` is accepted from the client and
+ignored, and the answer names it in the IGNORED_HEADER header."""
+IGNORED_HEADER = "x-ignored-parameters"
+"""Response header with the names of the parameters of the request that had no effect, separated by commas."""
+STRUCTURED_OUTPUTS = ("json_object", "json_schema")
+"""Types of `response_format` an engine may support."""
 
 DEFAULT_MAX_TOKENS = 16384
 MAX_OUTPUT = 32000
+"""Default of `Capabilities.max_output_tokens`, and the most output `output_budget` demands room for."""
 
 REFUSAL_CONTEXT_EXCEEDED = "context_exceeded"
 REFUSAL_ENGINE = "engine_refusal"
@@ -185,13 +215,24 @@ class Media:
     """Media item already validated by the server: inline data, accepted MIME type and size within the limits.
 
     @llmdoc `data` holds the decoded bytes. The server never fetches a URL, so an item always comes from the request
-            body. A PDF only gets here when it has no usable text layer; one with text is converted to text before.
+            body. A PDF only gets here when it has scanned pages; one with text in every page is converted to text before.
+            `options` has the keys of MEDIA_OPTIONS the client gave, already validated: `fps` (float above 0), `max_frames`
+            (int >= 1) and `do_sample_frames` (bool) only in a video, and `min_pixels` and `max_pixels` (int >= 1) in any
+            item. Empty means the defaults of the engine.
+
+            `page_texts` and `scanned_pages` are only filled in a PDF that mixes pages with text and scanned pages. For each
+            page of the file, in order, the engine writes its entry of `page_texts` as it is, with no separator of its own,
+            and then the image of the page when its number, starting at 1, is in `scanned_pages`. An engine that ignores both
+            and reads every page as an image loses nothing.
     """
 
     kind: str
     mime: str
     data: bytes
     name: str | None = None
+    options: dict[str, Any] = field(default_factory=dict)
+    page_texts: tuple[str, ...] = ()
+    scanned_pages: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -203,7 +244,10 @@ class Capabilities:
             effort of `thinking_efforts` to the name the pages show, for a model that calls its levels something
             else; the API keeps the values of `thinking_efforts`. `raw_prompt` says the engine takes the `prompt` of a
             raw completion, text or token ids; without it, `/v1/completions` sends the text as a `user` message.
-            `max_logprobs` is the largest `logprobs` of a raw completion, 0 when the engine does not report them.
+            `max_logprobs` is the largest `logprobs` of a request, 0 when the engine does not report them.
+            `thinking_history` says the engine puts the thinking of the previous answers in the prompt, and takes
+            `preserve_thinking`. `structured_output` has the types of `response_format` it obeys. `fill_in_middle` says it
+            takes `suffix` in a raw completion.
     """
 
     slots: int
@@ -218,17 +262,33 @@ class Capabilities:
     thinking_effort_labels: dict[str, str] = field(default_factory=dict)
     raw_prompt: bool = False
     max_logprobs: int = 0
+    thinking_history: bool = False
+    structured_output: frozenset[str] = frozenset()
+    fill_in_middle: bool = False
+
+    @property
+    def extended(self) -> bool:
+        """Say whether the engine was written for version 1.3.0 or later of this contract.
+
+        @return True when it declares any capability added in 1.3.0: `thinking_history`, `structured_output`,
+                `fill_in_middle` or one of EXTENDED_PARAMETERS.
+        @llmdoc An engine written before may already declare `thinking_budget` or `max_logprobs`, but it never got them from
+                an Anthropic `budget_tokens` or from a chat request, and it never saw several choices per request. For it the
+                translators keep the behaviour of 1.2.0, and only name in the answer what they ignored.
+        """
+        return bool(self.thinking_history or self.structured_output or self.fill_in_middle
+                    or self.parameters & frozenset(EXTENDED_PARAMETERS))
 
     def __post_init__(self) -> None:
         """Validate the declaration, so a wrong adapter fails at startup.
 
-        @throws ValueError Non positive numbers, unknown media type or parameter, a label of an effort not declared, or
-                log probabilities without raw prompts.
+        @throws ValueError Non positive numbers, unknown media type, parameter or structured output, a label of an effort
+                not declared, or `fill_in_middle` without raw prompts.
         """
         if isinstance(self.max_logprobs, bool) or not isinstance(self.max_logprobs, int) or self.max_logprobs < 0:
             raise ValueError(f"engine capabilities: max_logprobs must be an integer >= 0, got {self.max_logprobs!r}")
-        if self.max_logprobs and not self.raw_prompt:
-            raise ValueError("engine capabilities: max_logprobs needs raw_prompt")
+        if self.fill_in_middle and not self.raw_prompt:
+            raise ValueError("engine capabilities: fill_in_middle needs raw_prompt")
         for name in ("slots", "max_context", "default_max_tokens", "max_output_tokens"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -236,6 +296,7 @@ class Capabilities:
         if self.max_media_tokens is not None and self.max_media_tokens < 1:
             raise ValueError(f"engine capabilities: max_media_tokens must be >= 1, got {self.max_media_tokens!r}")
         for name, accepted in (("media", MEDIA_TYPES), ("parameters", OPTIONAL_PARAMETERS),
+                               ("structured_output", STRUCTURED_OUTPUTS),
                                ("thinking_effort_labels", self.thinking_efforts)):
             unexpected = sorted(set(getattr(self, name)) - set(accepted))
             if unexpected:
@@ -291,9 +352,12 @@ def output_budget(prompt_tokens: int, max_tokens: int | None, capabilities: Capa
     @param max_tokens Limit asked by the client, or None for the engine default.
     @param capabilities Capabilities of the engine.
     @return Output tokens the generation may use.
-    @throws InvalidRequest `context_exceeded` when prompt and output do not fit the context.
-    @llmdoc A limit above `max_output_tokens` is reduced to it, never refused: coding clients routinely ask for more. Without
-            a limit, the default is reduced to the free context, and only a prompt that leaves no room is refused.
+    @throws InvalidRequest `context_exceeded` when the prompt and the output asked for, counted up to MAX_OUTPUT, do not fit
+            the context.
+    @llmdoc A limit above `max_output_tokens` is reduced to it, never refused: coding clients routinely ask for more. The part
+            above MAX_OUTPUT is reduced to the free context, so an engine that raises `max_output_tokens` never refuses a
+            request it used to accept. Without a limit, the default is reduced to the free context, and only a prompt that
+            leaves no room is refused.
     """
     context = capabilities.max_context
     if max_tokens is None:
@@ -304,13 +368,14 @@ def output_budget(prompt_tokens: int, max_tokens: int | None, capabilities: Capa
                                  f"{context} tokens; shorten the prompt", tokens_needed=prompt_tokens + 1)
         return min(capabilities.default_max_tokens, capabilities.max_output_tokens, free)
     effective = min(max_tokens, capabilities.max_output_tokens)
-    needed = prompt_tokens + effective
+    required = min(effective, MAX_OUTPUT)
+    needed = prompt_tokens + required
     if needed > context:
         raise InvalidRequest(REFUSAL_CONTEXT_EXCEEDED,
-                             f"prompt of {prompt_tokens} tokens + max_tokens {effective} = {needed} tokens, above the "
+                             f"prompt of {prompt_tokens} tokens + max_tokens {required} = {needed} tokens, above the "
                              f"context of {context} tokens; shorten the prompt or lower max_tokens",
                              tokens_needed=needed)
-    return effective
+    return min(effective, context - prompt_tokens)
 
 
 def resolve_prompt_tokens(prompt_tokens: int, reused: int, end: Event) -> tuple[int, int]:

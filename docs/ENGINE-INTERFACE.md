@@ -25,17 +25,43 @@ treat them as part of the public API.
 |---|---|
 | `slots` | Simultaneous generations |
 | `max_context` | Context tokens per slot |
-| `media` | Media the engine reads: `image`, `video`, `pdf` (scanned) |
-| `parameters` | Optional request parameters it uses: `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `thinking_budget`, `anti_loop`, `ignore_eos`, `cache_prompt` |
+| `media` | Media the engine reads: `image`, `video`, `pdf` (scanned pages) |
+| `parameters` | Optional request parameters it uses: `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `thinking_budget`, `anti_loop`, `ignore_eos`, `cache_prompt`, `frequency_penalty`, `repetition_penalty`, `logit_bias` |
 | `default_thinking` | Thinking on when the client does not choose |
 | `thinking_efforts` | Thinking efforts it accepts: `low`, `medium` and `xhigh`, or `low`, `high` and `max` |
 | `thinking_effort_labels` | Names the chat shows for those efforts, such as `{"medium": "High"}`; without a name, the usual one |
 | `default_max_tokens`, `max_output_tokens` | Default and largest output |
 | `max_media_tokens` | Media tokens per request, or None |
 | `raw_prompt` | The engine takes the `prompt` of `/v1/completions` without the chat template |
-| `max_logprobs` | Largest `logprobs` of `/v1/completions`; 0 when the engine does not report them |
+| `max_logprobs` | Largest `logprobs` of a request, in a chat or in `/v1/completions`; 0 when the engine does not report them |
+| `thinking_history` | The engine puts the `thinking` of the previous answers in the prompt, and takes `preserve_thinking` |
+| `structured_output` | Types of `response_format` it obeys: `json_object`, `json_schema` |
+| `fill_in_middle` | It takes `suffix` in a raw completion; needs `raw_prompt` |
 
-A parameter outside `parameters` is validated, then ignored. The chat page enables attachments from `media`.
+A parameter outside `parameters` is ignored, and the answer names it in the `x-ignored-parameters` header. The chat page
+enables attachments from `media`.
+
+An engine that declares `thinking_history`, `structured_output`, `fill_in_middle`, `frequency_penalty`, `repetition_penalty` or
+`logit_bias` is `extended`: it was written for version 1.3.0. Only such an engine gets `thinking_budget` from the Anthropic API,
+`logprobs` in a chat, `template_variables` other than `enable_thinking` and `reasoning_effort`, media options, and requests with
+`n` above 1. For the others everything works as in 1.2.0.
+
+`max_output_tokens` may be as large as the model allows. `output_budget` only refuses a request when the prompt and the output
+it asks for, counted up to 32,000 tokens, do not fit the context; above that the limit is cut to the free context.
+
+## What a request may carry
+
+Every field is optional, and an engine only sees the ones it declares. `llm_http_server.contract` has the exact forms.
+
+- `seed`, `frequency_penalty`, `repetition_penalty`, `logit_bias` and `thinking_budget`. A value that changes nothing, such as
+  `frequency_penalty` 0, stays out of the request, so a plain request can keep the fast path of the engine.
+- `response_format`. With thinking on, the format is about the answer, after the thinking. With tools, a tool call is a valid
+  answer too.
+- `thinking` in an `assistant` message: the text the engine sent in the `thinking` events of that answer.
+- `template_variables`: `enable_thinking`, `reasoning_effort`, `preserve_thinking` and `add_vision_id`, only the ones given.
+
+A request with `n` above 1 becomes several generations at the same time, each with its own `id`. They share the messages and the
+objects returned by `prepare_media`, so an engine must not change them.
 
 ## Raw completions
 
@@ -44,7 +70,9 @@ With `raw_prompt`, `/v1/completions` hands over a request with `prompt` (text or
 plain `text`, without going through `parse_events`. Without `raw_prompt` the text goes as one `user` message and token ids are
 refused.
 
-When the request has `logprobs`, the engine sends a `logprobs` event before the text of the same tokens, with one item per
+With `fill_in_middle`, the request may also have `suffix`, and the answer is the text that goes between `prompt` and `suffix`.
+
+When a request, raw or not, has `logprobs`, the engine sends a `logprobs` event before the text of the same tokens, with one item per
 generated token: its text, its log probability and the `logprobs` most likely tokens. The values come from the
 distribution of the model, before temperature, `top_p` and `top_k`.
 
@@ -58,7 +86,7 @@ computed from the start.
 | `check_request(request)` | Before the response is opened. Raise `InvalidRequest` or `ValueError` to answer 400 |
 | `count_tokens(request)` | Token counting route |
 | `generate(request)` | Generation, inside a slot. Closing the iterator cancels it |
-| `state()` | Dashboard, health and metrics; must be cheap and thread safe |
+| `state()` | Dashboard, health and metrics; must be cheap and thread safe. An optional `engine_version`, such as `"My engine 1.2"`, appears in the dashboard |
 | `model_metadata()` | Every request; override it when `state()` is expensive |
 | `sampling_defaults(thinking)` | Values for the sampling fields the client omits |
 | `prepare_media(media_item, budget)` | Each media item, while the body is read |
@@ -82,9 +110,17 @@ must be safe while one is still running.
 ## Media
 
 The server only accepts inline data. It validates base64, MIME type and size (24 MiB per item, 42 MiB per request),
-converts a PDF with a text layer to text (25 MiB of text per request), and calls `prepare_media` for the rest. The engine reserves the tokens of the
+converts a PDF with text in its pages to text (25 MiB of text per request), and calls `prepare_media` for the rest. The engine reserves the tokens of the
 item with `budget.reserve(tokens)` as soon as it knows them, before decoding pixels, and returns any object it wants.
 That object comes back in the message as `{"type": "media", "media": object}`, in its original position between the texts.
+
+`Media.options` has what the client asked about the item: `fps`, `max_frames` and `do_sample_frames` in a video, `min_pixels` and
+`max_pixels` in any item. It is empty when the client asked nothing. Raise `MediaError` for a value the model cannot follow.
+
+A PDF that mixes pages with text and scanned pages comes with `Media.page_texts` and `Media.scanned_pages`. For each page, in
+order, the engine writes its entry of `page_texts` exactly as it is and then, when the number of the page (starting at 1) is
+in `scanned_pages`, the image of that page. An engine that ignores both fields and reads every page as an image still works.
+In a PDF that is scanned from end to end the two fields are empty.
 
 Markers such as `<|image_pad|>` are never added to the text, and never removed from it. An engine whose tokenizer would
 read them inside user text as special tokens must neutralize them itself.

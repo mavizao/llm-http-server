@@ -49,6 +49,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
+from urllib.parse import unquote
 
 from .reasoning import THINKING_END, MISTRAL_THINKING_END, split_thinking, partial_suffix
 
@@ -466,6 +467,49 @@ def convert_value(text: str, schema: Any) -> Any:
     raise ParseError("value outside the schema enum/const")
 
 
+def _referenced(reference: Any, root: Any) -> dict | None:
+    """Follow a local `$ref`.
+
+    @param reference Value of `$ref`.
+    @param root Schema the reference starts from.
+    @return Target schema, or None when it is not a local pointer to an object.
+    """
+    if not isinstance(reference, str) or not reference.startswith("#/"):
+        return None
+    target = root
+    for step in unquote(reference[2:]).split("/"):
+        target = target.get(step.replace("~1", "/").replace("~0", "~")) if isinstance(target, dict) else None
+    return target if isinstance(target, dict) else None
+
+
+def resolve_union(schema: Any, root: Any, _seen: set | None = None) -> Any:
+    """Replace the `$ref` branches of the `anyOf`/`oneOf` of a parameter schema by their targets.
+
+    @param schema Parameter schema, or None.
+    @param root `parameters` schema of the tool, which holds the definitions.
+    @return Copy with the branches in place, or the same schema when it has no union.
+    @llmdoc An optional field of Pydantic is a union of `$ref` and `null`; without the target, only `null` would be accepted.
+            Each reference is followed once, so a recursive schema ends. A `$ref` outside a union is left alone.
+    """
+    seen = set() if _seen is None else _seen
+    if not isinstance(schema, dict):
+        return schema
+    for key in ("anyOf", "oneOf"):
+        if not isinstance(schema.get(key), list):
+            continue
+        branches = []
+        for branch in schema[key]:
+            while isinstance(branch, dict) and isinstance(branch.get("$ref"), str) and branch["$ref"] not in seen:
+                target = _referenced(branch["$ref"], root)
+                if target is None:
+                    break
+                seen.add(branch["$ref"])
+                branch = {**target, **{name: value for name, value in branch.items() if name != "$ref"}}
+            branches.append(resolve_union(branch, root, seen))
+        schema = {**schema, key: branches}
+    return schema
+
+
 def _parameter_schema(parameter: str, schema: Any, where: str) -> Any:
     """Find the schema of one parameter of a call.
 
@@ -481,12 +525,12 @@ def _parameter_schema(parameter: str, schema: Any, where: str) -> Any:
     properties = schema.get("properties")
     has_properties = isinstance(properties, dict)
     if has_properties and parameter in properties:
-        return properties[parameter]
+        return resolve_union(properties[parameter], schema)
     additional = schema.get("additionalProperties", not has_properties)
     if additional is True:
         return None
     if isinstance(additional, dict):
-        return additional
+        return resolve_union(additional, schema)
     raise ParseError(f"{where} outside the schema")
 
 

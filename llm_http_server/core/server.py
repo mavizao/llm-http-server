@@ -31,7 +31,7 @@ from typing import Any, Callable, Iterator
 from urllib.parse import parse_qs, urlsplit
 
 from .. import __version__
-from ..contract import MEDIA_TYPES, Brand, Engine, ModelSwitchError, State, SwitchController
+from ..contract import IGNORED_HEADER, MEDIA_TYPES, Brand, Engine, ModelSwitchError, State, SwitchController
 from ..metrics.live_throughput import ThroughputSampler
 from . import attachments
 from .queue import MultiplexedQueue
@@ -287,6 +287,7 @@ class HTTPHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if self.server.policy.origin_allowed(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Expose-Headers", IGNORED_HEADER)
             self.send_header("Vary", "Origin")
 
     def _refuse(self, path: str, status: int, message: str, headers: dict[str, str] | None = None) -> None:
@@ -923,11 +924,12 @@ def create_server(address: str, port: int, *, engine, registry, switch: SwitchCo
     @param ui_folder Folder of the web pages.
     @return Server with every route registered.
     """
-    from ..translators import anthropic, openai
+    from ..translators import anthropic, openai, responses
 
     queue = MultiplexedQueue(engine, registry)
     routes = Routes()
     openai.register_routes(routes)
+    responses.register_routes(routes)
     anthropic.register_routes(routes)
     APIRoutes(queue, system_sources, metrics_interval_s).register_routes(routes)
     WebPages(brand, bool(policy.token), ui_folder).register_routes(routes)

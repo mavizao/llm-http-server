@@ -10,7 +10,13 @@ Responsibilities:
   `reused_tokens` and costs no prefill.
 - Read the media types declared in `capabilities.media`, each item counting a fixed number of tokens.
 - Interpret thinking and tool calls through `tools.parse_events`, like a real engine.
-- Accept raw prompts and report log probabilities of a made up distribution, when the capabilities declare them.
+- Accept raw prompts, with or without a suffix, and report log probabilities of a made up distribution, when the
+  capabilities declare them.
+- Obey what a request may ask and can be seen from outside: `response_format` (a small value that fits the schema),
+  `thinking_budget` (the thinking closes there), the thinking of the history, `preserve_thinking`, `add_vision_id` and the
+  media options (they change the prompt and its token count).
+- Mix `seed`, the penalties and `logit_bias` into the draw of the text: the same values give the same text again. There are
+  no logits here, so they have no other meaning.
 - Fail on purpose in a chosen phase, to test the failure path.
 
 Time: every duration is computed in simulated time and the engine really sleeps `duration × time_scale`. With 1.0 the
@@ -34,8 +40,9 @@ import time
 from dataclasses import dataclass
 from typing import Any, Iterator
 
-from .contract import (PHASES, ROLES, Capabilities, State, Event, Media, Engine, MediaBudget, Request, InvalidRequest,
-                       output_budget, thinking_active, media_refusal)
+from .contract import (EXTENDED_PARAMETERS, PHASES, ROLES, Capabilities, State, Event, Media, Engine, MediaBudget, Request,
+                       InvalidRequest, output_budget, thinking_active, media_refusal)
+from .reasoning import THINKING_END
 from .tools import PreparedTools, parse_events, prepare_tools, validate_history
 
 DEFAULT_CAPABILITIES = Capabilities(slots=1, max_context=131072)
@@ -43,6 +50,9 @@ SIMULATED_MODEL = "simulated-model"
 CHARS_PER_TOKEN = 4
 CHARS_PER_FIXED_CHUNK = 3
 TOKENS_PER_MEDIA = 256
+PIXELS_PER_TOKEN = 1024
+"""Pixels of one media token, to turn `min_pixels` and `max_pixels` into tokens."""
+SAMPLE_SCHEMA_DEPTH = 8
 ERROR_PHASES = ("start",) + PHASES
 
 SAMPLE_SENTENCES = (
@@ -69,7 +79,7 @@ SAMPLE_SENTENCES = (
 class SimulatedMedia:
     """Media item as the simulated engine wants it inside the message parts.
 
-    @llmdoc `summary` is the SHA-256 of the data: two different items never share a prompt prefix.
+    @llmdoc `summary` is the SHA-256 of the data and of the options: two different items never share a prompt prefix.
     """
 
     kind: str
@@ -118,8 +128,77 @@ def serialize_prompt(messages: list[dict], system: str = "", tools: list | None 
         calls = "".join(
             "<tool_call>" + json.dumps({"name": c["name"], "arguments": c["arguments"]}, ensure_ascii=False)
             + "</tool_call>" for c in message.get("tool_calls") or [])
-        parts.append(f"<{message['role']}>{_content_text(message['content'])}{calls}\n")
+        thinking = f"{message['thinking']}\n{THINKING_END}\n\n" if message.get("thinking") else ""
+        parts.append(f"<{message['role']}>{thinking}{_content_text(message['content'])}{calls}\n")
     return "".join(parts) + prefix
+
+
+def _apply_template_variables(messages: list[dict], variables: dict) -> list[dict]:
+    """Apply `preserve_thinking` and `add_vision_id` to the messages, as a chat template does.
+
+    @param messages Contract messages, not changed.
+    @param variables `template_variables` of the request.
+    @return Messages. With `preserve_thinking` false, only the answers after the last user message keep their thinking;
+            with `add_vision_id`, a numbered label goes before each image and each video.
+    """
+    if variables.get("preserve_thinking") is False:
+        last = max((index for index, message in enumerate(messages) if message["role"] == "user"), default=0)
+        messages = [{key: value for key, value in message.items() if key != "thinking" or index > last}
+                    for index, message in enumerate(messages)]
+    if not variables.get("add_vision_id"):
+        return messages
+    totals = {"Picture": 0, "Video": 0}
+    output = []
+    for message in messages:
+        if isinstance(message["content"], list):
+            parts = []
+            for part in message["content"]:
+                if part["type"] == "media":
+                    label = "Video" if part["media"].kind == "video" else "Picture"
+                    totals[label] += 1
+                    parts.append({"type": "text", "text": f"{label} {totals[label]}: "})
+                parts.append(part)
+            message = {**message, "content": parts}
+        output.append(message)
+    return output
+
+
+def sample_value(schema: Any, root: Any = None, depth: int = 0) -> Any:
+    """Build a small value for a JSON Schema.
+
+    @param schema Schema.
+    @param root Whole schema, where a local `$ref` is looked up; None for `schema` itself.
+    @param depth Levels above this one; below SAMPLE_SCHEMA_DEPTH only the mandatory properties are written.
+    @return Value that fits the types, `enum`, `const`, `minItems` and mandatory properties of the schema. Other rules, such
+            as `pattern`, are not followed.
+    """
+    root = schema if root is None else root
+    if not isinstance(schema, dict) or depth > 4 * SAMPLE_SCHEMA_DEPTH:
+        return "sample"
+    if isinstance(schema.get("$ref"), str):
+        target = root
+        for key in schema["$ref"].lstrip("#/").split("/"):
+            target = target.get(key) if isinstance(target, dict) else None
+        return sample_value(target, root, depth + 1)
+    if "const" in schema:
+        return schema["const"]
+    if schema.get("enum"):
+        return schema["enum"][0]
+    for key in ("anyOf", "oneOf", "allOf"):
+        if schema.get(key):
+            return sample_value(schema[key][0], root, depth + 1)
+    kind = schema.get("type", "object" if "properties" in schema else "string")
+    kind = kind[0] if isinstance(kind, list) else kind
+    if kind == "object":
+        properties = schema.get("properties") or {}
+        names = properties if depth < SAMPLE_SCHEMA_DEPTH else schema.get("required") or ()
+        return {name: sample_value(properties.get(name), root, depth + 1) for name in names}
+    if kind == "array":
+        size = max(schema.get("minItems", 1), 1 if depth < SAMPLE_SCHEMA_DEPTH else 0)
+        return [sample_value(schema.get("items"), root, depth + 1) for _ in range(size)]
+    if kind in ("integer", "number"):
+        return schema.get("minimum", 1)
+    return {"boolean": True, "null": None}.get(kind, "sample")
 
 
 def text_tokens(text: str) -> int:
@@ -248,13 +327,20 @@ class SimulatedEngine(Engine):
 
         @param media_item Validated item.
         @param budget Budget of the request.
-        @return Item with the fixed number of tokens.
+        @return Item with the fixed number of tokens, inside the limits of `min_pixels` and `max_pixels`. In a video,
+                `max_frames` is also a limit of tokens.
         @throws InvalidRequest Type not declared in `capabilities.media`, or above the budget.
         """
         if media_item.kind not in self.capabilities.media:
             raise media_refusal(media_item.kind)
-        budget.reserve(self.media_tokens)
-        return SimulatedMedia(media_item.kind, hashlib.sha256(media_item.data).hexdigest(), self.media_tokens)
+        options, summary, tokens = media_item.options, hashlib.sha256(media_item.data), self.media_tokens
+        if options:
+            summary.update(json.dumps(options, sort_keys=True).encode())
+            tokens = max(tokens, options.get("min_pixels", 0) // PIXELS_PER_TOKEN)
+            for limit in (options.get("max_frames"), options.get("max_pixels", 0) // PIXELS_PER_TOKEN or None):
+                tokens = tokens if limit is None else min(tokens, limit)
+        budget.reserve(tokens)
+        return SimulatedMedia(media_item.kind, summary.hexdigest(), tokens)
 
     def count_tokens(self, request: Request) -> int:
         """Count the prompt tokens by approximation, through the same path as the generation.
@@ -288,6 +374,11 @@ class SimulatedEngine(Engine):
         stop = request.get("stop") or []
         if not isinstance(stop, list) or not all(isinstance(p, str) and p for p in stop):
             raise ValueError("stop sequences must be a list of non-empty strings")
+        response_format = request.get("response_format")
+        if response_format is not None and response_format["type"] not in self.capabilities.structured_output:
+            raise ValueError("response_format not declared in the capabilities")
+        if (request.get("logprobs") or 0) > self.capabilities.max_logprobs:
+            raise ValueError("logprobs above the capabilities")
         tokens = text_tokens(text)
         return prepared, text, tokens, output_budget(tokens, max_tokens, self.capabilities)
 
@@ -301,11 +392,13 @@ class SimulatedEngine(Engine):
         if not isinstance(request, dict):
             raise ValueError("request must be an object")
         if "prompt" in request:
-            prompt = request["prompt"]
-            if not self.capabilities.raw_prompt or not prompt:
+            prompt, suffix = request["prompt"], request.get("suffix")
+            if not self.capabilities.raw_prompt or not (prompt or suffix):
                 raise ValueError("raw prompt empty or not declared in the capabilities")
+            if suffix is not None and not (self.capabilities.fill_in_middle and isinstance(prompt, str)):
+                raise ValueError("suffix not declared in the capabilities, or after token ids")
             text = prompt if isinstance(prompt, str) else "".join(f"{item % 0x10000:04x}" for item in prompt)
-            return prepare_tools({}), text
+            return prepare_tools({}), text if suffix is None else f"<prefix>{text}<suffix>{suffix}<middle>"
         messages = request.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("request without messages")
@@ -318,6 +411,7 @@ class SimulatedEngine(Engine):
         if not isinstance(system, str):
             raise ValueError("the system prompt must be a string")
         prepared = prepare_tools(request)
+        messages = _apply_template_variables(messages, request.get("template_variables") or {})
         return prepared, serialize_prompt(messages, system, prepared.tools, prepared.prefix)
 
     def _validate_content(self, message: dict) -> None:
@@ -326,6 +420,9 @@ class SimulatedEngine(Engine):
         @param message Contract message.
         @throws ValueError Neither text nor valid parts. InvalidRequest Media type the engine does not read.
         """
+        if "thinking" in message and (message["role"] != "assistant" or not isinstance(message["thinking"], str)
+                                      or not self.capabilities.thinking_history):
+            raise ValueError("thinking outside an assistant message, or not declared in the capabilities")
         content = message.get("content")
         if isinstance(content, str):
             return
@@ -507,13 +604,24 @@ class SimulatedEngine(Engine):
             self._update(slot, progress=progress, consumed=reused + round(new_items * progress))
             yield {"type": "phase", "phase": "reading", "progress": progress}
 
-        draw = random.Random(hashlib.sha256(f"{self.seed}\0{prompt_text}".encode("utf-8")).hexdigest())
-        if self.fixed_answer is not None:
-            fixed_ones = [self.fixed_answer[i:i + CHARS_PER_FIXED_CHUNK]
-                          for i in range(0, len(self.fixed_answer), CHARS_PER_FIXED_CHUNK)]
+        drawn = {name: request[name] for name in ("seed", *EXTENDED_PARAMETERS) if name in request}
+        key = f"{self.seed}\0{prompt_text}" + (json.dumps(drawn, sort_keys=True) if drawn else "")
+        draw = random.Random(hashlib.sha256(key.encode("utf-8")).hexdigest())
+        thinking = "prompt" not in request and thinking_active(request, self.capabilities)
+        budget = request.get("thinking_budget") if thinking else None
+        fixed_answer = self.fixed_answer
+        if fixed_answer is None and "response_format" in request and "tool_choice" not in request:
+            fixed_answer = self._structured_answer(request["response_format"], thinking)
+        if fixed_answer is not None:
+            if budget is not None:
+                fixed_answer = self._cut_thinking(fixed_answer, budget * CHARS_PER_FIXED_CHUNK)
+            fixed_ones = [fixed_answer[i:i + CHARS_PER_FIXED_CHUNK]
+                          for i in range(0, len(fixed_answer), CHARS_PER_FIXED_CHUNK)]
             natural_length, pieces = len(fixed_ones), iter(fixed_ones)
         else:
             natural_length, pieces = draw.randint(*self.answer_tokens), self._pieces(draw)
+            if budget is not None:
+                pieces = itertools.chain(itertools.islice(pieces, budget), (f"\n{THINKING_END}\n\n",), pieces)
         if request.get("ignore_eos"):
             natural_length, pieces = max_tokens, itertools.chain(pieces, self._pieces(draw))
         self._update(slot, state="generating", progress=0.0)
@@ -577,15 +685,45 @@ class SimulatedEngine(Engine):
         }, **({"matched_stop": stop_sequence} if reason == "stop_sequence" else {})}
 
     @staticmethod
+    def _structured_answer(response_format: dict, thinking: bool) -> str:
+        """Write an answer in the format asked.
+
+        @param response_format `response_format` of the request.
+        @param thinking True when the answer starts inside the thinking.
+        @return JSON text, after a short thinking when it is on.
+        """
+        value = (sample_value(response_format["schema"]) if response_format["type"] == "json_schema"
+                 else {"answer": SAMPLE_SENTENCES[0]})
+        text = json.dumps(value, ensure_ascii=False)
+        return f"The answer has to follow the format.\n{THINKING_END}\n\n{text}" if thinking else text
+
+    @staticmethod
+    def _cut_thinking(text: str, limit: int) -> str:
+        """Close the thinking of a fixed answer at the budget.
+
+        @param text Answer that starts inside the thinking.
+        @param limit Most characters of thinking.
+        @return Text with at most `limit` characters before the closing mark; the same one when it already fits.
+        """
+        end = text.find(THINKING_END)
+        if 0 <= end <= limit or end < 0 and len(text) <= limit:
+            return text
+        rest = text[end + len(THINKING_END):].lstrip() if end >= 0 else ""
+        return f"{text[:limit]}\n{THINKING_END}\n\n{rest}"
+
+    @staticmethod
     def _logprobs(piece: str, alternatives: int) -> dict[str, Any]:
-        """Build a distribution for a simulated token: each alternative has half the probability of the one before.
+        """Build a distribution for a simulated token.
 
         @param piece Text of the token.
         @param alternatives Tokens wanted in `top`.
-        @return Item of a `logprobs` event, with the generated token as the most likely.
+        @return Item of a `logprobs` event. The generated token is the most likely, with a probability from 0.5 to 0.9 that
+                depends on its text; each alternative has half of what is left by the ones before.
         """
-        top = [(piece if rank == 0 else f"alternative{rank}", -(rank + 1) * math.log(2)) for rank in range(alternatives)]
-        return {"token": piece, "logprob": -math.log(2), "top": top}
+        chosen = 0.5 + 0.4 * hashlib.sha256(piece.encode("utf-8")).digest()[0] / 255
+        top = [(piece if rank == 0 else f"alternative{rank}", math.log(chosen if rank == 0 else (1 - chosen) / 2 ** rank))
+               for rank in range(alternatives)]
+        return {"token": piece, "logprob": math.log(chosen), "top": top}
 
     @staticmethod
     def _pieces(draw: random.Random) -> Iterator[str]:

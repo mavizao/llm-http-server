@@ -1792,7 +1792,8 @@
    * @return {Promise<void>} Resolves when every file has been processed.
    * @llmdoc Images and videos are read in the browser; the others go to `POST /api/attachments/extract`. A PDF without extractable
    *         text (422) becomes `pdf_visual`, sent inline. Each of these three needs its type in `capabilities.media`;
-   *         otherwise the file is refused with the reason. The demo reads text files in the browser and refuses PDF
+   *         otherwise the file is refused with the reason. A PDF with text and scanned pages is also sent inline when the model
+   *         reads them and it fits; if not, its text goes, with a note in each scanned page. The demo reads text files in the browser and refuses PDF
    *         files, so nothing leaves the page.
    */
   async function attachFiles(fileList) {
@@ -1894,23 +1895,19 @@
             if (totalPendingMediaBytes() + file.size > TOTAL_MEDIA_LIMIT_BYTES) {
               throw new Error('total media exceeds the 42 MiB request limit');
             }
-            const pdfTarget = state.pendingAttachments.find(function (a) { return a.id === id; });
-            if (pdfTarget) {
-              Object.assign(pdfTarget, {
-                category: 'pdf_visual',
-                mime: 'application/pdf',
-                data_url: 'data:application/pdf;base64,' + contentBase64,
-                loading: false
-              });
-            }
           } else {
             throw new Error(errorMessage || ('HTTP ' + answer.status));
           }
-        } else {
-          const target = state.pendingAttachments.find(function (a) { return a.id === id; });
-          if (target) {
-            Object.assign(target, pickExtractedFields(data), { loading: false });
-          }
+        }
+        const sendInline = !answer.ok || (data.scanned_pages > 0 && supportsMedia('pdf_visual') &&
+          file.size <= MEDIA_LIMIT_BYTES && totalPendingMediaBytes() + file.size <= TOTAL_MEDIA_LIMIT_BYTES);
+        const target = state.pendingAttachments.find(function (a) { return a.id === id; });
+        if (target) {
+          Object.assign(target, sendInline ? {
+            category: 'pdf_visual',
+            mime: 'application/pdf',
+            data_url: 'data:application/pdf;base64,' + contentBase64
+          } : pickExtractedFields(data), { loading: false });
         }
       } catch (error) {
         state.pendingAttachments = state.pendingAttachments.filter(function (a) { return a.id !== id; });

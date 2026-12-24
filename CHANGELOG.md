@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.3.0 (2026-12-24)
+
+An engine that declares none of the capabilities below behaves as in 1.2.0, except for the new header and for a PDF that mixes
+text and scanned pages.
+
+- `POST /v1/responses`: the OpenAI Responses API, without stored responses.
+- `response_format` with `json_object` or `json_schema` in the OpenAI routes, and `output_config.format` or `output_format` in
+  the Anthropic API, for an engine that declares `Capabilities.structured_output`.
+- The thinking of the previous answers goes back to an engine that declares `Capabilities.thinking_history`:
+  `reasoning_content` or `reasoning` in the OpenAI API, `thinking` blocks in the Anthropic API. `chat_template_kwargs` accepts
+  `preserve_thinking` and `add_vision_id`.
+- `frequency_penalty`, `repetition_penalty` and `logit_bias`, for an engine that declares them in `Capabilities.parameters`.
+- `n` in both OpenAI routes and `best_of` in `/v1/completions`, up to 16, with and without a stream.
+- `logprobs` and `top_logprobs` in `/v1/chat/completions`. `Capabilities.max_logprobs` no longer needs `raw_prompt`.
+- `suffix` in `/v1/completions`, for an engine that declares `Capabilities.fill_in_middle`.
+- `thinking.budget_tokens` of the Anthropic API reaches the engine as `thinking_budget`, which may now be 0, and
+  `output_config.effort` becomes the nearest effort the engine has. `reasoning_effort` accepts `off`, the same as `none`.
+- `fps`, `max_frames`, `do_sample_frames`, `min_pixels` and `max_pixels`, in an image or video part or in
+  `mm_processor_kwargs`, reach the engine in `Media.options`.
+- A PDF that mixes pages with text and scanned pages no longer loses the scanned ones in silence. They reach an engine that reads
+  `pdf` as images, between the texts of the other pages (`Media.page_texts` and `Media.scanned_pages`), and any other engine
+  as a note. This also applies when most of the pages are scanned: such a file used to be read only as images, or refused.
+  `POST /api/attachments/extract` answers `scanned_pages`, and the chat page sends such a file inline.
+- The dashboard shows the versions of the HTTP server and of the engine, when the engine reports it in `engine_version`.
+  `/api/state` has both.
+- The `x-ignored-parameters` header names the parameters of the request the engine does not support.
+- An engine with `max_output_tokens` above 32,000 never refuses a request for lack of context that it would accept with
+  32,000: the part above that is cut to the free context.
+
 ## 1.2.0 (2026-12-23)
 
 - `/v1/completions` can hand the prompt to the engine as it came, without the chat template, as text or as a list of token

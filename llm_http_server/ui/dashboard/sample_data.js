@@ -203,7 +203,7 @@
     if (r && sim.phase === 'generating') current = { id: r.id, tokens: r.prompt, output_tokens: r.output, progress: r.output / r.targetOutput };
     return {
       state: sim.phase, queue: sim.queue, context_used: r ? r.prompt + r.output : sim.context, max_context: 131072,
-      model: MODEL, model_name: 'Sample model', current_request: current,
+      model: MODEL, model_name: 'Sample model', current_request: current, engine_version: 'Sample engine 1.0.0', server_version: '0.0.0',
       in_flight: r && (sim.phase === 'reading' || sim.phase === 'generating') ? 1 : 0, slots: 1, gdn_mxfp4: false, gdn_mxfp4_mode: 0,
       active_profile: { id: '1x131072', slots: 1, context: 131072, label: '1 slot × 131,072 tokens', production: null, cataloged: false },
       engine_start: { phase: 'ready' }, model_switch: { in_progress: false, phase: 'idle' }, active_model: { id: MODEL },

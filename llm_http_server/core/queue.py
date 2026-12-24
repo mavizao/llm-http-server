@@ -24,6 +24,7 @@ import time
 import traceback
 from typing import Any, Callable, Iterator
 
+from .. import __version__
 from ..contract import (REFUSAL_CONTEXT_EXCEEDED, Capabilities, ServerStopping, ModelSwitchInProgress,
                         State, Event, Media, Engine, MediaBudget, InvalidRequest, Request, resolve_prompt_tokens)
 
@@ -548,9 +549,11 @@ class MultiplexedQueue(Engine):
     def state(self) -> State:
         """Return the engine state with the queue.
 
-        @return State with `queue`, `in_flight`, `slots` and `engine_start`, and the model fields always filled.
+        @return State with `server_version`, `queue`, `in_flight`, `slots` and `engine_start`, and the model fields always
+                filled.
         """
         state = dict(self._engine.state())
+        state["server_version"] = __version__
         with self._condition:
             state["queue"] = len(self._waiting)
             state["in_flight"] = self._running

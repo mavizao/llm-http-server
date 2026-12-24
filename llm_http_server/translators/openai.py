@@ -15,7 +15,8 @@ consecutive `assistant` ones; `tool` and late `system` messages never are.
 
 Media, in `user` and `tool` messages, always inline: `image_url` and `input_image` (images), `video_url` and `video`
 (video), `file` and `input_file` (PDF). A PDF with a text layer becomes text in any engine; the rest needs the type in
-`Capabilities.media`.
+`Capabilities.media`. The options of `Media.options` are accepted in the part, inside its `video_url` or `image_url`, and for
+every item in `mm_processor_kwargs`; the ones of the part win.
 
 Tools:
 - `tools` becomes `tools` (`strict` is accepted and ignored) and is validated even with `tool_choice: "none"`, which
@@ -26,10 +27,25 @@ Tools:
 - In a stream each call takes two chunks of `delta.tool_calls`: the first with `index`, `id`, `type` and the name, the
   second with the arguments.
 
-Thinking leaves in `reasoning_content`, never in `content` (in legacy completions, in `choices[0].reasoning_content`).
+Thinking leaves in `reasoning_content`, never in `content` (in legacy completions, in `choices[0].reasoning_content`). An
+assistant message sent back with `reasoning_content` (or `reasoning`) gives that same text to an engine with
+`Capabilities.thinking_history`.
 
-Sampling: an omitted field takes the default of the engine for the thinking mode of the request. A parameter the engine
-does not support is validated and ignored. `max_tokens` above the engine limit is reduced by the engine, not refused.
+Sampling: an omitted field takes the default of the engine for the thinking mode of the request. `max_tokens` above the
+engine limit is reduced by the engine, not refused.
+
+Several answers: `n`, and `best_of` in legacy completions, run one generation each, up to MAX_CHOICES, through the same queue
+as any other request. The generation number I has `seed` + I and the id of the answer with `-I`. `best_of` keeps the `n`
+answers with the highest log probability per token, so with `best_of` above `n` a stream only starts to write when every
+generation has ended. `usage` counts the prompt once and the output of every generation, and `timings` and the metrics,
+which describe a single generation, stay out.
+
+Log probabilities: `logprobs: true` with `top_logprobs` in a chat, `logprobs: N` in legacy completions. They cover every
+generated token, in order, so they include the tokens of the thinking, of the calls and of the end.
+
+Parameters without effect: a parameter the engine does not declare is accepted, and the answer names it in the
+`x-ignored-parameters` header. An engine that declares nothing of version 1.3.0 (`Capabilities.extended`) keeps the rules of
+1.2.0: `n` and `best_of` are 1, and `chat_template_kwargs` only takes `enable_thinking` and `reasoning_effort`.
 
 Refusals: the request goes through `Engine.check_request` before the response is opened, so a refusal is a JSON 400 even
 with `stream: true`. One that only comes after the start is an error block in the stream, without `[DONE]`. During a model
@@ -37,28 +53,33 @@ switch the answer is 503 `model_switch_in_progress`.
 
 `user` and unknown fields are accepted and ignored. The `model` of the answer is the active one, whatever name was asked.
 The metrics of the engine leave in the last chunk of a chat stream with `stream_options.include_usage`, under the extension
-key of the brand; `timings` leaves in every answer that carries `usage`.
+key of the brand; `timings` leaves in every answer with a single generation that carries `usage`.
 
 @package llm_http_server.translators.openai
 @llmdoc Streams go through `core.keepalive.GenerationStream`: waiting in the queue or a long prefill does not leave
-        the connection silent.
+        the connection silent. The functions without a leading underscore are shared with `translators.responses`.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import queue
+import threading
 import time
 import uuid
 from typing import Any, Iterator
 
-from ..contract import (REFUSAL_INVALID_CONTENT, REFUSAL_CONTEXT_EXCEEDED, REFUSAL_MEDIA_EXCEEDED, REFUSAL_ENGINE,
-                        REFUSAL_VISION_MISSING, MediaError, ServerStopping, ModelSwitchInProgress, Engine,
-                        Request, InvalidRequest, thinking_active, resolve_prompt_tokens)
+from ..contract import (MEDIA_OPTIONS, REFUSAL_INVALID_CONTENT, REFUSAL_CONTEXT_EXCEEDED, REFUSAL_MEDIA_EXCEEDED,
+                        REFUSAL_ENGINE, REFUSAL_VISION_MISSING, Capabilities, MediaError, ServerStopping,
+                        ModelSwitchInProgress, Engine, Request, InvalidRequest, thinking_active, resolve_prompt_tokens)
 from ..core.keepalive import GenerationStream
 from ..tools import template_tool, prepare_tools, serialize_arguments, validate_history
-from . import EngineDefaultsError, InvalidParameter, open_generation, read_sampling
-from .media import (AUDIO_REFUSAL, URL_REFUSAL, MediaReader, Piece, MediaRefusal, check_mime, decode_base64,
-                    is_data_uri, is_blocked_url, join_parts, read_data_uri, file_name, join_contents)
+from . import (OPENAI_EFFORTS, SEED_MAX, SEED_MIN, EngineDefaultsError, InvalidParameter, ignored_headers,
+               open_generation, read_sampling, structured_output)
+from .media import (AUDIO_REFUSAL, URL_REFUSAL, VIDEO_OPTIONS, MediaReader, Piece, MediaRefusal, check_mime, decode_base64,
+                    is_data_uri, is_blocked_url, join_parts, pick_media_options, read_data_uri, read_media_options,
+                    file_name, join_contents)
 
 MAX_STOPS = 4
 """Most sequences accepted in `stop`, as in the OpenAI API."""
@@ -68,13 +89,17 @@ MAX_TEMPERATURE = 2.0
 CALL_ID_PREFIX = "call_"
 """Prefix of the emitted `tool_calls` ids; the engine generates the rest."""
 
-OPENAI_EFFORTS = {"minimal": ("low",), "low": ("low",), "medium": ("medium", "high"), "high": ("high", "xhigh"),
-                  "xhigh": ("xhigh", "max"), "max": ("max", "xhigh")}
-"""`reasoning_effort` to the efforts of the chat template, best first: the request takes the first one the engine has. The
-templates know three efforts, `low`, `medium` and `xhigh` or `low`, `high` and `max`. `none` turns thinking off."""
+MAX_CHOICES = 16
+"""Most generations of a request, in `n` or `best_of`. They all wait in the queue at once, so a larger number would let one
+client hold the slots for too long."""
 
 TEMPLATE_KWARGS_KEYS = ("enable_thinking", "reasoning_effort")
 """Keys accepted in `chat_template_kwargs`, with the raw values of the template."""
+EXTENDED_KWARGS_KEYS = ("preserve_thinking", "add_vision_id")
+"""Boolean keys accepted besides TEMPLATE_KWARGS_KEYS, for an engine that is `Capabilities.extended`."""
+
+LOWEST_LOGPROB = -9999.0
+"""Written in place of the logarithm of zero, which JSON does not have, as in the OpenAI API."""
 
 _END_REASON = {"end_turn": "stop", "stop_sequence": "stop", "max_tokens": "length", "tool_call": "tool_calls"}
 _REFUSAL_CODE = {REFUSAL_CONTEXT_EXCEEDED: "context_length_exceeded", REFUSAL_ENGINE: "engine_refused_request",
@@ -112,7 +137,7 @@ class OpenAIError(Exception):
         return {"error": {"message": self.message, "type": self.kind, "param": self.parameter, "code": self.code}}
 
 
-def _engine_error(message: str) -> OpenAIError:
+def engine_error(message: str) -> OpenAIError:
     """Build the error of an engine failure.
 
     @param message English message.
@@ -121,7 +146,17 @@ def _engine_error(message: str) -> OpenAIError:
     return OpenAIError(500, message, kind="server_error", code="engine_error")
 
 
-def _refusal_error(event: dict, parameter: str | None = None) -> OpenAIError:
+def parameter_error(error: InvalidParameter) -> OpenAIError:
+    """Write an error of a shared reader in the format of the API.
+
+    @param error Invalid parameter.
+    @return 400 that names it.
+    """
+    return OpenAIError(400, f"`{error.parameter}` {error.rule}.", parameter=error.parameter,
+                       code="invalid_type" if error.type_error else "invalid_value")
+
+
+def refusal_error(event: dict, parameter: str | None = None) -> OpenAIError:
     """Translate a refusal of the engine, before or during the generation.
 
     @param event `error` event with `invalid_request`.
@@ -131,11 +166,11 @@ def _refusal_error(event: dict, parameter: str | None = None) -> OpenAIError:
     message = event.get("message", "no message")
     code = _REFUSAL_CODE.get(event.get("refusal"))
     if code is None:
-        return _engine_error(f"The engine refused the request with an unknown reason `{event.get('refusal')}`: {message}")
+        return engine_error(f"The engine refused the request with an unknown reason `{event.get('refusal')}`: {message}")
     return OpenAIError(400, f"Request refused by the engine: {message}", code=code, parameter=parameter)
 
 
-def _error_response(error: OpenAIError) -> dict:
+def error_response(error: OpenAIError) -> dict:
     """Build the route response of an error.
 
     @param error Error.
@@ -144,7 +179,7 @@ def _error_response(error: OpenAIError) -> dict:
     return {"status": error.status, "headers": {}, "json": error.body()}
 
 
-def _sse_block(data: Any) -> str:
+def sse_block(data: Any) -> str:
     """Format a complete SSE block. The OpenAI API uses only `data:` lines.
 
     @param data JSON value, or the literal string `[DONE]`.
@@ -154,7 +189,7 @@ def _sse_block(data: Any) -> str:
     return f"data: {text}\n\n"
 
 
-def _read_body(context: dict) -> tuple[dict, str]:
+def read_body(context: dict) -> tuple[dict, str]:
     """Read the body and check the requested model.
 
     @param context Route context.
@@ -180,7 +215,7 @@ def _ler_pdf(part: dict, reader: MediaReader) -> Piece:
 
     @param part Content part.
     @param reader Media of the request.
-    @return Text of the PDF, or a `media` part when it is scanned.
+    @return Text of the PDF, or a `media` part when it has scanned pages.
     @throws MediaRefusal, MediaError or InvalidRequest.
     """
     file = part["file"] if isinstance(part.get("file"), dict) else part
@@ -195,7 +230,7 @@ def _ler_pdf(part: dict, reader: MediaReader) -> Piece:
     else:
         mime = check_mime(file.get("mime_type") or file.get("media_type") or "application/pdf", "pdf")
         raw = decode_base64(data)
-    return reader.pdf(mime, raw, name, "PDF")
+    return reader.pdf(mime, raw, name, "PDF", pick_media_options(file, part))
 
 
 def _read_media_part(part: dict, reader: MediaReader) -> Piece:
@@ -213,19 +248,21 @@ def _read_media_part(part: dict, reader: MediaReader) -> Piece:
         raise MediaRefusal("use `image_url` or `input_image` for images")
     if kind in ("video_url", "video"):
         origin = part["video_url"] if part.get("video_url") is not None else part.get("video")
-        return reader.data_uri(origin.get("url") if isinstance(origin, dict) else origin, "video")
+        return reader.data_uri(origin.get("url") if isinstance(origin, dict) else origin, "video",
+                               pick_media_options(origin, part))
     origin = part.get("image_url")
+    options = pick_media_options(origin, part)
     if kind == "input_image" and origin is None:
         data = part.get("b64_json")
         if data is None:
             raise MediaRefusal("`input_image` requires `image_url` or `b64_json`")
         if not (is_data_uri(data) or is_blocked_url(data)):
-            return reader.to_base64(data, part.get("mime_type") or part.get("media_type") or "image/png", "image")
+            return reader.to_base64(data, part.get("mime_type") or part.get("media_type") or "image/png", "image", options)
         origin = data
-    return reader.data_uri(origin.get("url") if isinstance(origin, dict) else origin, "image")
+    return reader.data_uri(origin.get("url") if isinstance(origin, dict) else origin, "image", options)
 
 
-def _translate_media_part(part: dict, path: str, reader: MediaReader) -> Piece:
+def translate_media_part(part: dict, path: str, reader: MediaReader) -> Piece:
     """Read a media part, turning its refusals into errors of the API.
 
     @param part Content part.
@@ -243,12 +280,12 @@ def _translate_media_part(part: dict, path: str, reader: MediaReader) -> Piece:
         code = "invalid_image" if "image" in part["type"] else "invalid_value"
         raise OpenAIError(400, f"`{path}`: {error}.", code=code, parameter=path) from error
     except InvalidRequest as refusal:
-        raise _refusal_error(refusal.event(), path) from refusal
+        raise refusal_error(refusal.event(), path) from refusal
     except Exception as error:
-        raise _engine_error(f"Engine failure while preparing media: {type(error).__name__}: {error}") from error
+        raise engine_error(f"Engine failure while preparing media: {type(error).__name__}: {error}") from error
 
 
-def _read_content(content: Any, parameter: str, accept_null: bool = False,
+def read_content(content: Any, parameter: str, accept_null: bool = False,
                   reader: MediaReader | None = None) -> str | list[dict]:
     """Translate the `content` of a message.
 
@@ -282,7 +319,7 @@ def _read_content(content: Any, parameter: str, accept_null: bool = False,
             if reader is None:
                 raise OpenAIError(400, f"`{path}`: `{kind}` parts are only accepted in user and tool messages.",
                                   code="unsupported_content", parameter=path)
-            pieces.append(_translate_media_part(part, path, reader))
+            pieces.append(translate_media_part(part, path, reader))
         elif kind in ("input_audio", "audio"):
             raise OpenAIError(400, f"`{path}`: {AUDIO_REFUSAL}.", code="unsupported_content", parameter=path)
         else:
@@ -291,7 +328,7 @@ def _read_content(content: Any, parameter: str, accept_null: bool = False,
     return join_parts(pieces, "")
 
 
-def _structured_calls(calls: Any, parameter: str) -> list[dict]:
+def structured_calls(calls: Any, parameter: str) -> list[dict]:
     """Translate the `tool_calls` of an assistant message.
 
     @param calls Value of `tool_calls`.
@@ -320,11 +357,35 @@ def _structured_calls(calls: Any, parameter: str) -> list[dict]:
     return output
 
 
-def _translate_messages(messages: Any, reader: MediaReader) -> tuple[str, list[dict]]:
+def _history_thinking(message: dict, path: str, capabilities: Capabilities, ignored: list[str] | None) -> str:
+    """Read the thinking of an assistant message of the history.
+
+    @param message Assistant message.
+    @param path Path of the message, for the error.
+    @param capabilities Capabilities of the engine.
+    @param ignored List that receives the name of the field when the engine does not take it.
+    @return Text of `reasoning_content` or, without it, of `reasoning`; empty when there is none, or for an engine without
+            `thinking_history`.
+    @throws OpenAIError 400 for a value that is not a string.
+    """
+    name = next((name for name in ("reasoning_content", "reasoning") if message.get(name) not in (None, "")), None)
+    if name is None:
+        return ""
+    if not capabilities.thinking_history:
+        if ignored is not None:
+            ignored.append(f"messages.{name}")
+        return ""
+    if not isinstance(message[name], str):
+        raise OpenAIError(400, f"`{path}.{name}` must be a string.", code="invalid_type", parameter=f"{path}.{name}")
+    return message[name]
+
+
+def translate_messages(messages: Any, reader: MediaReader, ignored: list[str] | None = None) -> tuple[str, list[dict]]:
     """Translate `messages`.
 
     @param messages Value of `messages`.
     @param reader Media of the request.
+    @param ignored List that receives the names of the fields the engine does not take.
     @return System prompt (the initial `system` and `developer` messages, separated by an empty line) and the contract
             messages. An empty late `system` message is dropped.
     @throws OpenAIError 400 for an empty list, unknown role, invalid content, or a `tool` message without a pending call.
@@ -341,7 +402,7 @@ def _translate_messages(messages: Any, reader: MediaReader) -> tuple[str, list[d
         if role not in _ACCEPTED_ROLES:
             raise OpenAIError(400, f"Invalid `{path}.role`: `{role}`. Accepted: {', '.join(_ACCEPTED_ROLES)}.",
                               code="invalid_value", parameter=f"{path}.role")
-        content = _read_content(message.get("content"), f"{path}.content", accept_null=role == "assistant",
+        content = read_content(message.get("content"), f"{path}.content", accept_null=role == "assistant",
                                 reader=reader if role in ("user", "tool") else None)
         if role in ("system", "developer"):
             if not output:
@@ -351,14 +412,19 @@ def _translate_messages(messages: Any, reader: MediaReader) -> tuple[str, list[d
             continue
         converted_message = {"role": role, "content": content}
         if role == "assistant" and message.get("tool_calls"):
-            converted_message["tool_calls"] = _structured_calls(message["tool_calls"], f"{path}.tool_calls")
+            converted_message["tool_calls"] = structured_calls(message["tool_calls"], f"{path}.tool_calls")
         elif role == "tool":
             converted_message["tool_call_id"] = message.get("tool_call_id")
+        thinking = _history_thinking(message, path, reader.capabilities, ignored) if role == "assistant" else ""
+        if thinking:
+            converted_message["thinking"] = thinking
         previous = output[-1] if output else None
         if previous is not None and role != "tool" and previous["role"] == role:
             previous["content"] = join_contents(previous["content"], content, "\n\n")
             if converted_message.get("tool_calls"):
                 previous["tool_calls"] = previous.get("tool_calls", []) + converted_message["tool_calls"]
+            if thinking:
+                previous["thinking"] = f"{previous['thinking']}\n\n{thinking}" if "thinking" in previous else thinking
         else:
             output.append(converted_message)
     if not output:
@@ -371,7 +437,7 @@ def _translate_messages(messages: Any, reader: MediaReader) -> tuple[str, list[d
     return "\n\n".join(system), output
 
 
-def _read_positive_integer(body: dict, name: str) -> int | None:
+def read_positive_integer(body: dict, name: str) -> int | None:
     """Read an optional positive integer.
 
     @param body Request body.
@@ -387,29 +453,127 @@ def _read_positive_integer(body: dict, name: str) -> int | None:
     return value
 
 
-def _read_parameters(body: dict, engine: Engine, thinking: bool) -> dict[str, Any]:
-    """Validate the parameters shared by both generation routes.
+def _read_choices(body: dict, capabilities: Capabilities) -> int:
+    """Read `n`.
+
+    @param body Request body.
+    @param capabilities Capabilities of the engine.
+    @return Choices of the answer.
+    @throws OpenAIError 400 above MAX_CHOICES, or above 1 for an engine that is not `extended`.
+    """
+    choices = read_positive_integer(body, "n") or 1
+    if choices > 1 and not capabilities.extended:
+        raise OpenAIError(400, "`n` must be 1: the server generates a single choice per request.",
+                          code="invalid_value", parameter="n")
+    if choices > MAX_CHOICES:
+        raise OpenAIError(400, f"`n` must be at most {MAX_CHOICES}.", code="invalid_value", parameter="n")
+    return choices
+
+
+def _read_best_of(body: dict, capabilities: Capabilities, choices: int) -> int:
+    """Read `best_of`, already checked by `_legacy_prompt` for an engine that is not `extended`.
+
+    @param body Request body.
+    @param capabilities Capabilities of the engine.
+    @param choices Value of `n`.
+    @return Generations to run, at least `choices`.
+    @throws OpenAIError 400 below `n`, above MAX_CHOICES, or above `n` for an engine without log probabilities, which are
+            what tells the best answers.
+    """
+    best_of = read_positive_integer(body, "best_of") if capabilities.extended else None
+    if best_of is None or best_of == choices:
+        return choices
+    if best_of < choices:
+        raise OpenAIError(400, f"`best_of` must be greater than or equal to `n`, which is {choices}.", code="invalid_value",
+                          parameter="best_of")
+    if best_of > MAX_CHOICES:
+        raise OpenAIError(400, f"`best_of` must be at most {MAX_CHOICES}.", code="invalid_value", parameter="best_of")
+    if not capabilities.max_logprobs:
+        raise OpenAIError(400, "`best_of` greater than `n` needs an engine that reports `logprobs`, and this one does not.",
+                          code="unsupported_value", parameter="best_of")
+    return best_of
+
+
+def read_response_format(body: dict, capabilities: Capabilities, ignored: list[str] | None = None) -> dict[str, Any] | None:
+    """Read `response_format`.
+
+    @param body Request body.
+    @param capabilities Capabilities of the engine.
+    @param ignored List that receives `response_format` when the engine does not obey the format.
+    @return `response_format` of the contract, or None, as in `structured_output`.
+    @throws OpenAIError 400 for an invalid format.
+    """
+    name = "response_format"
+    value = body.get(name)
+    path = name
+    if capabilities.extended and isinstance(value, dict) and value.get("type") == "json_schema":
+        path = f"{name}.json_schema"
+        if not isinstance(value.get("json_schema"), dict):
+            raise OpenAIError(400, f"`{path}` must be an object with `name` and `schema`.", code="invalid_type",
+                              parameter=path)
+        value = {**value["json_schema"], "type": "json_schema"}
+    unused: list[str] = []
+    try:
+        output = structured_output(value, path, capabilities, unused)
+    except InvalidParameter as error:
+        raise parameter_error(error) from error
+    if unused and ignored is not None:
+        ignored.append(name)
+    return output
+
+
+def read_media_kwargs(body: dict, capabilities: Capabilities, ignored: list[str] | None = None) -> dict[str, Any]:
+    """Read `mm_processor_kwargs`, the media options of every item of the request.
+
+    @param body Request body.
+    @param capabilities Capabilities of the engine.
+    @param ignored List that receives the names the engine has no use for.
+    @return Options for `MediaReader`.
+    @throws OpenAIError 400 for a wrong type, an unknown key or an invalid value.
+    """
+    name = "mm_processor_kwargs"
+    kwargs = body.get(name)
+    if kwargs is None or kwargs == {}:
+        return {}
+    unused = [] if ignored is None else ignored
+    if not capabilities.extended or not capabilities.media:
+        unused.append(name)
+        return {}
+    if not isinstance(kwargs, dict):
+        raise OpenAIError(400, f"`{name}` must be an object.", code="invalid_type", parameter=name)
+    unknown_ones = sorted(set(kwargs) - set(MEDIA_OPTIONS))
+    if unknown_ones:
+        raise OpenAIError(400, f"`{name}` only accepts {', '.join(MEDIA_OPTIONS)}.", code="invalid_value",
+                          parameter=f"{name}.{unknown_ones[0]}")
+    try:
+        options = read_media_options(kwargs)
+    except MediaRefusal as refusal:
+        raise OpenAIError(400, f"`{name}`: {refusal}.", code="invalid_value", parameter=name) from refusal
+    if "video" not in capabilities.media:
+        unused.extend(f"{name}.{option}" for option in VIDEO_OPTIONS if option in options)
+    return options
+
+
+def read_parameters(body: dict, engine: Engine, thinking: bool, ignored: list[str] | None = None) -> dict[str, Any]:
+    """Validate the parameters shared by the generation routes.
 
     @param body Request body.
     @param engine Engine of the route.
     @param thinking True when the request starts with thinking on.
+    @param ignored List that receives the names of the parameters the engine does not declare.
     @return Request fields: sampling, `stop` and, when the client gives a limit, `max_tokens`
             (`max_completion_tokens` wins).
     @throws OpenAIError 400 for an invalid value, 500 when the engine cannot give its sampling defaults.
     """
-    if _read_positive_integer(body, "n") not in (None, 1):
-        raise OpenAIError(400, "`n` must be 1: the server generates a single choice per request.",
-                          code="invalid_value", parameter="n")
-    max_tokens = _read_positive_integer(body, "max_completion_tokens")
+    max_tokens = read_positive_integer(body, "max_completion_tokens")
     if max_tokens is None:
-        max_tokens = _read_positive_integer(body, "max_tokens")
+        max_tokens = read_positive_integer(body, "max_tokens")
     try:
-        fields = read_sampling(body, engine, thinking, MAX_TEMPERATURE)
+        fields = read_sampling(body, engine, thinking, MAX_TEMPERATURE, ignored)
     except InvalidParameter as error:
-        raise OpenAIError(400, f"`{error.parameter}` {error.rule}.", parameter=error.parameter,
-                          code="invalid_type" if error.type_error else "invalid_value") from error
+        raise parameter_error(error) from error
     except EngineDefaultsError as error:
-        raise _engine_error(f"Invalid sampling configuration of the engine: {error}") from error
+        raise engine_error(f"Invalid sampling configuration of the engine: {error}") from error
     if max_tokens is not None:
         fields["max_tokens"] = max_tokens
     stop = body.get("stop")
@@ -427,7 +591,7 @@ def _read_parameters(body: dict, engine: Engine, thinking: bool) -> dict[str, An
     return fields
 
 
-def _read_stream(body: dict) -> tuple[bool, bool]:
+def read_stream(body: dict) -> tuple[bool, bool]:
     """Read `stream` and `stream_options.include_usage`.
 
     @param body Request body.
@@ -451,7 +615,7 @@ def _read_stream(body: dict) -> tuple[bool, bool]:
     return stream, include_usage
 
 
-def _translate_tools(body: dict) -> dict[str, Any]:
+def translate_tools(body: dict) -> dict[str, Any]:
     """Translate `tools`, `tool_choice` and `parallel_tool_calls`.
 
     @param body Request body.
@@ -507,18 +671,26 @@ def _translate_tools(body: dict) -> dict[str, Any]:
     return fields
 
 
-def _thinking_options(body: dict, engine_efforts: tuple[str, ...]) -> dict[str, Any]:
-    """Read the thinking options of a chat request.
+def thinking_options(body: dict, capabilities: Capabilities, ignored: list[str] | None = None) -> dict[str, Any]:
+    """Read the thinking options and the other template variables of a chat request.
 
     @param body Request body.
-    @param engine_efforts Efforts of the engine (`Capabilities.thinking_efforts`).
-    @return `enable_thinking` and `reasoning_effort` as the template takes them, only the ones given.
+    @param capabilities Capabilities of the engine.
+    @param ignored List that receives the names of the variables that have no effect in this engine.
+    @return `enable_thinking`, `reasoning_effort`, `preserve_thinking` and `add_vision_id` as the template takes them, only
+            the ones given.
     @throws OpenAIError 400 for a wrong type, an effort the engine does not have, an unknown key in
             `chat_template_kwargs`, different values for the same option, or an effort with thinking off.
     @llmdoc Two sources: the body, in the vocabulary of the OpenAI API, and `chat_template_kwargs`, with the raw values of
-            the template (null counts as absent). An option given in both must agree.
+            the template (null counts as absent). An option given in both must agree. The keys of EXTENDED_KWARGS_KEYS only
+            come in `chat_template_kwargs`. The effort `none`, in the body, turns thinking off, and so does `off`, the name
+            some templates give it, in both sources of an `extended` engine. `preserve_thinking` needs `thinking_history`
+            and `add_vision_id` needs media.
     """
-    from_body: dict[str, str | None] = {"none": None}
+    engine_efforts = capabilities.thinking_efforts
+    template_keys = TEMPLATE_KWARGS_KEYS + (EXTENDED_KWARGS_KEYS if capabilities.extended else ())
+    off: dict[str, str | None] = {"off": None} if capabilities.extended else {}
+    from_body: dict[str, str | None] = {"none": None, **off}
     for name, candidates in OPENAI_EFFORTS.items():
         effort = next((candidate for candidate in candidates if candidate in engine_efforts), None)
         if effort is not None:
@@ -529,11 +701,11 @@ def _thinking_options(body: dict, engine_efforts: tuple[str, ...]) -> dict[str, 
         if not isinstance(kwargs, dict):
             raise OpenAIError(400, "`chat_template_kwargs` must be an object.", code="invalid_type",
                               parameter="chat_template_kwargs")
-        unknown_ones = sorted(set(kwargs) - set(TEMPLATE_KWARGS_KEYS))
+        unknown_ones = sorted(set(kwargs) - set(template_keys))
         if unknown_ones:
-            raise OpenAIError(400, "`chat_template_kwargs` only accepts " + ", ".join(TEMPLATE_KWARGS_KEYS) + ".",
+            raise OpenAIError(400, "`chat_template_kwargs` only accepts " + ", ".join(template_keys) + ".",
                               code="invalid_value", parameter="chat_template_kwargs." + unknown_ones[0])
-        sources.append(("chat_template_kwargs.", kwargs, {effort: effort for effort in engine_efforts}))
+        sources.append(("chat_template_kwargs.", kwargs, {**{effort: effort for effort in engine_efforts}, **off}))
     options: dict[str, Any] = {}
     for prefix, source, efforts in sources:
         partial_text: dict[str, Any] = {}
@@ -549,7 +721,7 @@ def _thinking_options(body: dict, engine_efforts: tuple[str, ...]) -> dict[str, 
                                   code="invalid_value", parameter=prefix + "reasoning_effort")
             if efforts[effort] is None:
                 if partial_text.get("enable_thinking") is True:
-                    raise OpenAIError(400, f"`{prefix}reasoning_effort` `none` contradicts `enable_thinking` true.",
+                    raise OpenAIError(400, f"`{prefix}reasoning_effort` `{effort}` contradicts `enable_thinking` true.",
                                       code="invalid_value", parameter=prefix + "reasoning_effort")
                 partial_text["enable_thinking"] = False
             else:
@@ -562,10 +734,20 @@ def _thinking_options(body: dict, engine_efforts: tuple[str, ...]) -> dict[str, 
     if options.get("enable_thinking") is False and "reasoning_effort" in options:
         raise OpenAIError(400, "`reasoning_effort` does not apply when `enable_thinking` is false.",
                           code="invalid_value", parameter="reasoning_effort")
+    for name, supported in zip(EXTENDED_KWARGS_KEYS, (capabilities.thinking_history, bool(capabilities.media))):
+        if name not in (kwargs or {}):
+            continue
+        path = f"chat_template_kwargs.{name}"
+        if not isinstance(kwargs[name], bool):
+            raise OpenAIError(400, f"`{path}` must be a boolean.", code="invalid_type", parameter=path)
+        if supported:
+            options[name] = kwargs[name]
+        elif ignored is not None:
+            ignored.append(path)
     return options
 
 
-def _check_in_engine(engine: Engine, request: Request) -> None:
+def check_in_engine(engine: Engine, request: Request) -> None:
     """Check the request in the engine before the response is opened.
 
     @param engine Engine of the route.
@@ -576,13 +758,13 @@ def _check_in_engine(engine: Engine, request: Request) -> None:
     try:
         engine.check_request(request)
     except InvalidRequest as refusal:
-        raise _refusal_error(refusal.event()) from refusal
+        raise refusal_error(refusal.event()) from refusal
     except ModelSwitchInProgress as switch:
         raise _blocked_error(str(switch), isinstance(switch, ServerStopping)) from switch
     except ValueError as error:
         raise OpenAIError(400, f"Invalid request: {error}", code="invalid_value") from error
     except Exception as error:
-        raise _engine_error(f"Engine failure: {error}") from error
+        raise engine_error(f"Engine failure: {error}") from error
 
 
 def _blocked_error(message: str, stopping: bool) -> OpenAIError:
@@ -596,7 +778,7 @@ def _blocked_error(message: str, stopping: bool) -> OpenAIError:
                        code="server_shutting_down" if stopping else "model_switch_in_progress")
 
 
-class _Generation:
+class Generation:
     """Consumes the events of a generation and keeps what the answer needs."""
 
     def __init__(self, context: dict, request: Request, stream: bool) -> None:
@@ -645,17 +827,17 @@ class _Generation:
                 elif kind == "error":
                     message = event.get("message", "no message")
                     if event.get("invalid_request") is True:
-                        raise _refusal_error(event)
+                        raise refusal_error(event)
                     if event.get("model_switch") is True:
                         raise _blocked_error(message, event.get("closing") is True)
-                    raise _engine_error(f"Engine error: {message}")
+                    raise engine_error(f"Engine error: {message}")
         except OpenAIError:
             raise
         except Exception as error:
-            raise _engine_error(f"Engine failure: {error}") from error
+            raise engine_error(f"Engine failure: {error}") from error
         finally:
             self.origin.close()  # the slot is free before the end of the answer is written
-        raise _engine_error("The engine ended the generation without the end event.")
+        raise engine_error("The engine ended the generation without the end event.")
 
     def _finish(self, event: dict) -> None:
         """Keep the result of the `end` event.
@@ -667,7 +849,7 @@ class _Generation:
         self._end = time.monotonic()
         reason = event.get("reason")
         if reason not in _END_REASON:
-            raise _engine_error(f"The engine finished with an unknown reason `{reason}`.")
+            raise engine_error(f"The engine finished with an unknown reason `{reason}`.")
         self.reason = _END_REASON[reason]
         self.output_tokens = int(event.get("output_tokens", 0))
         self.prompt_tokens, self.reused = resolve_prompt_tokens(self.prompt_tokens, self.reused, event)
@@ -723,7 +905,191 @@ class _Generation:
         }
 
 
-def _arguments_or_error(event: dict) -> str:
+def _numbered_request(request: Request, index: int) -> Request:
+    """Build the request of one generation out of several.
+
+    @param request Checked request.
+    @param index Number of the generation, from 0.
+    @return Copy with its own id and, when the client gives a `seed`, its own seed, so the answers differ and the whole
+            request can still be repeated. The first one is the request as it came.
+    """
+    if index == 0:
+        return request
+    numbered = {**request, "id": f"{request['id']}-{index}"}
+    if "seed" in request:
+        numbered["seed"] = (request["seed"] - SEED_MIN + index) % (SEED_MAX - SEED_MIN + 1) + SEED_MIN
+    return numbered
+
+
+class Choices:
+    """Generations of one request, one per choice, run at the same time as far as the slots of the engine allow.
+
+    @llmdoc Each generation has its own place in the queue, taken before the response is opened. A single one runs in the
+            thread that reads the events; with more, each has a thread, because reading a generation waits for its slot.
+            Has the `cancel` and `close` `core.keepalive.GenerationStream` needs.
+    """
+
+    def __init__(self, context: dict, request: Request, stream: bool, count: int = 1) -> None:
+        """Take the places in the queue.
+
+        @param context Route context.
+        @param request Checked request.
+        @param stream True for a stream.
+        @param count Generations.
+        @throws OpenAIError 503, as in `Generation`; the places already taken are given back.
+        """
+        self.generations: list[Generation] = []
+        self._threads: list[threading.Thread] = []
+        self._stop = threading.Event()
+        try:
+            for index in range(count):
+                self.generations.append(Generation(context, _numbered_request(request, index), stream))
+        except OpenAIError:
+            self.close()
+            raise
+
+    def cancel(self) -> None:
+        """Take the generations that still wait for a slot out of the queue. The others stop at their next event."""
+        self._stop.set()
+        for generation in self.generations:
+            cancel = getattr(generation.origin, "cancel", None)
+            if cancel is not None:
+                cancel()
+
+    def close(self) -> None:
+        """End every generation and give the places back. Safe to call twice."""
+        self.cancel()
+        for thread in self._threads:
+            thread.join()
+        for generation in self.generations:
+            generation.origin.close()
+
+    def _run(self, index: int, deliveries: queue.SimpleQueue) -> None:
+        """Read one generation in its thread.
+
+        @param index Number of the generation.
+        @param deliveries Queue that receives (index, event) and, always last, (index, error or None).
+        """
+        error: OpenAIError | None = None
+        events = self.generations[index].events()
+        try:
+            for event in events:
+                if self._stop.is_set():
+                    break
+                deliveries.put((index, event))
+        except OpenAIError as failure:
+            error = failure
+        finally:
+            events.close()
+            deliveries.put((index, error))
+
+    def events(self) -> Iterator[tuple[int, dict]]:
+        """Iterate over the events of every generation, as they come.
+
+        @return Pairs of choice and event, as in `Generation.events`. The last event of each choice is
+                `{"type": "finish", "reason": finish_reason}`.
+        @throws OpenAIError The first failure, which ends the other generations too.
+        """
+        if len(self.generations) == 1:
+            generation = self.generations[0]
+            for event in generation.events():
+                yield 0, event
+            yield 0, {"type": "finish", "reason": generation.reason}
+            return
+        deliveries: queue.SimpleQueue = queue.SimpleQueue()
+        try:
+            for index in range(len(self.generations)):
+                thread = threading.Thread(target=self._run, args=(index, deliveries), name=f"choice-{index}", daemon=True)
+                thread.start()
+                self._threads.append(thread)
+            running = len(self.generations)
+            while running:
+                index, item = deliveries.get()
+                if self._stop.is_set():
+                    return
+                if isinstance(item, OpenAIError):
+                    raise item
+                if item is None:
+                    running -= 1
+                    item = {"type": "finish", "reason": self.generations[index].reason}
+                yield index, item
+        finally:
+            self.close()
+
+    def best(self, count: int) -> Iterator[tuple[int, dict]]:
+        """Run every generation to the end and iterate over the best ones.
+
+        @param count Choices to keep.
+        @return Pairs as in `events`, one choice after the other, the highest log probability per token first.
+        @throws OpenAIError As in `events`.
+        """
+        outputs = _by_choice(self.events(), len(self.generations))
+
+        def score(events: list[dict]) -> float:
+            """Average the log probabilities of a generation; one without a finite average comes last."""
+            values = [token["logprob"] for event in events if event["type"] == "logprobs" for token in event["tokens"]]
+            average = sum(values) / len(values) if values else -math.inf
+            return average if math.isfinite(average) else -math.inf
+
+        for index, events in enumerate(sorted(outputs, key=score, reverse=True)[:count]):
+            for event in events:
+                yield index, event
+
+    def usage(self) -> dict:
+        """Build the `usage` object.
+
+        @return As in `Generation.usage`. As in the OpenAI API, the prompt counts once and the output is the sum of every
+                generation, the ones `best` left out included.
+        """
+        usage = self.generations[0].usage()
+        output_tokens = sum(generation.output_tokens for generation in self.generations)
+        return {**usage, "completion_tokens": output_tokens, "total_tokens": usage["prompt_tokens"] + output_tokens}
+
+    def accounting(self) -> dict:
+        """Build the fields of the end of an answer.
+
+        @return `usage` and, for a single generation, `timings`.
+        """
+        if len(self.generations) > 1:
+            return {"usage": self.usage()}
+        return {"usage": self.usage(), "timings": self.generations[0].timings()}
+
+
+def _by_choice(events: Iterator[tuple[int, dict]], choices: int) -> list[list[dict]]:
+    """Separate the events of each choice.
+
+    @param events Pairs of choice and event, read to the end.
+    @param choices Number of choices.
+    @return Events of each choice, in order.
+    """
+    outputs: list[list[dict]] = [[] for _ in range(choices)]
+    for index, event in events:
+        outputs[index].append(event)
+    return outputs
+
+
+def chat_logprobs(tokens: list[dict]) -> list[dict]:
+    """Translate log probabilities to the form of the chat route.
+
+    @param tokens Items of `logprobs` events.
+    @return Items of `logprobs.content`: `token`, `logprob`, `bytes` and `top_logprobs`. `bytes` is null for a token that is
+            not valid UTF-8 by itself, whose bytes the engine does not report.
+    """
+    def entry(text: str, logprob: float) -> dict:
+        """Build the fields common to a token and to an alternative."""
+        return {"token": text, "logprob": max(LOWEST_LOGPROB, logprob),
+                "bytes": None if "\ufffd" in text else list(text.encode("utf-8", errors="replace"))}
+
+    return [{**entry(item["token"], item["logprob"]), "top_logprobs": [entry(text, value) for text, value in item["top"]]}
+            for item in tokens]
+
+
+def _logprobs_object(tokens: list[dict]) -> dict:
+    """Build the `logprobs` object of a chat choice from the items of `logprobs` events."""
+    return {"content": chat_logprobs(tokens), "refusal": None}
+
+
+def arguments_or_error(event: dict) -> str:
     """Serialize the arguments of a `tool_call` event.
 
     @param event `tool_call` event.
@@ -733,21 +1099,21 @@ def _arguments_or_error(event: dict) -> str:
     try:
         return serialize_arguments(event["arguments"])
     except ValueError as error:
-        raise _engine_error(f"The arguments of the `{event['name']}` call are not valid JSON: {error}") from error
+        raise engine_error(f"The arguments of the `{event['name']}` call are not valid JSON: {error}") from error
 
 
-def _openai_call(event: dict) -> dict:
+def openai_call(event: dict) -> dict:
     """Translate a `tool_call` event into an item of `tool_calls`.
 
     @param event `tool_call` event.
     @return `{"id", "type": "function", "function": {"name", "arguments"}}`.
-    @throws OpenAIError 500, as in `_arguments_or_error`.
+    @throws OpenAIError 500, as in `arguments_or_error`.
     """
     return {"id": CALL_ID_PREFIX + event["id"], "type": "function",
-            "function": {"name": event["name"], "arguments": _arguments_or_error(event)}}
+            "function": {"name": event["name"], "arguments": arguments_or_error(event)}}
 
 
-def _join(events: list[dict], kind: str) -> str:
+def join_deltas(events: list[dict], kind: str) -> str:
     """Concatenate the deltas of one type.
 
     @param events Events of a generation.
@@ -757,57 +1123,118 @@ def _join(events: list[dict], kind: str) -> str:
     return "".join(event["delta"] for event in events if event["type"] == kind)
 
 
-def _chat_stream(generation: _Generation, identifier: str, created: int, include_usage: bool, model: str,
-                 extension_key: str) -> Iterator[str]:
+def _chat_stream(choices: Choices, identifier: str, created: int, include_usage: bool, model: str,
+                 extension_key: str, with_logprobs: bool) -> Iterator[str]:
     """Produce the SSE blocks of a chat stream.
 
-    @param generation Prepared generation.
+    @param choices Prepared generations.
     @param identifier Response id.
     @param created Creation time (Unix seconds).
     @param include_usage True to end with a usage chunk and put `usage: null` in the others.
     @param model Active model.
     @param extension_key Key of the metrics extension.
-    @return Role, `reasoning_content`, `content` and `tool_calls` deltas in order, finish reason, usage and `[DONE]`. An
-            error becomes an error block and ends the stream without `[DONE]`.
+    @param with_logprobs True when the client asked for log probabilities. The ones of the tokens since the last chunk of a
+           choice go with its next one.
+    @return Role, `reasoning_content`, `content` and `tool_calls` deltas in order and the finish reason of each choice, usage
+            and `[DONE]`. The chunks of different choices come interleaved. An error becomes an error block and ends the
+            stream without `[DONE]`.
     """
     base = {"id": identifier, "object": "chat.completion.chunk", "created": created, "model": model}
+    total = len(choices.generations)
+    waiting: list[list[dict]] = [[] for _ in range(total)]
+    calls = [0] * total
 
-    def chunk(delta: dict, reason: str | None = None) -> str:
+    def chunk(index: int, delta: dict, reason: str | None = None) -> str:
         """Build a chunk with a single choice.
 
+        @param index Number of the choice.
         @param delta Value of `choices[0].delta`.
         @param reason `finish_reason`, or None before the end.
         @return SSE block.
         """
-        body = {**base, "choices": [{"index": 0, "delta": delta, "logprobs": None, "finish_reason": reason}]}
+        tokens, waiting[index] = waiting[index], []
+        body = {**base, "choices": [{"index": index, "delta": delta, "logprobs": _logprobs_object(tokens) if tokens else None,
+                                     "finish_reason": reason}]}
         if include_usage:
             body["usage"] = None
-        return _sse_block(body)
+        return sse_block(body)
 
-    yield chunk({"role": "assistant", "content": ""})
+    for index in range(total):
+        yield chunk(index, {"role": "assistant", "content": ""})
     try:
-        index = 0
-        for event in generation.events():
+        for index, event in choices.events():
             if event["type"] == "tool_call":
-                call = _openai_call(event)
+                call = openai_call(event)
                 arguments = call["function"]["arguments"]
                 call["function"] = {**call["function"], "arguments": ""}
-                yield chunk({"tool_calls": [{"index": index, **call}]})
-                yield chunk({"tool_calls": [{"index": index, "function": {"arguments": arguments}}]})
-                index += 1
+                yield chunk(index, {"tool_calls": [{"index": calls[index], **call}]})
+                yield chunk(index, {"tool_calls": [{"index": calls[index], "function": {"arguments": arguments}}]})
+                calls[index] += 1
+            elif event["type"] == "logprobs":
+                if with_logprobs:
+                    waiting[index].extend(event["tokens"])
+            elif event["type"] == "finish":
+                yield chunk(index, {}, event["reason"])
             elif event.get("delta"):
                 field = "reasoning_content" if event["type"] == "thinking" else "content"
-                yield chunk({field: event["delta"]})
+                yield chunk(index, {field: event["delta"]})
     except OpenAIError as error:
-        yield _sse_block(error.body())
+        yield sse_block(error.body())
         return
-    yield chunk({}, generation.reason)
     if include_usage:
-        end = {**base, "choices": [], "usage": generation.usage(), "timings": generation.timings()}
-        if generation.metrics:
-            end[extension_key] = {"metrics": generation.metrics}
-        yield _sse_block(end)
-    yield _sse_block("[DONE]")
+        end = {**base, "choices": [], **choices.accounting()}
+        if total == 1 and choices.generations[0].metrics:
+            end[extension_key] = {"metrics": choices.generations[0].metrics}
+        yield sse_block(end)
+    yield sse_block("[DONE]")
+
+
+def _read_chat_logprobs(body: dict, capabilities: Capabilities, ignored: list[str]) -> int | None:
+    """Read `logprobs` and `top_logprobs` of a chat request.
+
+    @param body Request body.
+    @param capabilities Capabilities of the engine.
+    @param ignored List that receives the names when the engine does not report log probabilities in a chat.
+    @return Alternatives per token, or None when the client asks for none.
+    @throws OpenAIError 400 for a wrong type, a value out of range, or `top_logprobs` without `logprobs`.
+    """
+    wanted, top = body.get("logprobs"), body.get("top_logprobs")
+    if not (capabilities.extended and capabilities.max_logprobs):
+        ignored.extend(name for name, value in (("logprobs", wanted), ("top_logprobs", top)) if value)
+        return None
+    if wanted is not None and not isinstance(wanted, bool):
+        raise OpenAIError(400, "`logprobs` must be a boolean.", code="invalid_type", parameter="logprobs")
+    if top is not None and (isinstance(top, bool) or not isinstance(top, int) or not 0 <= top <= capabilities.max_logprobs):
+        raise OpenAIError(400, f"`top_logprobs` must be an integer between 0 and {capabilities.max_logprobs}.",
+                          code="invalid_value", parameter="top_logprobs")
+    if not wanted:
+        if top:
+            raise OpenAIError(400, "`top_logprobs` needs `logprobs` true.", code="invalid_value", parameter="top_logprobs")
+        return None
+    return top or 0
+
+
+def _chat_choice(index: int, events: list[dict], with_logprobs: bool) -> dict:
+    """Build an item of `choices` of a complete chat answer.
+
+    @param index Number of the choice.
+    @param events Events of the choice, the `finish` one included.
+    @param with_logprobs True when the client asked for log probabilities.
+    @return Choice.
+    @throws OpenAIError 500, as in `openai_call`.
+    """
+    calls = [openai_call(event) for event in events if event["type"] == "tool_call"]
+    text = join_deltas(events, "text")
+    message = {"role": "assistant", "content": None if calls and not text else text, "refusal": None}
+    thinking = join_deltas(events, "thinking")
+    if thinking:
+        message["reasoning_content"] = thinking
+    if calls:
+        message["tool_calls"] = calls
+    logprobs = None
+    if with_logprobs:
+        logprobs = _logprobs_object([token for event in events if event["type"] == "logprobs" for token in event["tokens"]])
+    return {"index": index, "message": message, "logprobs": logprobs, "finish_reason": events[-1]["reason"]}
 
 
 def chat_completions(context: dict) -> dict:
@@ -819,11 +1246,14 @@ def chat_completions(context: dict) -> dict:
             `stream: true`.
     """
     engine = context["engine"]
+    capabilities = engine.capabilities
+    ignored: list[str] = []
     try:
-        body, model = _read_body(context)
-        system, messages = _translate_messages(body.get("messages"), MediaReader(engine))
-        variables = _thinking_options(body, engine.capabilities.thinking_efforts)
-        tools = _translate_tools(body)
+        body, model = read_body(context)
+        reader = MediaReader(engine, options=read_media_kwargs(body, capabilities, ignored), ignored=ignored)
+        system, messages = translate_messages(body.get("messages"), reader, ignored)
+        variables = thinking_options(body, capabilities, ignored)
+        tools = translate_tools(body)
         if "tool_choice" in tools and (variables.get("enable_thinking") is True
                                        or "reasoning_effort" in variables):
             raise OpenAIError(400, "A forced `tool_choice` (`required` or a named function) turns thinking off; "
@@ -834,45 +1264,47 @@ def chat_completions(context: dict) -> dict:
         request = {"id": identifier, "model": model, "system": system, "messages": messages, **tools}
         if variables:
             request["template_variables"] = variables
-        request.update(_read_parameters(body, engine, thinking_active(request, engine.capabilities)))
-        stream, include_usage = _read_stream(body)
-        _check_in_engine(engine, request)
-        generation = _Generation(context, request, stream)
+        count = _read_choices(body, capabilities)
+        request.update(read_parameters(body, engine, thinking_active(request, capabilities), ignored))
+        wanted_logprobs = _read_chat_logprobs(body, capabilities, ignored)
+        if wanted_logprobs is not None:
+            request["logprobs"] = wanted_logprobs
+        response_format = read_response_format(body, capabilities, ignored)
+        if response_format is not None:
+            request["response_format"] = response_format
+        stream, include_usage = read_stream(body)
+        check_in_engine(engine, request)
+        choices = Choices(context, request, stream, count)
     except OpenAIError as error:
-        return _error_response(error)
+        return error_response(error)
 
-    created = int(time.time())
+    created, headers = int(time.time()), ignored_headers(ignored)
+    with_logprobs = wanted_logprobs is not None
     if stream:
-        return {"status": 200, "headers": {}, "sse": GenerationStream(
-            _chat_stream(generation, identifier, created, include_usage, model, context["brand"].extension_key),
-            generation.origin)}
+        return {"status": 200, "headers": headers, "sse": GenerationStream(
+            _chat_stream(choices, identifier, created, include_usage, model, context["brand"].extension_key, with_logprobs),
+            choices)}
     try:
-        events = list(generation.events())
-        calls = [_openai_call(event) for event in events if event["type"] == "tool_call"]
+        items = [_chat_choice(index, events, with_logprobs)
+                 for index, events in enumerate(_by_choice(choices.events(), count))]
     except OpenAIError as error:
-        return _error_response(error)
-    text = _join(events, "text")
-    message = {"role": "assistant", "content": None if calls and not text else text, "refusal": None}
-    thinking = _join(events, "thinking")
-    if thinking:
-        message["reasoning_content"] = thinking
-    if calls:
-        message["tool_calls"] = calls
-    return {"status": 200, "headers": {}, "json": {
-        "id": identifier, "object": "chat.completion", "created": created, "model": model,
-        "choices": [{"index": 0, "message": message, "logprobs": None, "finish_reason": generation.reason}],
-        "usage": generation.usage(), "timings": generation.timings()}}
+        return error_response(error)
+    return {"status": 200, "headers": headers, "json": {
+        "id": identifier, "object": "chat.completion", "created": created, "model": model, "choices": items,
+        **choices.accounting()}}
 
 
-def _legacy_prompt(body: dict, engine: Engine) -> str | list[int]:
-    """Read the `prompt` of the legacy completions.
+def _legacy_prompt(body: dict, engine: Engine) -> tuple[str | list[int], str | None]:
+    """Read the `prompt` and the `suffix` of the legacy completions.
 
     @param body Request body.
     @param engine Engine of the route.
-    @return Text or token ids; a list with a single prompt is accepted.
+    @return Text or token ids, and the suffix or None. A list with a single prompt is accepted, and so is an empty text
+            before a suffix.
     @throws OpenAIError 400 for an empty or malformed prompt, several prompts, token ids on an engine without
-            `raw_prompt`, or an unsupported option.
+            `raw_prompt`, a suffix on an engine without `fill_in_middle` or after token ids, or an unsupported option.
     """
+    suffix, fills = body.get("suffix") or None, engine.capabilities.fill_in_middle
     prompt = body.get("prompt")
     if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], (str, list)):
         prompt = prompt[0]
@@ -884,15 +1316,19 @@ def _legacy_prompt(body: dict, engine: Engine) -> str | list[int]:
     if is_ids and not engine.capabilities.raw_prompt:
         raise OpenAIError(400, "This engine does not accept token ids in `prompt`; send a string.",
                           code="unsupported_value", parameter="prompt")
-    if not prompt and engine.capabilities.raw_prompt:
+    if not prompt and engine.capabilities.raw_prompt and not (suffix and fills):
         raise OpenAIError(400, "`prompt` must not be empty.", code="invalid_value", parameter="prompt")
     if body.get("echo"):
         raise OpenAIError(400, "`echo` is not supported.", code="unsupported_value", parameter="echo")
-    if body.get("suffix"):
+    if suffix and not fills:
         raise OpenAIError(400, "`suffix` is not supported.", code="unsupported_value", parameter="suffix")
-    if body.get("best_of") not in (None, 1):
+    if suffix and not isinstance(suffix, str):
+        raise OpenAIError(400, "`suffix` must be a string.", code="invalid_type", parameter="suffix")
+    if suffix and is_ids:
+        raise OpenAIError(400, "`suffix` needs a text `prompt`, not token ids.", code="invalid_value", parameter="suffix")
+    if body.get("best_of") not in (None, 1) and not engine.capabilities.extended:
         raise OpenAIError(400, "`best_of` must be 1.", code="unsupported_value", parameter="best_of")
-    return prompt
+    return prompt, suffix
 
 
 def _read_logprobs(body: dict, engine: Engine) -> int | None:
@@ -959,47 +1395,74 @@ class _LegacyLogprobs:
         return result
 
 
-def _legacy_stream(generation: _Generation, identifier: str, created: int, include_usage: bool, model: str) -> Iterator[str]:
+def _legacy_choice(index: int, events: list[dict], with_logprobs: bool) -> dict:
+    """Build an item of `choices` of a complete legacy answer.
+
+    @param index Number of the choice.
+    @param events Events of the choice, the `finish` one included.
+    @param with_logprobs False when only the server wanted the log probabilities, for `best_of`.
+    @return Choice.
+    """
+    logprobs = _LegacyLogprobs()
+    for event in events:
+        if event["type"] == "logprobs" and with_logprobs:
+            logprobs.add(event)
+    choice = {"index": index, "text": join_deltas(events, "text"), "logprobs": logprobs.take(),
+              "finish_reason": events[-1]["reason"]}
+    thinking = join_deltas(events, "thinking")
+    if thinking:
+        choice["reasoning_content"] = thinking
+    return choice
+
+
+def _legacy_stream(choices: Choices, events: Iterator[tuple[int, dict]], count: int, identifier: str, created: int,
+                   include_usage: bool, model: str, with_logprobs: bool) -> Iterator[str]:
     """Produce the SSE blocks of a legacy completions stream.
 
-    @param generation Prepared generation.
+    @param choices Prepared generations.
+    @param events `choices.events()`, or `choices.best(count)`.
+    @param count Choices of the answer.
     @param identifier Response id.
     @param created Creation time (Unix seconds).
     @param include_usage True to end with a usage chunk.
     @param model Active model.
+    @param with_logprobs As in `_legacy_choice`.
     @return `text_completion` chunks and `[DONE]`; errors as in the chat stream. A thinking chunk has an empty `text`. The
-            log probabilities of the tokens since the last chunk go with the next one.
+            log probabilities of the tokens since the last chunk of a choice go with its next one.
     """
     base = {"id": identifier, "object": "text_completion", "created": created, "model": model}
-    logprobs = _LegacyLogprobs()
+    logprobs = [_LegacyLogprobs() for _ in range(count)]
 
-    def chunk(text: str, reason: str | None = None, thinking: str = "") -> str:
+    def chunk(index: int, text: str, reason: str | None = None, thinking: str = "") -> str:
         """Build a chunk with a single choice.
 
+        @param index Number of the choice.
         @param text Text.
         @param reason `finish_reason`, or None before the end.
         @param thinking Thinking text; empty adds no field.
         @return SSE block.
         """
-        choice = {"index": 0, "text": text, "logprobs": logprobs.take(), "finish_reason": reason}
+        choice = {"index": index, "text": text, "logprobs": logprobs[index].take(), "finish_reason": reason}
         if thinking:
             choice["reasoning_content"] = thinking
-        return _sse_block({**base, "choices": [choice]})
+        return sse_block({**base, "choices": [choice]})
 
     try:
-        for event in generation.events():
+        for index, event in events:
             if event["type"] == "logprobs":
-                logprobs.add(event)
+                if with_logprobs:
+                    logprobs[index].add(event)
+            elif event["type"] == "finish":
+                yield chunk(index, "", event["reason"])
             elif event.get("delta"):
-                yield (chunk("", thinking=event["delta"]) if event["type"] == "thinking"
-                       else chunk(event["delta"]))
+                yield (chunk(index, "", thinking=event["delta"]) if event["type"] == "thinking"
+                       else chunk(index, event["delta"]))
     except OpenAIError as error:
-        yield _sse_block(error.body())
+        yield sse_block(error.body())
         return
-    yield chunk("", generation.reason)
     if include_usage:
-        yield _sse_block({**base, "choices": [], "usage": generation.usage(), "timings": generation.timings()})
-    yield _sse_block("[DONE]")
+        yield sse_block({**base, "choices": [], **choices.accounting()})
+    yield sse_block("[DONE]")
 
 
 def completions(context: dict) -> dict:
@@ -1012,44 +1475,49 @@ def completions(context: dict) -> dict:
             default thinking of the engine.
     """
     engine = context["engine"]
+    capabilities = engine.capabilities
+    ignored: list[str] = []
     try:
-        body, model = _read_body(context)
+        body, model = read_body(context)
         identifier = f"cmpl-{uuid.uuid4().hex}"
-        prompt, wanted_logprobs = _legacy_prompt(body, engine), _read_logprobs(body, engine)
-        if engine.capabilities.raw_prompt:
+        (prompt, suffix), wanted_logprobs = _legacy_prompt(body, engine), _read_logprobs(body, engine)
+        if capabilities.raw_prompt:
             request = {"id": identifier, "model": model, "prompt": prompt}
+            if suffix:
+                request["suffix"] = suffix
             thinking = False
         else:
             request = {"id": identifier, "model": model, "system": "", "messages": [{"role": "user", "content": prompt}]}
-            thinking = thinking_active(request, engine.capabilities)
-        request.update(_read_parameters(body, engine, thinking))
+            thinking = thinking_active(request, capabilities)
+        count = _read_choices(body, capabilities)
+        best_of = _read_best_of(body, capabilities, count)
+        request.update(read_parameters(body, engine, thinking, ignored))
         if wanted_logprobs is not None:
             request["logprobs"] = wanted_logprobs
-        stream, include_usage = _read_stream(body)
-        _check_in_engine(engine, request)
-        generation = _Generation(context, request, stream)
+        elif best_of > count:
+            request["logprobs"] = 0
+        response_format = read_response_format(body, capabilities, ignored)
+        if response_format is not None:
+            request["response_format"] = response_format
+        stream, include_usage = read_stream(body)
+        check_in_engine(engine, request)
+        choices = Choices(context, request, stream, best_of)
     except OpenAIError as error:
-        return _error_response(error)
+        return error_response(error)
 
-    created = int(time.time())
+    created, headers = int(time.time()), ignored_headers(ignored)
+    with_logprobs = wanted_logprobs is not None
+    pairs = choices.best(count) if best_of > count else choices.events()
     if stream:
-        return {"status": 200, "headers": {}, "sse": GenerationStream(
-            _legacy_stream(generation, identifier, created, include_usage, model), generation.origin)}
+        return {"status": 200, "headers": headers, "sse": GenerationStream(
+            _legacy_stream(choices, pairs, count, identifier, created, include_usage, model, with_logprobs), choices)}
     try:
-        events = list(generation.events())
+        items = [_legacy_choice(index, events, with_logprobs) for index, events in enumerate(_by_choice(pairs, count))]
     except OpenAIError as error:
-        return _error_response(error)
-    logprobs = _LegacyLogprobs()
-    for event in events:
-        if event["type"] == "logprobs":
-            logprobs.add(event)
-    choice = {"index": 0, "text": _join(events, "text"), "logprobs": logprobs.take(), "finish_reason": generation.reason}
-    thinking_text = _join(events, "thinking")
-    if thinking_text:
-        choice["reasoning_content"] = thinking_text
-    return {"status": 200, "headers": {}, "json": {
-        "id": identifier, "object": "text_completion", "created": created, "model": model, "choices": [choice],
-        "usage": generation.usage(), "timings": generation.timings()}}
+        return error_response(error)
+    return {"status": 200, "headers": headers, "json": {
+        "id": identifier, "object": "text_completion", "created": created, "model": model, "choices": items,
+        **choices.accounting()}}
 
 
 def models(context: dict) -> dict:
@@ -1075,10 +1543,10 @@ def health(context: dict) -> dict:
     try:
         state = context["engine"].state()
     except Exception as error:
-        return _error_response(OpenAIError(503, f"Engine unavailable: {error}", kind="server_error",
+        return error_response(OpenAIError(503, f"Engine unavailable: {error}", kind="server_error",
                                            code="engine_unavailable"))
     if state["state"] == "error":
-        return _error_response(OpenAIError(503, "The engine is in an error state.", kind="server_error",
+        return error_response(OpenAIError(503, "The engine is in an error state.", kind="server_error",
                                            code="engine_unavailable"))
     return {"status": 200, "headers": {}, "json": {
         "status": "ok", "engine": state["state"], "queue": state.get("queue")}}

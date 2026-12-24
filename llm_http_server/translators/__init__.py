@@ -5,10 +5,16 @@ Responsibilities:
   (`media`).
 - Validate the sampling parameters both APIs accept and fill the omitted ones with the defaults of the engine
   (`read_sampling`).
+- Validate the structured output formats (`structured_output`) and pick the thinking effort of the engine
+  (`closest_effort`).
+- Name in the answer the parameters the engine does not declare (`ignored_headers`).
 - Open a generation, taking its place in the queue before the response starts (`open_generation`).
 
 @package llm_http_server.translators
-@llmdoc A shared reader raises an error without the format of any API; each translator writes it in its own.
+@llmdoc A shared reader raises an error without the format of any API; each translator writes it in its own. The readers
+        take `ignored`, a list made by the route, and add to it the names of the parameters that will have no effect. An
+        engine that declares nothing of version 1.3.0 (`Capabilities.extended`) accepts what it accepted before: the
+        parameters added since then are not even validated for it, only named.
 """
 
 from __future__ import annotations
@@ -16,12 +22,50 @@ from __future__ import annotations
 import math
 from typing import Any, Callable, Iterator
 
-from ..contract import Event, Engine, Request
+from ..contract import (EXTENDED_PARAMETERS, IGNORED_HEADER, OPTIONAL_PARAMETERS, STRUCTURED_OUTPUTS, Capabilities, Event,
+                        Engine, Request)
 
 TOP_K_MAX = 0xFFFFFFFF
+SEED_MIN, SEED_MAX = -2 ** 63, 2 ** 63 - 1
+LOGIT_BIAS_LIMIT = 100
+TOKEN_ID_DIGITS = 10
+"""Most digits of a token id in `logit_bias`."""
 FIELDS_WITH_DEFAULT = {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "min_p": "min_p",
                        "presence_penalty": "presence_penalty"}
 """Body fields the engine may fill when omitted, mapped to the request field."""
+
+NEUTRAL_VALUES = {"frequency_penalty": 0, "repetition_penalty": 1, "logit_bias": {}}
+"""Values of EXTENDED_PARAMETERS that change nothing, the same as an absent field."""
+
+OPENAI_EFFORTS = {"minimal": ("low",), "low": ("low",), "medium": ("medium", "high"), "high": ("high", "xhigh"),
+                  "xhigh": ("xhigh", "max"), "max": ("max", "xhigh")}
+"""Effort of the APIs to the efforts of the chat template, best first: the request takes the first one the engine has. The
+templates know three efforts, `low`, `medium` and `xhigh` or `low`, `high` and `max`."""
+
+
+def ignored_headers(ignored: list[str]) -> dict[str, str]:
+    """Build the header that names the ignored parameters.
+
+    @param ignored Names, in the form the client wrote them, possibly repeated.
+    @return `{IGNORED_HEADER: "a, b"}`, or an empty dictionary without names.
+    """
+    return {IGNORED_HEADER: ", ".join(dict.fromkeys(ignored))} if ignored else {}
+
+
+def closest_effort(effort: str, engine_efforts: tuple[str, ...]) -> str | None:
+    """Pick the effort of the engine nearest to the one the client asked for.
+
+    @param effort Key of OPENAI_EFFORTS.
+    @param engine_efforts Efforts of the engine (`Capabilities.thinking_efforts`).
+    @return The first candidate of OPENAI_EFFORTS the engine has; without one, the nearest level, the higher of two at the
+            same distance. None for an engine without known efforts.
+    """
+    for candidate in OPENAI_EFFORTS[effort]:
+        if candidate in engine_efforts:
+            return candidate
+    order = list(OPENAI_EFFORTS)
+    known = [candidate for candidate in engine_efforts if candidate in order]
+    return min(known, key=lambda item: (abs(order.index(item) - order.index(effort)), -order.index(item)), default=None)
 
 
 def open_generation(engine: Engine, request: Request, gave_up: Callable[[], bool] | None = None) -> Iterator[Event]:
@@ -93,18 +137,100 @@ def _integer(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def read_sampling(body: dict, engine: Engine, thinking: bool, max_temperature: float) -> dict[str, Any]:
+def _logit_bias(value: Any) -> dict[int, float]:
+    """Read `logit_bias`.
+
+    @param value Value of the body: object of token id, in text, to bias.
+    @return Token id to bias, without the null biases.
+    @throws InvalidParameter Not an object, a key that is not a token id, or a bias out of range.
+    """
+    if not isinstance(value, dict):
+        raise InvalidParameter("logit_bias", "must be an object that maps token ids to numbers", type_error=True)
+    output = {}
+    for key, bias in value.items():
+        if not (key.isascii() and key.isdigit() and len(key) <= TOKEN_ID_DIGITS):
+            raise InvalidParameter("logit_bias", "must have token ids as keys")
+        if isinstance(bias, bool) or not isinstance(bias, (int, float)) or not abs(bias) <= LOGIT_BIAS_LIMIT:
+            raise InvalidParameter("logit_bias", f"must have values between -{LOGIT_BIAS_LIMIT} and {LOGIT_BIAS_LIMIT}")
+        if bias:
+            output[int(key)] = float(bias)
+    return output
+
+
+def _extended_sampling(body: dict) -> dict[str, Any]:
+    """Validate the parameters of EXTENDED_PARAMETERS.
+
+    @param body Request body.
+    @return Fields given by the client, without the ones at their neutral value.
+    @throws InvalidParameter Invalid value.
+    """
+    fields: dict[str, Any] = {"frequency_penalty": _number(body, "frequency_penalty", -2, 2),
+                              # A tiny factor overflows the logits to infinity.
+                              "repetition_penalty": _number(body, "repetition_penalty", 0.01, 2)}
+    if body.get("logit_bias") is not None:
+        fields["logit_bias"] = _logit_bias(body["logit_bias"])
+    return {name: value for name, value in fields.items() if value is not None and value != NEUTRAL_VALUES[name]}
+
+
+def structured_output(value: Any, parameter: str, capabilities: Capabilities, ignored: list[str] | None = None,
+                      default_name: str | None = None) -> dict[str, Any] | None:
+    """Validate a structured output format, in the flat form of the contract.
+
+    @param value `{"type": "text"}`, `{"type": "json_object"}` or `{"type": "json_schema", "name", "schema", "strict"?}`;
+           other fields are dropped. None counts as `text`.
+    @param parameter Path of the field in the body, for the messages and for `ignored`.
+    @param capabilities Capabilities of the engine.
+    @param ignored List that receives the name of a format the engine does not obey.
+    @param default_name Name of a schema without one; None makes the name mandatory.
+    @return `response_format` of the contract, or None for `text` and for a format the engine does not obey.
+    @throws InvalidParameter Unknown type, or a schema without a valid name or without an object in `schema`.
+    """
+    if value is None:
+        return None
+    kind = value.get("type") if isinstance(value, dict) else None
+    if kind == "text":
+        return None
+    if not capabilities.extended:
+        if ignored is not None:
+            ignored.append(parameter)
+        return None
+    if not isinstance(value, dict):
+        raise InvalidParameter(parameter, "must be an object with `type`", type_error=True)
+    if kind not in STRUCTURED_OUTPUTS:
+        raise InvalidParameter(f"{parameter}.type", "must be `text`, `json_object` or `json_schema`")
+    output: dict[str, Any] = {"type": kind}
+    if kind == "json_schema":
+        name, strict = value.get("name", default_name), value.get("strict")
+        if not isinstance(name, str) or not name.strip():
+            raise InvalidParameter(f"{parameter}.name", "must be a non-empty string")
+        if not isinstance(value.get("schema"), dict):
+            raise InvalidParameter(f"{parameter}.schema", "must be a JSON Schema object")
+        if strict is not None and not isinstance(strict, bool):
+            raise InvalidParameter(f"{parameter}.strict", "must be a boolean", type_error=True)
+        output.update(name=name, schema=value["schema"], strict=bool(strict))
+    if kind not in capabilities.structured_output:
+        if ignored is not None:
+            ignored.append(parameter)
+        return None
+    return output
+
+
+def read_sampling(body: dict, engine: Engine, thinking: bool, max_temperature: float,
+                  ignored: list[str] | None = None) -> dict[str, Any]:
     """Validate the sampling parameters of a body and build the fields of the request.
 
     @param body Request body.
     @param engine Engine, which gives the defaults and declares the parameters it supports.
     @param thinking True when the request starts with thinking on.
     @param max_temperature Highest temperature of the API.
+    @param ignored List that receives the names of the parameters the client gave and the engine does not support.
     @return Fields to add to the request. A field given neither by the client nor by the engine stays out, and so does a
             parameter outside `capabilities.parameters` (`temperature` is always supported).
-    @throws InvalidParameter Invalid value, even for a parameter the engine does not support.
+    @throws InvalidParameter Invalid value, even for a parameter the engine does not support. The rules of version 1.3.0
+            (EXTENDED_PARAMETERS, the range of `seed`, `thinking_budget` 0) only apply to an engine that is `extended`.
     @throws EngineDefaultsError The engine cannot give its defaults.
     """
+    extended = engine.capabilities.extended
     fields: dict[str, Any] = {
         "temperature": _number(body, "temperature", 0, max_temperature),
         "top_p": _number(body, "top_p", 0, 1),
@@ -121,12 +247,23 @@ def read_sampling(body: dict, engine: Engine, thinking: bool, max_temperature: f
         raise InvalidParameter("top_k", f"must be an integer between 0 and {TOP_K_MAX}")
     if fields["seed"] is not None and not _integer(fields["seed"]):
         raise InvalidParameter("seed", "must be an integer", type_error=True)
+    if extended and fields["seed"] is not None and not SEED_MIN <= fields["seed"] <= SEED_MAX:
+        raise InvalidParameter("seed", "must fit in a signed 64-bit integer")
+    # An engine that is not `extended` may read 0 as no budget at all.
+    zero_budget = extended and "thinking_budget" in engine.capabilities.parameters
     if fields["thinking_budget"] is not None and not (_integer(fields["thinking_budget"])
-                                                      and fields["thinking_budget"] > 0):
-        raise InvalidParameter("thinking_budget", "must be an integer greater than zero")
+                                                      and fields["thinking_budget"] >= (0 if zero_budget else 1)):
+        raise InvalidParameter("thinking_budget", "must be an integer greater than or equal to zero" if zero_budget
+                               else "must be an integer greater than zero")
     for name in ("anti_loop", "ignore_eos", "cache_prompt"):
         if fields[name] is not None and not isinstance(fields[name], bool):
             raise InvalidParameter(name, "must be a boolean", type_error=True)
+    if extended:
+        fields.update(_extended_sampling(body))
+    if ignored is not None:
+        given = {name for name in OPTIONAL_PARAMETERS if body.get(name) is not None}
+        given -= {name for name in EXTENDED_PARAMETERS if body.get(name) == NEUTRAL_VALUES[name]}
+        ignored.extend(name for name in OPTIONAL_PARAMETERS if name in given - engine.capabilities.parameters)
 
     if any(body.get(name) is None for name in FIELDS_WITH_DEFAULT):
         try:

@@ -1400,13 +1400,17 @@
   }
 
   /**
-   * Update the top bar: model, profile, weights mode, state, tok/s and uptime.
+   * Update the top bar: versions, model, profile, weights mode, state, tok/s and uptime.
    * @returns {void}
-   * @llmdoc The decode rate is the one of the live chart. The weights mode comes from `gdn_mxfp4_mode`; without it, "—".
+   * @llmdoc The engine version is optional in the state; without it, only the one of the HTTP server is shown. The decode rate is the one of the live chart. The weights mode comes from `gdn_mxfp4_mode`; without it, "—".
    */
   function renderTop() {
     const est = panel.engineState;
     renderTopSelectors();
+    if (est && est.server_version) {
+      el('versions').textContent = [est.engine_version, `HTTP server ${est.server_version}`].filter(Boolean).join(' · ');
+      el('versions').title = est.engine_version ? 'Versions of the loaded engine and of the HTTP server' : 'Version of the HTTP server';
+    }
     const weightsMode = el('top-weights-mode');
     const code = est ? est.gdn_mxfp4_mode : undefined;
     const mode = Number.isInteger(code) ? (WEIGHT_MODES[code] || ['Unknown', `Unknown weights mode ${code}`]) : null;

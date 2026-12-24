@@ -12,8 +12,9 @@ Messages:
   in the middle of a session, keep their chronological position, so the prefix before them does not change between turns.
 - `tool_use` blocks become `tool_calls`; each `tool_result` becomes a `tool` message, in block order, and the user text after
   it a `user` message. The templates have no error field, so `is_error` puts TOOL_ERROR_PREFIX before the result.
-- `thinking` and `redacted_thinking` of the history are dropped: the templates do not render them. The text of a
-  `compaction` block stays in the assistant message.
+- The `thinking` blocks of the history become the `thinking` of the assistant message, for an engine with
+  `Capabilities.thinking_history`; the others do not render them, so they are dropped. `redacted_thinking` has no readable
+  text and is always dropped. The text of a `compaction` block stays in the assistant message.
 - `search_result`, in a user message or in a `tool_result`, becomes text. `tool_reference`, in a `tool_result`, becomes a
   text mark with the name of the tool: every tool of `tools` is already in the prompt.
 
@@ -29,11 +30,18 @@ Tools:
   `tool_removal` is refused.
 
 Thinking: `disabled` turns it off, `enabled` and `adaptive` turn it on, and an absent field keeps the default of the engine.
-`budget_tokens` is only validated. Thinking on with a forced call is a 400. In the answer it is a `thinking` block with an
-empty signature.
+`budget_tokens` becomes `thinking_budget`. Thinking on with a forced call is a 400. In the answer it is a `thinking` block
+with an empty signature. `output_config.effort` becomes the nearest effort the engine has; as it does not turn thinking on,
+it has no effect while thinking is off.
 
-Sampling: an omitted field takes the default of the engine for the thinking mode of the request; a parameter the engine
-does not support is validated and ignored. `max_tokens` above the engine limit is reduced by the engine, not refused.
+Structured output: `output_config.format`, or the older `output_format`, becomes `response_format`.
+
+Sampling: an omitted field takes the default of the engine for the thinking mode of the request. `max_tokens` above the
+engine limit is reduced by the engine, not refused.
+
+Parameters without effect: a parameter the engine does not declare is accepted, and the answer names it in the
+`x-ignored-parameters` header. An engine that declares nothing of version 1.3.0 (`Capabilities.extended`) keeps the rules of
+1.2.0: `budget_tokens` is only validated, and `output_config` and `output_format` are not read.
 
 The answer echoes the requested model name. Version, beta and authentication headers are ignored here. A refusal found by
 `Engine.check_request` is a JSON 400 even with `stream: true`; one that comes after the start is an `error` event.
@@ -49,12 +57,13 @@ import json
 import uuid
 from typing import Any, Iterator
 
-from ..contract import (MediaError, ModelSwitchInProgress, Engine, Request, InvalidRequest, thinking_active,
-                        resolve_prompt_tokens)
+from ..contract import (Capabilities, MediaError, ModelSwitchInProgress, Engine, Request, InvalidRequest,
+                        thinking_active, resolve_prompt_tokens)
 from ..core.keepalive import GenerationStream
 from ..tools import (template_tool, prepare_tools, serialize_arguments, validate_tools,
                      validate_history)
-from . import EngineDefaultsError, InvalidParameter, open_generation, read_sampling
+from . import (EngineDefaultsError, InvalidParameter, closest_effort, ignored_headers, open_generation, read_sampling,
+               structured_output)
 from .media import (AUDIO_REFUSAL, URL_REFUSAL, MediaReader, Piece, check_mime, decode_base64, join_parts,
                     file_name)
 
@@ -74,6 +83,12 @@ STATUS_ERROR = {
 """HTTP status of each error type."""
 
 MAX_TEMPERATURE = 1.0
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+"""Values of `output_config.effort`."""
+
+SCHEMA_NAME = "output"
+"""Name given to the schema of a structured output, which has none in this API."""
 
 TOOL_ID_PREFIX = "toolu_"
 """Prefix of the emitted `tool_use` ids; the engine generates the rest."""
@@ -136,7 +151,7 @@ def error_response(kind: str, message: str) -> dict:
             "json": {"type": "error", "error": {"type": kind, "message": message}}}
 
 
-def _sse_block(event: str, data: dict) -> str:
+def sse_block(event: str, data: dict) -> str:
     """Format a complete SSE block.
 
     @param event Event name.
@@ -415,16 +430,18 @@ def _user_messages(blocks: list, where: str, reader: MediaReader) -> list[dict]:
     return output
 
 
-def _assistant_message(blocks: list, where: str) -> dict:
+def _assistant_message(blocks: list, where: str, capabilities: Capabilities, ignored: list[str]) -> dict:
     """Translate the blocks of an assistant message.
 
     @param blocks List of blocks.
     @param where Path of the field, for the message.
-    @return `assistant` message, with `tool_calls` when there are `tool_use` blocks. The templates put the calls after the
-            text.
+    @param capabilities Capabilities of the engine.
+    @param ignored List that receives `messages.thinking` when the engine does not take the thinking of the history.
+    @return `assistant` message, with `tool_calls` when there are `tool_use` blocks and `thinking` when there is any. The
+            templates put the thinking before the text and the calls after it.
     @throws AnthropicError Invalid block.
     """
-    texts, calls = [], []
+    texts, calls, thinking = [], [], []
     for block in blocks:
         kind = _block_type(block, where)
         if kind == "text":
@@ -439,9 +456,18 @@ def _assistant_message(blocks: list, where: str) -> dict:
                 raise _invalid(f"{where}: compaction block content must be a string or null")
             if summary:
                 texts.append(summary)
-        elif kind not in ("thinking", "redacted_thinking"):
+        elif kind == "thinking":
+            if not capabilities.thinking_history:
+                ignored.append("messages.thinking")
+            elif not isinstance(block.get("thinking"), str):
+                raise _invalid(f"{where}: thinking block without a thinking field")
+            elif block["thinking"]:
+                thinking.append(block["thinking"])
+        elif kind != "redacted_thinking":
             raise _block_refusal(kind, where)
     message = {"role": "assistant", "content": "\n".join(texts)}
+    if thinking:
+        message["thinking"] = "\n".join(thinking)
     if calls:
         message["tool_calls"] = calls
     return message
@@ -477,11 +503,13 @@ def _system_message(content: Any, where: str) -> tuple[str, list[tuple[str, dict
     return "\n".join(texts), additions
 
 
-def convert_messages(messages: Any, reader: MediaReader) -> tuple[list[dict], list[str], list[tuple[str, dict]]]:
+def convert_messages(messages: Any, reader: MediaReader,
+                     ignored: list[str] | None = None) -> tuple[list[dict], list[str], list[tuple[str, dict]]]:
     """Translate `messages`.
 
     @param messages Value of `messages`.
     @param reader Media of the request.
+    @param ignored List that receives the names of what the engine does not take.
     @return Contract messages (late `system` ones in place, dropped when blank), texts of the initial `system` messages,
             and the tool additions of all `system` messages, in order.
     @throws AnthropicError Empty list, unknown role, invalid block, or a `tool_result` without a pending `tool_use`.
@@ -510,7 +538,8 @@ def convert_messages(messages: Any, reader: MediaReader) -> tuple[list[dict], li
         elif not isinstance(content, list):
             raise _invalid(f"{where}: expected text or a list of blocks")
         elif role == "assistant":
-            converted_messages.append(_assistant_message(content, where))
+            converted_messages.append(_assistant_message(content, where, reader.capabilities,
+                                                         [] if ignored is None else ignored))
         else:
             converted_messages.extend(_user_messages(content, where, reader))
     if not converted_messages:
@@ -642,12 +671,16 @@ def convert_tools(body: dict, additions: list[tuple[str, dict]]) -> dict[str, An
     return fields
 
 
-def convert_thinking(thinking: Any, forced: bool) -> dict[str, Any]:
+def convert_thinking(thinking: Any, forced: bool, capabilities: Capabilities,
+                     ignored: list[str] | None = None) -> dict[str, Any]:
     """Translate the `thinking` field.
 
     @param thinking Value of the field, or None.
     @param forced True when `tool_choice` forces a call.
-    @return `{"template_variables": {"enable_thinking": bool}}`, or empty to keep the default of the engine.
+    @param capabilities Capabilities of the engine.
+    @param ignored List that receives `thinking.budget_tokens` when the engine does not take it.
+    @return `{"template_variables": {"enable_thinking": bool}, "thinking_budget"?: int}`, or empty to keep the default of
+            the engine.
     @throws AnthropicError Malformed field, `enabled` without a `budget_tokens` of at least 1024, or thinking on with a
             forced call, which the official API refuses too.
     """
@@ -667,7 +700,62 @@ def convert_thinking(thinking: Any, forced: bool) -> dict[str, Any]:
     if forced:
         raise _invalid("thinking: tool_choice any or tool forces the tool call and turns thinking off; "
                        "use thinking disabled or tool_choice auto")
-    return {"template_variables": {"enable_thinking": True}}
+    fields: dict[str, Any] = {"template_variables": {"enable_thinking": True}}
+    if kind == "enabled":
+        if capabilities.extended and "thinking_budget" in capabilities.parameters:
+            fields["thinking_budget"] = budget
+        elif ignored is not None:
+            ignored.append("thinking.budget_tokens")
+    return fields
+
+
+def convert_output(body: dict, request: Request, capabilities: Capabilities,
+                   ignored: list[str] | None = None) -> dict[str, Any]:
+    """Translate `output_config` and the older `output_format`.
+
+    @param body Request body.
+    @param request Request so far, with `tool_choice` and `template_variables`.
+    @param capabilities Capabilities of the engine.
+    @param ignored List that receives the names of the fields without effect.
+    @return `response_format` and `template_variables` with the effort, each only when it applies.
+    @throws AnthropicError Invalid field.
+    @llmdoc The official API always obeys the schema, so `strict` is true.
+    """
+    unused = [] if ignored is None else ignored
+    config = body.get("output_config")
+    if not capabilities.extended:
+        unused.extend(f"output_config.{name}" for name in ("effort", "format")
+                      if isinstance(config, dict) and config.get(name) is not None)
+        if body.get("output_format") is not None:
+            unused.append("output_format")
+        return {}
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise _invalid("output_config: must be an object")
+    fields: dict[str, Any] = {}
+    where, format_ = "output_config.format", config.get("format")
+    if format_ is None:
+        where, format_ = "output_format", body.get("output_format")
+    if isinstance(format_, dict):
+        format_ = {**format_, "strict": True}
+    try:
+        response_format = structured_output(format_, where, capabilities, unused, default_name=SCHEMA_NAME)
+    except InvalidParameter as error:
+        raise _invalid(f"{error.parameter}: {error.rule}") from error
+    if response_format is not None:
+        fields["response_format"] = response_format
+    effort = config.get("effort")
+    if effort is None:
+        return fields
+    if effort not in EFFORTS:
+        raise _invalid(f"output_config.effort: use {', '.join(EFFORTS)}")
+    level = closest_effort(effort, capabilities.thinking_efforts) if thinking_active(request, capabilities) else None
+    if level is None:
+        unused.append("output_config.effort")
+    else:
+        fields["template_variables"] = {**(request.get("template_variables") or {}), "reasoning_effort": level}
+    return fields
 
 
 def _check_body(context: dict) -> dict:
@@ -690,35 +778,40 @@ def _check_body(context: dict) -> dict:
     return body
 
 
-def convert_prompt(body: dict, reader: MediaReader) -> Request:
+def convert_prompt(body: dict, reader: MediaReader, ignored: list[str] | None = None) -> Request:
     """Translate the fields that shape the prompt, the same way to generate and to count.
 
     @param body Checked body.
     @param reader Media of the request.
-    @return Request with the model asked by the client, `system`, `messages`, tools and `template_variables`.
+    @param ignored List that receives the names of the fields without effect.
+    @return Request with the model asked by the client, `system`, `messages`, tools, `template_variables`,
+            `thinking_budget` and `response_format`, which some templates write in the prompt.
     @throws AnthropicError Invalid field.
     @llmdoc Messages come before tools, because their `tool_addition` blocks enter the tool list.
     """
-    messages, system_texts, additions = convert_messages(body.get("messages"), reader)
+    messages, system_texts, additions = convert_messages(body.get("messages"), reader, ignored)
     tools = convert_tools(body, additions)
-    return {"model": body["model"], "system": request_system(body, system_texts), "messages": messages,
-            **tools, **convert_thinking(body.get("thinking"), "tool_choice" in tools)}
+    request = {"model": body["model"], "system": request_system(body, system_texts), "messages": messages, **tools,
+               **convert_thinking(body.get("thinking"), "tool_choice" in tools, reader.capabilities, ignored)}
+    request.update(convert_output(body, request, reader.capabilities, ignored))
+    return request
 
 
-def convert_body(body: dict, engine: Engine) -> Request:
+def convert_body(body: dict, engine: Engine, ignored: list[str] | None = None) -> Request:
     """Translate the body of `POST /v1/messages`.
 
     @param body Checked body. `metadata` and unknown fields are ignored.
     @param engine Engine of the route.
+    @param ignored List that receives the names of the fields without effect.
     @return Complete request.
     @throws AnthropicError Invalid field, or `api_error` when the engine cannot give its sampling defaults.
     """
     max_tokens = body.get("max_tokens")
     if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
         raise _invalid("max_tokens: must be an integer greater than zero")
-    request = convert_prompt(body, MediaReader(engine))
+    request = convert_prompt(body, MediaReader(engine), ignored)
     try:
-        request.update(read_sampling(body, engine, thinking_active(request, engine.capabilities), MAX_TEMPERATURE))
+        request.update(read_sampling(body, engine, thinking_active(request, engine.capabilities), MAX_TEMPERATURE, ignored))
     except InvalidParameter as error:
         raise _invalid(f"{error.parameter}: {error.rule}") from error
     except EngineDefaultsError as error:
@@ -861,7 +954,9 @@ def handle_messages(context: dict) -> dict:
         body = _check_body(context)
         if not isinstance(body.get("stream"), (bool, type(None))):
             raise _invalid("stream: must be a boolean")
-        request = convert_body(body, engine)
+        ignored: list[str] = []
+        request = convert_body(body, engine, ignored)
+        headers = ignored_headers(ignored)
         try:
             engine.check_request(request)
             stream = bool(body.get("stream"))
@@ -869,9 +964,10 @@ def handle_messages(context: dict) -> dict:
         except Exception as error:
             raise _error_from_exception(error) from error
         if stream:
-            return {"status": 200, "headers": {"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
+            return {"status": 200, "headers": {"Content-Type": "text/event-stream", "Cache-Control": "no-cache", **headers},
                     "sse": GenerationStream(generate_stream(events, request), events)}
-        return {"status": 200, "headers": {"Content-Type": "application/json"}, "json": generate_response(events, request)}
+        return {"status": 200, "headers": {"Content-Type": "application/json", **headers},
+                "json": generate_response(events, request)}
     except AnthropicError as error:
         return error_response(error.kind, error.message)
 
@@ -934,7 +1030,7 @@ def generate_stream(events: Iterator[dict], request: Request) -> Iterator[str]:
         @param data Other fields.
         @return SSE block.
         """
-        return _sse_block(name, {"type": name, **data})
+        return sse_block(name, {"type": name, **data})
 
     try:
         start_event = _first_event(events)
