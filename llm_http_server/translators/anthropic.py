@@ -58,7 +58,7 @@ import uuid
 from typing import Any, Iterator
 
 from ..contract import (Capabilities, MediaError, ModelSwitchInProgress, Engine, Request, InvalidRequest,
-                        thinking_active, resolve_prompt_tokens)
+                        REFUSAL_CONTEXT_EXCEEDED, thinking_active, resolve_prompt_tokens)
 from ..core.keepalive import GenerationStream
 from ..tools import (template_tool, prepare_tools, serialize_arguments, validate_tools,
                      validate_history)
@@ -312,6 +312,8 @@ def _ler_midia(block: dict, where: str, reader: MediaReader) -> list[Piece]:
     except MediaError as error:
         raise _invalid(f"{where}: {error}") from error
     except InvalidRequest as refusal:
+        if refusal.refusal == REFUSAL_CONTEXT_EXCEEDED and str(refusal).startswith("prompt is too long:"):
+            raise _invalid(f"{refusal} ({where})") from refusal
         raise _invalid(f"engine: {where}: {refusal}") from refusal
     except Exception as error:
         raise AnthropicError("api_error", f"engine: failure while preparing media: {type(error).__name__}: "
@@ -840,8 +842,13 @@ def _error_from_event(event: dict) -> AnthropicError:
 
     @param event `error` event.
     @return Error ready to raise.
+    @llmdoc Context refusals keep `prompt is too long: ...` at the start of `message` so Anthropic clients parse the
+            token counts and trigger automatic compaction.
     """
-    return AnthropicError(_error_class(event), f"engine: {event.get('message', 'error without a message')}")
+    message = str(event.get("message", "error without a message"))
+    if event.get("refusal") == REFUSAL_CONTEXT_EXCEEDED and message.startswith("prompt is too long:"):
+        return AnthropicError(_error_class(event), message)
+    return AnthropicError(_error_class(event), f"engine: {message}")
 
 
 def _error_from_exception(error: Exception) -> AnthropicError:
@@ -853,6 +860,8 @@ def _error_from_exception(error: Exception) -> AnthropicError:
     """
     if isinstance(error, ModelSwitchInProgress):
         return AnthropicError("overloaded_error", f"engine: {error}")
+    if isinstance(error, InvalidRequest) and error.refusal == REFUSAL_CONTEXT_EXCEEDED and str(error).startswith("prompt is too long:"):
+        return _invalid(str(error))
     if isinstance(error, ValueError):
         return _invalid(f"engine: {error}")
     return AnthropicError("api_error", f"engine: {type(error).__name__}: {error}")

@@ -363,18 +363,23 @@ def output_budget(prompt_tokens: int, max_tokens: int | None, capabilities: Capa
     if max_tokens is None:
         free = context - prompt_tokens
         if free < 1:
-            raise InvalidRequest(REFUSAL_CONTEXT_EXCEEDED,
-                                 f"prompt of {prompt_tokens} tokens leaves no room for output in the context of "
-                                 f"{context} tokens; shorten the prompt", tokens_needed=prompt_tokens + 1)
+            needed = prompt_tokens + 1
+            detail = (f"prompt of {prompt_tokens} tokens leaves no room for output in the context of "
+                      f"{context} tokens; shorten the prompt")
+            message = (f"prompt is too long: {prompt_tokens} tokens > {context - 1} maximum ({detail})"
+                       if context > 1 else detail)
+            raise InvalidRequest(REFUSAL_CONTEXT_EXCEEDED, message, tokens_needed=needed)
         return min(capabilities.default_max_tokens, capabilities.max_output_tokens, free)
     effective = min(max_tokens, capabilities.max_output_tokens)
     required = min(effective, MAX_OUTPUT)
     needed = prompt_tokens + required
     if needed > context:
-        raise InvalidRequest(REFUSAL_CONTEXT_EXCEEDED,
-                             f"prompt of {prompt_tokens} tokens + max_tokens {required} = {needed} tokens, above the "
-                             f"context of {context} tokens; shorten the prompt or lower max_tokens",
-                             tokens_needed=needed)
+        max_prompt = context - required
+        detail = (f"prompt of {prompt_tokens} tokens + max_tokens {required} = {needed} tokens, above the "
+                  f"context of {context} tokens; shorten the prompt or lower max_tokens")
+        message = (f"prompt is too long: {prompt_tokens} tokens > {max_prompt} maximum ({detail})"
+                   if max_prompt >= context // 2 else detail)
+        raise InvalidRequest(REFUSAL_CONTEXT_EXCEEDED, message, tokens_needed=needed)
     return min(effective, context - prompt_tokens)
 
 
