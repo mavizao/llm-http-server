@@ -271,17 +271,17 @@ def _post(server, path: str, body: dict) -> dict:
 
 
 def test_tools_through_the_core(integrated):
-    """A valid call, a malformed call and the token count with tools reach the registry with their diagnostics."""
+    """A call, a call of an unknown tool and the token count with tools reach the registry with their diagnostics."""
     server, engine, registry = integrated
     engine.fixed_answer = TOOL_CALL
     assert _post(server, "/v1/messages", TOOL_BODY)["stop_reason"] == "tool_use"
     engine.fixed_answer = TOOL_CALL.replace("=read", "=other")
-    assert _post(server, "/v1/messages", TOOL_BODY)["stop_reason"] == "end_turn"
+    assert _post(server, "/v1/messages", TOOL_BODY)["stop_reason"] == "tool_use"
     without_tools = {k: v for k, v in TOOL_BODY.items() if k != "tools"}
     assert (_post(server, "/v1/messages/count_tokens", TOOL_BODY)["input_tokens"]
             > _post(server, "/v1/messages/count_tokens", without_tools)["input_tokens"])
     rows = registry.requests(10)
-    assert [row["reason"] for row in rows] == ["end_turn", "tool_call"]
+    assert [row["reason"] for row in rows] == ["tool_call", "tool_call"]
     assert "unknown function" in rows[0]["tool_diagnostics"][0]
     assert "tool_diagnostics" not in rows[1]
 

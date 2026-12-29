@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.3.1 (2026-12-29)
+
+- Stream each server-sent event immediately and disable Nagle buffering on supported connections.
+- Context overflow messages use the `prompt is too long:` prefix when the prompt limit can be reported, so
+  clients can recognize the error and compact the conversation.
+
+- Mistral: one schema error no longer turns an entire batch of tool calls into assistant text. Complete calls survive;
+  malformed JSON stops recovery at the ambiguous tail. If the model emits only invalid calls, the client gets a retry
+  message instead of raw tool syntax. Rejections are recorded in `tool_diagnostics`.
+- Responses enforces `allowed_tools` on output as well as input, rejects invalid tool names before filtering and
+  does not attribute generated log probabilities to server-written retry messages.
+- Tool arguments reject duplicate JSON keys, unpaired surrogates, lossy decimal conversions and values outside
+  schema union constraints. Qwen accepts CRLF delimiters and rejects ambiguous adjacent parameters.
+- Unless restricted by the request, an unknown function reaches the client as a call so it can report the mistake
+  to the model. Qwen parameters stay text; Mistral retains the JSON types. `tool_diagnostics` records the reason.
+- In the `qwen` format, `</tool_call>` and `</parameter>` in the middle of a line, or in a call written inside the value of an
+  argument, no longer cut the call. Alone in a line they still close it.
+- When a value has a `<tool_call><function=...><parameter=...>` in the middle of a sentence that may be a mention or another
+  call, the call and the rest of the answer return as text.
+- A generation that stops at the output limit right after a `</tool_call>` returns that call as text, since the value of an
+  argument could go on after it.
+- `<tool_call>` mentioned in the text of an answer no longer prevents the call that follows, and a repeated `<tool_call>` is
+  dropped.
+- `True` and `False` are accepted in a boolean parameter, besides `true` and `false`. A parameter that accepts text keeps them
+  as text.
+- A parameter without its `</parameter>` no longer takes in the next one: the call returns as text.
+
 ## 1.3.0 (2026-12-24)
 
 An engine that declares none of the capabilities below behaves as in 1.2.0, except for the new header and for a PDF that mixes

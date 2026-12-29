@@ -223,8 +223,12 @@ class HTTPHandler(BaseHTTPRequestHandler):
         self.log_message('"%s" %s %s', re.sub(r"\?\S*", "", self.requestline), getattr(code, "value", code), size)
 
     def setup(self) -> None:
-        """Prepare the connection with its deadlines."""
+        """Prepare the connection with its deadlines and disable Nagle buffering for low-latency SSE."""
         super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         self.connection.settimeout(WRITE_TIMEOUT_S)
         self._reading = _TimedReader(self.connection)
         self._gave_up = False
@@ -530,8 +534,10 @@ class HTTPHandler(BaseHTTPRequestHandler):
                 except Exception as error:  # of the route, even when it looks like a disconnection
                     traceback.print_exc(file=sys.stderr)
                     self.wfile.write(_utf8(sse_error_block(path, f"internal error in the stream: {error}")))
+                    self.wfile.flush()
                     break
                 self.wfile.write(_utf8(block))
+                self.wfile.flush()
         except WRITE_ERRORS:
             pass
         finally:

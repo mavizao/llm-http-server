@@ -118,7 +118,7 @@ def test_complete_call() -> None:
 
 
 @pytest.mark.parametrize("excerpt, reason", [
-    (TOOL_CALL.replace("=read", "=erase"), "unknown function"),
+    (TOOL_CALL.replace("=read", "=re ad"), "invalid function name"),
     (TOOL_CALL.replace("=lines", "=pages"), "outside the schema"),
     (TOOL_CALL.replace("\n3\n", "\nthree\n"), "value is not integer"),
     (TOOL_CALL.replace("</parameter>\n</function>", "</function>"), "without </parameter>"),
@@ -139,7 +139,7 @@ def test_diagnostic_never_carries_the_generated_value() -> None:
         parse_call(TOOL_CALL.replace("\n3\n", "\nSECRET 123\n"), SCHEMAS)
     assert str(error.value) == "parameter 'lines' of function 'read': value is not integer"
     with pytest.raises(ParseError) as error:
-        parse_call(TOOL_CALL.replace("=read", "=" + "f" * 500), SCHEMAS)
+        parse_call(TOOL_CALL.replace("=lines", "=" + "f" * 500), SCHEMAS)
     assert "f" * MAX_NAME_LENGTH + "…" in str(error.value)
     assert "f" * (MAX_NAME_LENGTH + 1) not in str(error.value)
 
@@ -177,12 +177,12 @@ def test_text_without_calls_is_unchanged() -> None:
 
 def test_fallback_to_text_records_the_reason() -> None:
     """An invalid and an unfinished call return as text; the valid one between them is still interpreted."""
-    invalid_one = TOOL_CALL.replace("=read", "=erase")
+    invalid_one = TOOL_CALL.replace("=lines", "=pages")
     parser = CallParser(SCHEMAS)
     events = feed(parser, "A " + invalid_one + TOOL_CALL + " " + TOOL_CALL[:30])
     assert [e["type"] for e in events] == ["text", "tool_call", "text"]
     assert (events[0]["delta"], events[2]["delta"]) == ("A " + invalid_one, " " + TOOL_CALL[:30])
-    assert parser.diagnostics == ["unknown function: 'erase'",
+    assert parser.diagnostics == ["parameter 'pages' of function 'read' outside the schema",
                                   "call without </tool_call> at the end of generation"]
 
 
@@ -201,7 +201,7 @@ def test_forced_prefix() -> None:
 def test_single_call_drops_the_others() -> None:
     """A malformed call does not use up the only one allowed."""
     parser = CallParser(SCHEMAS, single_call=True)
-    events = feed(parser, TOOL_CALL.replace("=read", "=erase") + "\n" + TOOL_CALL + "\n"
+    events = feed(parser, TOOL_CALL.replace("=lines", "=pages") + "\n" + TOOL_CALL + "\n"
                   + TOOL_CALL.replace("/a b", "/SECRET") + "\n" + TOOL_CALL)
     assert [e["type"] for e in events] == ["text", "tool_call"]
     assert events[1]["arguments"]["path"] == "/a b"
@@ -227,7 +227,7 @@ def test_mistral_calls(excerpt, expected) -> None:
     ("[TOOL_CALLS]", r"empty \[TOOL_CALLS\] block"),
     (MISTRAL_CALL + "[TOOL_CALLS]", r"empty \[TOOL_CALLS\] block"),
     ("[TOOL_CALLS]read{}", r"without an \[ARGS\] marker"),
-    ("[TOOL_CALLS]erase[ARGS]{}", "unknown function"),
+    ("[TOOL_CALLS]er ase[ARGS]{}", "invalid function name"),
     ('[TOOL_CALLS]read[ARGS]{"lines": "3"}', "value is not integer"),
     ('[TOOL_CALLS]read[ARGS]{"pages": 3}', "outside the schema"),
     ('[TOOL_CALLS]read[ARGS]{"lines": NaN}', "non-finite"),

@@ -7,7 +7,10 @@ Responsibilities:
 - Validate the structured history: `tool_calls` only in assistant messages, and each `tool` message bound by `tool_call_id`
   to a call of the last calling assistant message that has no result yet.
 - Interpret the generated text as a stream (`CallParser`): text before a call leaves normally, the call is held
-  until it is complete and then becomes a structured event. A malformed call returns as text, with the reason recorded.
+  until it is complete and then becomes a structured event. Invalid Mistral calls are isolated at JSON boundaries;
+  malformed Qwen calls return as text. Both record the reason.
+  A well-formed call of a tool that is not in the request leaves as a call, with the reason recorded: the client answers it
+  with an error the model can read, while text would end the turn in silence.
   With `single_call` only the first call leaves; the others are dropped, with the reason recorded.
 - Wrap the events of any engine (`parse_events`): split the thinking first, interpret the answer, and adjust the
   `end` event (reason `tool_call` and `tool_diagnostics`).
@@ -28,10 +31,16 @@ Two call formats are understood. `qwen`::
 
 and `mistral`: `[TOOL_CALLS]NAME[ARGS]{...}`, repeated once per call, or the older `[TOOL_CALLS][{"name", "arguments"}]`.
 
+The `qwen` format does not escape values, so a value may contain the tags. In a call written over several lines, as the
+template does, a closing tag alone in its line always counts, and one in the middle of a line belongs to the value. A call
+written inside a value is nested: its tags do not count. In a call written in one line the first `</tool_call>` ends the call,
+and a `</parameter>` with a quote after it belongs to the value. What is left in doubt returns as text: a call that runs with
+half of its arguments does more harm than one that does not run.
+
 Values of the `qwen` format: the template writes a string argument as is and the others as JSON. On the way back, type
-`string` (or a schema without a type) stays text, and the other types are read as JSON and checked. Without `type`, the
-types come from the `enum` or `const` values, or from the union of `anyOf`/`oneOf`; with `enum` or `const` the converted
-value must belong to them. A non-finite number, at any depth, is not valid JSON.
+`string` (or a schema without a type) stays text, and the other types are read as JSON and checked; a boolean may also be
+`True` or `False`. Without `type`, the types come from the `enum` or `const` values, or from the union of `anyOf`/`oneOf`;
+with `enum` or `const` the converted value must belong to them. A non-finite number, at any depth, is not valid JSON.
 
 Thinking: when the prompt ends with an open thinking block, the wrapper splits it first (`reasoning`), so a call mentioned
 while thinking is not taken for a real one.
@@ -48,6 +57,7 @@ import math
 import re
 import uuid
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Iterator
 from urllib.parse import unquote
 
@@ -67,16 +77,35 @@ CALL_FORMATS = ("qwen", "mistral")
 CHOICE_TYPES = ("auto", "required", "specific")
 JSON_TYPES = ("integer", "number", "boolean", "object", "array", "null")
 MAX_NAME_LENGTH = 64
+PYTHON_BOOLEANS = {"True": True, "False": False}
+"""Booleans as Python writes them, which the models copy from it."""
 
 _RE_NAME = re.compile(r"[^\s<>]+")
 _RE_FUNCTION = re.compile(r"<function=([^>\n]+)>(.*)</function>", re.DOTALL)
+_RE_CALL_TAG = re.compile(r"</?tool_call>")
+_RE_VALUE_TAG = re.compile(r"</?tool_call>|</parameter>|<parameter=([^>\n]+)>")
+_RE_CALL_HEADER = re.compile(r"<tool_call>\s*<function=[^>\n]+>")
+_RE_CALL_WITHOUT_ARGUMENTS = re.compile(r"<tool_call>\s*<function=[^>\n]+>\s*</function>\s*")
+_RE_ARGUMENTS_END = re.compile(r"</parameter>\s*</function>\s*")
+_RE_CALL_END_AHEAD = re.compile(r"[ \t]*</function>[ \t]*</tool_call>(?!['\"`\\])")
+_RE_FUNCTION_IN_NEXT_LINE = re.compile(r"\s*\n\s*<function=")
+_RE_FUNCTION_IN_SAME_LINE = re.compile(r"[ \t]*<function=[^>\n]+>")
+_RE_PARAMETER_IN_SAME_LINE = re.compile(r"[ \t]*<parameter=[^>\n]+>")
+_RE_QUOTE_BEFORE = re.compile(r"\\*(?:'+|\"+|`+)\Z")
+_RE_ESCAPED_LETTERS = re.compile(r"\A(?:\\+[a-z])+")
+_RE_CLOSINGS = re.compile(r"[ \t]*(?:(?:<parameter=[^>\n]+>[^\n]*)?</parameter>[ \t]*)?(?:</function>[ \t]*)?")
+_RE_MARKUP_AHEAD = re.compile(r"\s*(?:<parameter=|\Z)")
+_RE_BLANKS = re.compile(r"[ \t]*")
+_RE_LINE_END = re.compile(r"[ \t]*(?:\n|\Z)")
+_QUOTES = "'\"`\\"
+"""Characters that, right after a closing tag, show that the tag is quoted inside a value."""
 
 
 class ParseError(ValueError):
     """A generated call that cannot become a structured one.
 
-    @llmdoc The interpreter catches it, returns the excerpt as text and keeps the message in `diagnostics`. The message
-            never carries the generated value.
+    @llmdoc The interpreter records the reason in `diagnostics`, without argument values. Recovery depends on the
+            format and on whether the next call boundary is known.
     """
 
 
@@ -95,6 +124,7 @@ class PreparedTools:
     prefix: str
     single_call: bool
     required_name: str | None = None
+    somente_declaradas: bool = False
 
 
 def _short_name(name: str) -> str:
@@ -106,6 +136,18 @@ def _short_name(name: str) -> str:
     if len(name) > MAX_NAME_LENGTH:
         name = name[:MAX_NAME_LENGTH] + "…"
     return repr(name)
+
+
+def _check_name(name: Any) -> str:
+    """Check that a generated function name can go to the client.
+
+    @param name Name as the model wrote it.
+    @return The same name. It may not be in the tools of the request: that is for the client to refuse.
+    @throws ParseError Not a string, empty, or with whitespace, `<` or `>`.
+    """
+    if not isinstance(name, str) or not _RE_NAME.fullmatch(name):
+        raise ParseError(f"invalid function name: {_short_name(str(name))}")
+    return name
 
 
 def serialize_arguments(arguments: dict) -> str:
@@ -218,7 +260,8 @@ def prepare_tools(request: dict, format_: str = "qwen") -> PreparedTools:
     schemas = validate_tools(tools)
     prefix = _forced_prefix(choice, schemas, format_)
     return PreparedTools(tools, schemas, prefix, single_call,
-                         choice["name"] if choice["type"] == "specific" else None)
+                         choice["name"] if choice["type"] == "specific" else None,
+                         request.get("restrict_tools", False))
 
 
 def validate_history(messages: list[dict]) -> None:
@@ -305,7 +348,7 @@ def _allowed_values(schema: Any) -> list | None:
     return None
 
 
-def _schema_types(schema: Any) -> list[str]:
+def _schema_types(schema: Any, nivel: int = 0) -> list[str]:
     """Return the JSON Schema types a parameter schema accepts.
 
     @param schema Parameter schema, or None.
@@ -316,6 +359,8 @@ def _schema_types(schema: Any) -> list[str]:
     """
     if not isinstance(schema, dict):
         return []
+    if nivel > MAX_NESTING:
+        raise ParseError("schema union nested too deeply")
     kind = schema.get("type")
     if isinstance(kind, str):
         return [kind]
@@ -335,11 +380,49 @@ def _schema_types(schema: Any) -> list[str]:
         if not isinstance(sub_schemas, list):
             raise ParseError(f"schema `{key}` is not a list")
         for sub_schema in sub_schemas:
-            types.extend(item for item in _schema_types(sub_schema) if item not in types)
+            alternativas = _schema_types(sub_schema, nivel + 1)
+            if isinstance(sub_schema, dict) and "type" not in sub_schema and _allowed_values(sub_schema) is None:
+                # Structural hints coexist with hints from nested unions. They guide Qwen decoding only.
+                if any(k in sub_schema for k in ("required", "properties", "additionalProperties")):
+                    alternativas.append("object")
+                if "items" in sub_schema:
+                    alternativas.append("array")
+                if not alternativas and "anyOf" not in sub_schema and "oneOf" not in sub_schema:
+                    alternativas.append("string")
+            elif sub_schema is True:
+                alternativas.append("string")
+            types.extend(item for item in alternativas if item not in types)
     return types
 
 
-def _read_json(text: str, read: Callable[[str], Any] = json.loads) -> Any:
+class _Duplicado(dict):
+    """Keep the JSON boundary even if the object contains duplicate keys."""
+
+
+def _objeto(pares: list[tuple[str, Any]]) -> dict:
+    objeto = dict(pares)
+    return objeto if len(objeto) == len(pares) else _Duplicado()
+
+
+_NUMERO_IMPRECISO = object()
+
+
+def _numero(texto: str) -> float | object:
+    """Flag lossy decimal round trips without losing the surrounding JSON boundary."""
+    valor = float(texto)
+    try:
+        if math.isfinite(valor) and Decimal(texto) != Decimal(str(valor)):
+            return _NUMERO_IMPRECISO
+    except InvalidOperation:
+        return _NUMERO_IMPRECISO
+    return valor
+
+
+_DECODER = json.JSONDecoder(object_pairs_hook=_objeto, parse_float=_numero)
+_SUBSTITUTO = re.compile(r"[\ud800-\udfff]")
+
+
+def _read_json(text: str, read: Callable[[str], Any] = _DECODER.decode) -> Any:
     """Read JSON written by the model.
 
     @param text JSON text.
@@ -365,6 +448,14 @@ def _defect(value: Any, levels_above: int = 0) -> str | None:
     open_levels = [iter((value,))]
     while open_levels:
         for item in open_levels[-1]:
+            if item is _NUMERO_IMPRECISO:
+                return "a number that would lose precision"
+            if isinstance(item, _Duplicado):
+                return "duplicate JSON keys"
+            if isinstance(item, str) and _SUBSTITUTO.search(item):
+                return "an unpaired Unicode surrogate"
+            if isinstance(item, dict) and any(isinstance(k, str) and _SUBSTITUTO.search(k) for k in item):
+                return "an unpaired Unicode surrogate in a key"
             if isinstance(item, float) and not math.isfinite(item):
                 return "a non-finite number"
             if isinstance(item, (dict, list)):
@@ -421,9 +512,52 @@ def _as_integer(value: Any, types: list[str]) -> Any:
     @return Integer, or the same value when `number` is accepted too or a float no longer holds every integer.
     @llmdoc Clients that read the arguments in a strict language refuse `1.0` in an integer field.
     """
-    if isinstance(value, float) and "integer" in types and "number" not in types and abs(value) < 2 ** 53:
+    if (isinstance(value, float) and value.is_integer() and "integer" in types
+            and "number" not in types and abs(value) < 2 ** 53):
         return int(value)
     return value
+
+
+def _aceita_valor(valor: Any, schema: Any, nivel: int = 0) -> bool:
+    """Check type and value together in each branch of the supported schema subset."""
+    if nivel > MAX_NESTING:
+        raise ParseError("schema union nested too deeply")
+    if not isinstance(schema, dict):
+        return schema is not False
+    # Validate the declared type at this level. A union is checked branch by branch below;
+    # the type hints used to decode Qwen text need not cover every value of an untyped branch.
+    tipos = _schema_types(schema) if "type" in schema else []
+    if tipos and not any(isinstance(valor, str) if t == "string" else _has_type(valor, t) for t in tipos):
+        return False
+    if isinstance(valor, dict):
+        obrigatorios = schema.get("required", [])
+        if not isinstance(obrigatorios, list) or not all(isinstance(k, str) for k in obrigatorios):
+            raise ParseError("invalid required fields in schema")
+        if any(k not in valor for k in obrigatorios):
+            return False
+        propriedades = schema.get("properties", {})
+        if not isinstance(propriedades, dict):
+            raise ParseError("invalid properties in schema")
+        for nome, item in valor.items():
+            campo = propriedades.get(nome, schema.get("additionalProperties", True))
+            if not _aceita_valor(item, campo, nivel + 1):
+                return False
+    if isinstance(valor, list) and isinstance(schema.get("items"), (dict, bool)):
+        if not all(_aceita_valor(item, schema["items"], nivel + 1) for item in valor):
+            return False
+    permitidos = _allowed_values(schema)
+    if permitidos is not None and not any(_json_equal(valor, item) for item in permitidos):
+        return False
+    for chave in ("anyOf", "oneOf"):
+        if chave not in schema:
+            continue
+        ramos = schema[chave]
+        if not isinstance(ramos, list):
+            raise ParseError(f"schema `{chave}` is not a list")
+        acertos = sum(_aceita_valor(valor, ramo, nivel + 1) for ramo in ramos)
+        if not acertos or (chave == "oneOf" and acertos != 1):
+            return False
+    return True
 
 
 def convert_value(text: str, schema: Any) -> Any:
@@ -435,7 +569,8 @@ def convert_value(text: str, schema: Any) -> Any:
     @throws ParseError Not finite JSON of the requested type, too many levels, outside `enum`/`const`, or unknown
             type.
     @llmdoc In a union, JSON types are tried first and text is the fallback when `string` is accepted; with
-            `enum`/`const`, the first candidate that belongs to them wins.
+            `enum`/`const`, the first candidate that belongs to them wins. `True` and `False` are read as booleans when the
+            schema accepts a boolean and no text.
     """
     types = _schema_types(schema)
     non_text = [kind for kind in types if kind != "string"]
@@ -449,7 +584,8 @@ def convert_value(text: str, schema: Any) -> Any:
             value = _read_json(text)
         except ValueError:
             # JSONDecodeError, and the plain ValueError of the CPython limit on integer digits.
-            pass
+            if "boolean" in types and "string" not in types and text.strip() in PYTHON_BOOLEANS:
+                candidates.append(PYTHON_BOOLEANS[text.strip()])
         else:
             defect = _defect(value, levels_above=1)
             if defect is not None:
@@ -460,9 +596,8 @@ def convert_value(text: str, schema: Any) -> Any:
         candidates.append(text)
     if not candidates:
         raise ParseError(reason)
-    allowed = _allowed_values(schema)
     for candidate in candidates:
-        if allowed is None or any(_json_equal(candidate, item) for item in allowed):
+        if _aceita_valor(candidate, schema):
             return candidate
     raise ParseError("value outside the schema enum/const")
 
@@ -482,7 +617,7 @@ def _referenced(reference: Any, root: Any) -> dict | None:
     return target if isinstance(target, dict) else None
 
 
-def resolve_union(schema: Any, root: Any, _seen: set | None = None) -> Any:
+def resolve_union(schema: Any, root: Any, _seen: set | None = None, nivel: int = 0) -> Any:
     """Replace the `$ref` branches of the `anyOf`/`oneOf` of a parameter schema by their targets.
 
     @param schema Parameter schema, or None.
@@ -491,6 +626,8 @@ def resolve_union(schema: Any, root: Any, _seen: set | None = None) -> Any:
     @llmdoc An optional field of Pydantic is a union of `$ref` and `null`; without the target, only `null` would be accepted.
             Each reference is followed once, so a recursive schema ends. A `$ref` outside a union is left alone.
     """
+    if nivel > MAX_NESTING:
+        raise ParseError("schema union nested too deeply")
     seen = set() if _seen is None else _seen
     if not isinstance(schema, dict):
         return schema
@@ -505,7 +642,7 @@ def resolve_union(schema: Any, root: Any, _seen: set | None = None) -> Any:
                     break
                 seen.add(branch["$ref"])
                 branch = {**target, **{name: value for name, value in branch.items() if name != "$ref"}}
-            branches.append(resolve_union(branch, root, seen))
+            branches.append(resolve_union(branch, root, seen, nivel + 1))
         schema = {**schema, key: branches}
     return schema
 
@@ -534,25 +671,113 @@ def _parameter_schema(parameter: str, schema: Any, where: str) -> Any:
     raise ParseError(f"{where} outside the schema")
 
 
+def _after_closings(text: str, position: int) -> bool:
+    """Say whether a tag starts its line, not counting closing tags of the same call before it.
+
+    @param text Call or part of it.
+    @param position Start of the tag.
+    @return True when the line has nothing else before the tag.
+    """
+    return _RE_CLOSINGS.fullmatch(text, text.rfind("\n", 0, position) + 1, position) is not None
+
+
+def _starts_line(text: str, position: int) -> bool:
+    """Say whether only blanks come before `position` in its line."""
+    return not text[text.rfind("\n", 0, position) + 1:position].strip()
+
+
+def _nested_call(text: str, end: int) -> tuple[bool | None, int]:
+    """Look at a `<tool_call>` written inside a value.
+
+    @param text Call or part of it.
+    @param end Index right after the tag.
+    @return Whether it opens a nested call that a later line closes, None when in doubt, and where to go on reading.
+    @llmdoc A nested call that ends in the same line is skipped whole. A tag without `<function=` is only a mention, and so is
+            one in the middle of a line of other text, unless the function ends the line or a parameter opens after it. With
+            text after that parameter, it is a mention when the quotes right before the tags close right after them, with the
+            same escape and at most a `\\n` in between, and in doubt otherwise.
+    """
+    function = _RE_FUNCTION_IN_NEXT_LINE.match(text, end)
+    if function is not None:
+        return True, function.end()
+    function = _RE_FUNCTION_IN_SAME_LINE.match(text, end)
+    if function is None:
+        return False, end
+    line_end = text.find("\n", function.end())
+    rest = text[function.end():line_end if line_end >= 0 else len(text)]
+    if CALL_CLOSING in rest:
+        return False, function.end() + rest.index(CALL_CLOSING) + len(CALL_CLOSING)
+    start = end - len(CALL_OPENING)
+    if not rest.strip() or _starts_line(text, start):
+        return True, function.end()
+    parameter = _RE_PARAMETER_IN_SAME_LINE.match(rest)
+    if parameter is None:
+        return False, function.end()
+    value = rest[parameter.end():].strip()
+    if not value:
+        return True, function.end()
+    quote = _RE_QUOTE_BEFORE.search(text, text.rfind("\n", 0, start) + 1, start)
+    closed = quote is not None and _RE_ESCAPED_LETTERS.sub("", value).startswith(quote.group())
+    return False if closed else None, function.end()
+
+
+def _value_end(body: str, start: int, known: dict) -> int:
+    """Find the `</parameter>` that closes a value.
+
+    @param body Text between `<function=NAME>` and `</function>`.
+    @param start Start of the value.
+    @param known `properties` of the schema of the function, empty when it declares none.
+    @return Start of the tag, or -1 when the value is not closed before another parameter or the end of another call, or when
+            it may or may not have a nested call.
+    @llmdoc The tag closes the value when alone in its line or when only markup follows, and never inside a nested call. In
+            the line where the value begins, one that text follows and no quote does leaves the value in doubt. A
+            `<parameter=` is taken for the next one, and not for text of the value, when alone in its line, or when it
+            names a known parameter or starts a line or the first value line without a known schema.
+    """
+    depth = 0
+    position = start
+    while (tag := _RE_VALUE_TAG.search(body, position)) is not None:
+        position = tag.end()
+        if tag.group() == CALL_OPENING:
+            opens, position = _nested_call(body, tag.end())
+            if opens is None:
+                return -1
+            depth += opens
+        elif tag.group() == CALL_CLOSING:
+            depth -= depth > 0 and _after_closings(body, tag.start())
+        elif depth == 0:
+            starts_line = _starts_line(body, tag.start())
+            alone = starts_line and _RE_LINE_END.match(body, tag.end()) is not None
+            first_line = "\n" not in body[start:tag.start()]
+            if tag.group() == PARAMETER_CLOSING:
+                if alone or _RE_MARKUP_AHEAD.match(body, tag.end()):
+                    return tag.start()
+                if _RE_CALL_END_AHEAD.match(body, tag.end()) or first_line and body[tag.end()] not in _QUOTES:
+                    return -1
+            elif alone or tag.group(1).strip() in known or (starts_line or first_line) and not known:
+                return -1
+    return -1
+
+
 def parse_call(excerpt: str, schemas: dict) -> tuple[str, dict]:
     """Interpret a complete `<tool_call>...</tool_call>` excerpt.
 
     @param excerpt Text from `<tool_call>` to `</tool_call>`.
     @param schemas Name to `parameters` schema.
     @return Function name and converted arguments.
-    @throws ParseError Broken markup, unknown function, or a parameter that is unnamed, unclosed, repeated, outside
+    @throws ParseError Broken markup, invalid function name, or a parameter that is unnamed, unclosed, repeated, outside
             the schema or not convertible.
     @llmdoc Only the line break on each side of a value is removed. A missing required parameter is not checked: the client
-            validates the tool input.
+            validates the tool input. The values of a function outside `schemas` stay text.
     """
     inner = excerpt[len(CALL_OPENING):len(excerpt) - len(CALL_CLOSING)].strip()
     match = _RE_FUNCTION.fullmatch(inner)
     if match is None:
         raise ParseError("<function=...>...</function> block missing or surrounded by text")
-    name = match.group(1).strip()
-    if name not in schemas:
-        raise ParseError(f"unknown function: {_short_name(name)}")
+    name = _check_name(match.group(1).strip())
     body = match.group(2)
+    properties = (schemas.get(name) or {}).get("properties")
+    known = properties if isinstance(properties, dict) else {}
     arguments: dict = {}
     position = 0
     while True:
@@ -568,18 +793,16 @@ def parse_call(excerpt: str, schemas: dict) -> tuple[str, dict]:
         parameter = body[position + len(PARAMETER_OPENING):name_end].strip()
         if not parameter or "\n" in parameter:
             raise ParseError(f"parameter without a valid name in function {_short_name(name)}")
-        value_end = body.find(PARAMETER_CLOSING, name_end + 1)
         where = f"parameter {_short_name(parameter)} of function {_short_name(name)}"
+        value_end = _value_end(body, name_end + 1, known)
         if value_end < 0:
             raise ParseError(f"{where} without </parameter>")
         if parameter in arguments:
             raise ParseError(f"{where} repeated")
-        parameter_schema = _parameter_schema(parameter, schemas[name], where)
+        parameter_schema = _parameter_schema(parameter, schemas.get(name), where)
         value = body[name_end + 1:value_end]
-        if value.startswith("\n"):
-            value = value[1:]
-        if value.endswith("\n"):
-            value = value[:-1]
+        value = value.removeprefix("\r\n") if value.startswith("\r\n") else value.removeprefix("\n")
+        value = value.removesuffix("\r\n") if value.endswith("\r\n") else value.removesuffix("\n")
         try:
             arguments[parameter] = convert_value(value, parameter_schema)
         except ParseError as error:
@@ -608,10 +831,10 @@ def _validate_json_arguments(name: str, arguments: dict, schema: Any) -> dict:
         unknown = [kind for kind in types if kind != "string" and kind not in JSON_TYPES]
         if unknown:
             raise ParseError(f"{where}: unknown schema type: {', '.join(unknown)}")
-        if types and not any(isinstance(value, str) if kind == "string" else _has_type(value, kind) for kind in types):
+        if (types and "type" in parameter_schema
+                and not any(isinstance(value, str) if kind == "string" else _has_type(value, kind) for kind in types)):
             raise ParseError(f"{where}: value is not {' or '.join(types)}")
-        allowed = _allowed_values(parameter_schema)
-        if allowed is not None and not any(_json_equal(value, item) for item in allowed):
+        if not _aceita_valor(value, parameter_schema):
             raise ParseError(f"{where}: value outside the schema enum/const")
         converted[parameter] = _as_integer(value, types)
     return converted
@@ -624,12 +847,11 @@ def validate_ready_call(name: Any, arguments: Any, schemas: dict) -> dict:
     @param arguments Decoded arguments.
     @param schemas Name to `parameters` schema.
     @return Arguments, with the conversions below.
-    @throws ParseError Unknown function, or arguments that are not a valid object of the schema.
+    @throws ParseError Invalid function name, or arguments that are not a valid object of the schema.
     @llmdoc Some formats write every value as text, so a string where the schema does not accept one is converted as in the
             `qwen` format. Everything else is as strict as the `mistral` format.
     """
-    if not isinstance(name, str) or name not in schemas:
-        raise ParseError(f"unknown function: {_short_name(str(name))}")
+    _check_name(name)
     if not isinstance(arguments, dict):
         raise ParseError(f"non-object arguments in function {_short_name(name)}")
     converted = dict(arguments)
@@ -637,19 +859,23 @@ def validate_ready_call(name: Any, arguments: Any, schemas: dict) -> dict:
         if not isinstance(value, str):
             continue
         where = f"parameter {_short_name(str(parameter))} of function {_short_name(name)}"
-        schema = _parameter_schema(parameter, schemas[name], where)
-        types = _schema_types(schema)
-        if types and "string" not in types:
+        schema = _parameter_schema(parameter, schemas.get(name), where)
+        # A decoded string has a known type. Only try the text protocol when the schema rejects it.
+        if not _aceita_valor(value, schema):
             try:
                 converted[parameter] = convert_value(value, schema)
             except ParseError as error:
                 raise ParseError(f"{where}: {error}") from error
-    return _validate_json_arguments(name, converted, schemas[name])
+    return _validate_json_arguments(name, converted, schemas.get(name))
 
 
 def _json_reason(error: ValueError) -> str:
     """Describe why a JSON text was refused, including the limit of Python on the digits of an integer."""
     return error.msg if isinstance(error, json.JSONDecodeError) else "integer with too many digits"
+
+
+_NOME_MISTRAL = re.compile(r"[\w.:-]+")
+_ID_MISTRAL = re.compile(r"[\w.:+/=-]+")
 
 
 def parse_mistral_calls(excerpt: str, schemas: dict) -> list[tuple[str, dict, str | None]]:
@@ -658,14 +884,23 @@ def parse_mistral_calls(excerpt: str, schemas: dict) -> list[tuple[str, dict, st
     @param excerpt Text starting with `[TOOL_CALLS]`.
     @param schemas Name to `parameters` schema.
     @return `(name, arguments, optional id)` of each call.
-    @throws ParseError Invalid syntax, unknown function, or arguments that are not a valid object of the schema.
+    @throws ParseError Invalid syntax or function name, or arguments that are not a valid object of the schema.
     @llmdoc Accepts the native form, `[TOOL_CALLS]name([CALL_ID]id)?[ARGS]{...}` once per call, and the older JSON list.
+    """
+    return list(_chamadas_mistral(excerpt, schemas))
+
+
+def _chamadas_mistral(excerpt: str, schemas: dict, diagnostics: list[str] | None = None,
+                      truncado: bool = False) -> Iterator[tuple[str, dict, str | None]]:
+    """Yield only complete calls. Without a diagnostics sink the public parser stays strict.
+
+    A decoded list item or a fully delimited JSON value can be rejected independently. A syntax error in the
+    outer JSON stops parsing: searching for another marker could promote an argument string to a real call.
     """
     body = excerpt[len(MISTRAL_CALL_OPENING):].strip()
     if not body:
         raise ParseError("empty [TOOL_CALLS] block")
-    results: list[tuple[str, dict, str | None]] = []
-    if body.startswith("["):
+    if body.startswith("[") and not body.startswith((MISTRAL_ARGS_MARK, MISTRAL_CALL_ID_MARK)):
         try:
             list_ = _read_json(body)
         except ValueError as error:
@@ -673,65 +908,87 @@ def parse_mistral_calls(excerpt: str, schemas: dict) -> list[tuple[str, dict, st
         if not isinstance(list_, list) or not list_:
             raise ParseError("empty or invalid JSON list in [TOOL_CALLS]")
         for item in list_:
-            if not isinstance(item, dict):
-                raise ParseError("non-object item in the [TOOL_CALLS] list")
-            name = str(item.get("name", "")).strip()
-            if name not in schemas:
-                raise ParseError(f"unknown function: {_short_name(name)}")
-            arguments = item.get("arguments", {})
-            if isinstance(arguments, str):
-                try:
-                    arguments = _read_json(arguments)
-                except ValueError as error:
-                    raise ParseError(f"invalid JSON arguments in function {_short_name(name)}: "
-                                     f"{_json_reason(error)}") from error
-            if not isinstance(arguments, dict):
-                raise ParseError(f"non-object arguments in function {_short_name(name)}")
-            call_id = str(item["id"]).strip() if item.get("id") else None
-            results.append((name, _validate_json_arguments(name, arguments, schemas[name]), call_id))
-        return results
+            try:
+                if not isinstance(item, dict):
+                    raise ParseError("non-object item in the [TOOL_CALLS] list")
+                if isinstance(item, _Duplicado):
+                    raise ParseError("duplicate JSON keys in a tool call")
+                name = item.get("name")
+                if not isinstance(name, str) or (name.strip() not in schemas and not _NOME_MISTRAL.fullmatch(name.strip())):
+                    raise ParseError("invalid function name in the [TOOL_CALLS] list")
+                name = name.strip()
+                if "arguments" not in item:
+                    raise ParseError("missing arguments in the [TOOL_CALLS] list")
+                arguments = item["arguments"]
+                if isinstance(arguments, str):
+                    try:
+                        arguments = _read_json(arguments)
+                    except ValueError as error:
+                        raise ParseError(f"invalid JSON arguments in function {_short_name(name)}: "
+                                         f"{_json_reason(error)}") from error
+                if not isinstance(arguments, dict):
+                    raise ParseError(f"non-object arguments in function {_short_name(name)}")
+                call_id = item.get("id") or None
+                if call_id is not None and (not isinstance(call_id, str) or not _ID_MISTRAL.fullmatch(call_id)):
+                    raise ParseError("invalid tool call id")
+                yield name, _validate_json_arguments(name, arguments, schemas.get(name)), call_id
+            except ParseError as error:
+                if diagnostics is None:
+                    raise
+                diagnostics.append(str(error))
+        return
 
-    decoder = json.JSONDecoder()
     rest = excerpt.strip()
     while rest:
-        # One call at a time, up to the end of its JSON: the marker may also appear inside a string of the arguments.
-        if not rest.startswith(MISTRAL_CALL_OPENING):
-            raise ParseError(f"leftover text after the [ARGS] JSON in function {_short_name(results[-1][0])}")
         block = rest[len(MISTRAL_CALL_OPENING):].lstrip()
         if not block:
             raise ParseError("empty [TOOL_CALLS] block")
         header, brand, rest = block.partition(MISTRAL_ARGS_MARK)
         if not brand or MISTRAL_CALL_OPENING in header:
             raise ParseError("[TOOL_CALLS] block without an [ARGS] marker")
-        name, _, raw_id = header.partition(MISTRAL_CALL_ID_MARK)
-        name = name.strip()
-        if name not in schemas:
-            raise ParseError(f"unknown function: {_short_name(name)}")
+        name, marca_id, raw_id = header.partition(MISTRAL_CALL_ID_MARK)
+        name, raw_id = name.strip(), raw_id.strip()
+        if marca_id and not _ID_MISTRAL.fullmatch(raw_id):
+            raise ParseError("invalid tool call id")
+        if name and name not in schemas and not _NOME_MISTRAL.fullmatch(name):
+            raise ParseError("invalid function name in [TOOL_CALLS]")
         rest = rest.lstrip()
         try:
-            arguments, end = _read_json(rest, decoder.raw_decode)
+            arguments, end = _read_json(rest, _DECODER.raw_decode)
         except ValueError as error:
             raise ParseError(f"invalid JSON after [ARGS] in function {_short_name(name)}: "
                              f"{_json_reason(error)}") from error
-        if not isinstance(arguments, dict):
-            raise ParseError(f"non-object arguments after [ARGS] in function {_short_name(name)}")
-        rest = rest[end:].strip()
-        results.append((name, _validate_json_arguments(name, arguments, schemas[name]), raw_id.strip() or None))
-    return results
+        rest = rest[end:].lstrip()
+        if rest and not rest.startswith(MISTRAL_CALL_OPENING):
+            if not (truncado and MISTRAL_CALL_OPENING.startswith(rest)):
+                raise ParseError(f"leftover text after the [ARGS] JSON in function {_short_name(name)}")
+            if diagnostics is not None:
+                diagnostics.append("incomplete [TOOL_CALLS] marker at output limit")
+            rest = ""
+        try:
+            _check_name(name)
+            if not isinstance(arguments, dict):
+                raise ParseError(f"non-object arguments after [ARGS] in function {_short_name(name)}")
+            yield name, _validate_json_arguments(name, arguments, schemas.get(name)), raw_id.strip() or None
+        except ParseError as error:
+            if diagnostics is None:
+                raise
+            diagnostics.append(str(error))
 
 
 class CallParser:
     """Incremental interpretation of the answer (thinking already removed) into text and tool calls.
 
     @llmdoc Two modes: `text` passes text on until a call opens, holding a partial tag and trailing whitespace, and
-            `tool_call` holds the call. In the `qwen` format a call ends at `</tool_call>`; in the `mistral` format the
-            calls run to the end of the turn. Whitespace between text and a call, and between calls, is dropped, as the
-            template does. Exception: text after a call, when some text already left before it, keeps the whitespace the
-            model wrote, so whoever joins the pieces does not glue the two excerpts.
+            `tool_call` holds the call. In the `qwen` format a call ends at the `</tool_call>` `_call_end` accepts; in the
+            `mistral` format the calls run to the end of the turn. A `<tool_call>` without `<function=` after it is text.
+            Whitespace between text and a call, and between calls, is dropped, as the template does. Exception: text after a
+            call, when some text already left before it, keeps the whitespace the model wrote, so whoever joins the pieces
+            does not glue the two excerpts.
     """
 
     def __init__(self, schemas: dict, prefix: str = "", single_call: bool = False, format_: str = "qwen",
-                 required_name: str | None = None) -> None:
+                 required_name: str | None = None, somente_declaradas: bool = False) -> None:
         """Prepare the interpreter.
 
         @param schemas Name to `parameters` schema (not empty).
@@ -751,6 +1008,7 @@ class CallParser:
         self.single_call = single_call
         self.format_ = format_
         self.required_name = required_name
+        self.somente_declaradas = somente_declaradas
         self.calls = 0
         self._ids: set[str] = set()
         self.diagnostics: list[str] = []
@@ -761,6 +1019,10 @@ class CallParser:
         self._after_call = False
         self._had_text = False
         self._whitespace_before = ""
+        self._scan_from = 0
+        self._depth = 0
+        self._in_doubt = False
+        self._truncated = False
 
     def feed(self, delta: str) -> list[dict]:
         """Add a piece of generated text.
@@ -803,11 +1065,16 @@ class CallParser:
         self._emit_call(events, name, arguments, event.get("id"))
         return events
 
-    def finish(self) -> list[dict]:
+    def finish(self, truncated: bool = False) -> list[dict]:
         """Finish the interpretation at the end of the generation.
 
-        @return Remaining events. An unfinished call returns as text; after a call, trailing whitespace is dropped.
+        @param truncated True when the generation stopped at the output limit.
+        @return Remaining events. Unfinished Qwen calls return as text. Mistral rejects malformed calls without
+                replaying their payloads. After a call, trailing whitespace is dropped.
+        @llmdoc In a truncated generation a `</tool_call>` that is the very last thing written does not end the call: the
+                rest of a value could come after it.
         """
+        self._truncated = truncated
         return self._process(final=True)
 
     def _deliver(self, events: list[dict], text: str) -> None:
@@ -840,17 +1107,23 @@ class CallParser:
         @param name Function name.
         @param arguments Converted arguments.
         @param call_id ID written by the model, or None to create one. A repeated ID is replaced.
-        @llmdoc A dropped call disappears from the text just like an emitted one.
+        @llmdoc A dropped call disappears from the text just like an emitted one. A function outside the request is emitted
+                and recorded in `diagnostics`.
         """
         self._after_call = True
         if self.required_name is not None and name != self.required_name:
             self.diagnostics.append(f"call of function {_short_name(name)} discarded: the request only accepts "
                                     f"{_short_name(self.required_name)}")
             return
+        if self.somente_declaradas and name not in self.schemas:
+            self.diagnostics.append("call discarded: function outside allowed_tools")
+            return
         if self.single_call and self.calls:
             self.diagnostics.append(f"call of function {_short_name(name)} discarded: the request accepts at most one "
                                     "call")
             return
+        if name not in self.schemas:
+            self.diagnostics.append(f"unknown function: {_short_name(name)}, sent to the client as a call")
         if not call_id or call_id in self._ids:
             call_id = uuid.uuid4().hex[:24]
         self._ids.add(call_id)
@@ -864,13 +1137,19 @@ class CallParser:
         @param final True at the end of the generation.
         @return True when a call opened and the mode is now `tool_call`.
         """
-        position = self._buffer.find(self._opening)
+        position = self._find_opening()
         if position >= 0:
             before = self._buffer[:position].rstrip()
-            self._whitespace_before = self._buffer[len(before):position]
             self._deliver(events, before)
+            if self.format_ == "qwen" and not final and not self._opens_function(position):
+                self._buffer = self._buffer[len(before):]
+                return False
+            self._whitespace_before = self._buffer[len(before):position]
             self._buffer = self._buffer[position:]
             self._mode = "tool_call"
+            self._scan_from = len(self._opening)
+            self._depth = 0
+            self._in_doubt = False
             return True
         if final:
             self._deliver(events, self._buffer.rstrip() if self.calls else self._buffer)
@@ -880,6 +1159,105 @@ class CallParser:
         self._deliver(events, safe)
         self._buffer = self._buffer[len(safe):]
         return False
+
+    def _opens_function(self, position: int) -> bool:
+        """Say whether `<function=` comes right after the `<tool_call>` at `position` of the buffer."""
+        return self._buffer[position + len(CALL_OPENING):].lstrip().startswith("<function=")
+
+    def _find_opening(self) -> int:
+        """Find the mark that opens a call, or that still may open one.
+
+        @return Its index in the buffer, or -1.
+        @llmdoc In the `qwen` format a `<tool_call>` that something other than `<function=` follows is text, and a repeated
+                one is dropped. At the end of a line it is recorded in `diagnostics`, since it looks like a call in another
+                format and not like a mention.
+        """
+        position = self._buffer.find(self._opening)
+        while position >= 0 and self.format_ == "qwen":
+            rest = self._buffer[position + len(CALL_OPENING):].lstrip()
+            if rest.startswith("<function="):
+                return position
+            if rest.startswith(CALL_OPENING):
+                self._buffer = self._buffer[:position] + rest
+                position = self._buffer.find(CALL_OPENING, position)
+                continue
+            if "<function=".startswith(rest) or CALL_OPENING.startswith(rest):
+                return position
+            if _RE_LINE_END.match(self._buffer, position + len(CALL_OPENING)):
+                self.diagnostics.append("<tool_call> without <function=...>")
+            position = self._buffer.find(CALL_OPENING, position + len(CALL_OPENING))
+        return position
+
+    def _call_end(self, final: bool) -> int:
+        """Find where the held `qwen` call ends.
+
+        @param final True at the end of the generation.
+        @return Index after its `</tool_call>`, or -1 while there is none.
+        @llmdoc A tag in the line of `<function=NAME>` ends the call, which was written in one line. In any later line the
+                tag has to start the line, closing tags of the call aside. Alone in the line it ends the call, well formed
+                or not, so a malformed call never takes in what comes later; with text after it, it ends only a closed
+                function, and never before a quote. The tags of a call nested in a value are counted and skipped. The last
+                tag of the generation may close the function at the end of a line of the value. A tag whose next characters
+                are not known yet waits for them, and an opening waits for its whole line. After an opening in doubt the call
+                never ends: what follows may be text of the value, and an example there must not run as a call.
+        """
+        if self._in_doubt:
+            return -1
+        header = _RE_CALL_HEADER.match(self._buffer)
+        while (tag := _RE_CALL_TAG.search(self._buffer, self._scan_from)) is not None:
+            position, end = tag.span()
+            self._scan_from = position
+            if tag.group() == CALL_OPENING:
+                rest = self._buffer[end:].lstrip()
+                if not final and ("<function=".startswith(rest) or "\n" not in self._buffer[end:]):
+                    return -1
+                opens, self._scan_from = _nested_call(self._buffer, end)
+                if opens is None:
+                    self._in_doubt = True
+                    return -1
+                self._depth += opens
+                continue
+            after = _RE_BLANKS.match(self._buffer, end).end()
+            at_the_end = after == len(self._buffer)
+            if at_the_end and (self._truncated or not final):
+                return -1
+            if header is None or self._buffer.find("\n", header.end(), position) < 0:
+                return end
+            starts_line = _after_closings(self._buffer, position)
+            if self._depth:
+                self._depth -= starts_line
+            elif starts_line and (at_the_end or self._buffer[after] == "\n"):
+                return end
+            elif ((starts_line or at_the_end) and self._closes_function(position)
+                  and (at_the_end or self._buffer[end] not in _QUOTES)):
+                return end
+            self._scan_from = end
+        self._scan_from = max(self._scan_from, len(self._buffer) - len(CALL_CLOSING) + 1)
+        return -1
+
+    def _closes_function(self, position: int) -> bool:
+        """Say whether the held call has a closed function right before `position`."""
+        last = max(self._buffer.rfind(PARAMETER_CLOSING, 0, position), 0)
+        return (_RE_ARGUMENTS_END.fullmatch(self._buffer, last, position)
+                or _RE_CALL_WITHOUT_ARGUMENTS.fullmatch(self._buffer, 0, position)) is not None
+
+    def _unfinished_reason(self) -> str:
+        """Say why the held call never ended.
+
+        @return That the output limit cut it, that it has an opening in doubt, the defect of the text up to its first
+                `</tool_call>`, or that the closing is missing.
+        """
+        if self._truncated:
+            return "call cut by the output limit"
+        if self._in_doubt:
+            return "a value may or may not contain another call"
+        position = self._buffer.find(CALL_CLOSING)
+        if position >= 0:
+            try:
+                parse_call(self._buffer[:position + len(CALL_CLOSING)], self.schemas)
+            except ParseError as error:
+                return str(error)
+        return "call without </tool_call> at the end of generation"
 
     def _process(self, final: bool) -> list[dict]:
         """Advance the state machine over the held text.
@@ -897,13 +1275,12 @@ class CallParser:
                 if final:
                     self._finish_mistral(events)
                 break
-            position = self._buffer.find(CALL_CLOSING)
-            if position < 0:
+            cut_at = self._call_end(final)
+            if cut_at < 0:
                 if final:
-                    self._fall_back_to_text(events, self._buffer, "call without </tool_call> at the end of generation")
+                    self._fall_back_to_text(events, self._buffer, self._unfinished_reason())
                     self._buffer = ""
                 break
-            cut_at = position + len(CALL_CLOSING)
             excerpt, self._buffer = self._buffer[:cut_at], self._buffer[cut_at:]
             self._mode = "text"
             try:
@@ -921,13 +1298,21 @@ class CallParser:
         """
         excerpt, self._buffer = self._buffer, ""
         self._mode = "text"
+        inicio = len(self.diagnostics)
         try:
-            calls = parse_mistral_calls(excerpt, self.schemas)
+            for name, arguments, call_id in _chamadas_mistral(excerpt, self.schemas, self.diagnostics, self._truncated):
+                self._emit_call(events, name, arguments, call_id)
         except ParseError as error:
-            self._fall_back_to_text(events, excerpt, str(error))
+            self.diagnostics.append(str(error))
+        if self.calls or len(self.diagnostics) == inicio:
             return
-        for name, arguments, call_id in calls:
-            self._emit_call(events, name, arguments, call_id)
+        # A lone incomplete marker after prose can be a literal mention. Never echo a rejected payload to
+        # clients that may themselves parse tool syntax in assistant text.
+        if self._had_text and re.fullmatch(r"\[TOOL_CALLS\]\s*[\w.-]*\s*", excerpt):
+            self._deliver(events, self._whitespace_before + excerpt)
+        else:
+            aviso = "The model did not produce a valid tool call. Please retry."
+            events.append({"type": "text", "delta": ("\n\n" if self._had_text else "") + aviso, "synthetic": True})
 
 
 def _call_as_text(name: Any, arguments: Any) -> str:
@@ -995,7 +1380,7 @@ def parse_events(events: Iterator[dict], prepared: PreparedTools, open_thinking:
             events.close()
         return
     parser = CallParser(prepared.schemas, prepared.prefix, prepared.single_call, format_=format_,
-                        required_name=prepared.required_name)
+                        required_name=prepared.required_name, somente_declaradas=prepared.somente_declaradas)
     try:
         for event in events:
             kind = event.get("type")
@@ -1004,7 +1389,7 @@ def parse_events(events: Iterator[dict], prepared: PreparedTools, open_thinking:
             elif kind == "tool_call":
                 yield from parser.receive_call(event)
             elif kind == "end":
-                yield from parser.finish()
+                yield from parser.finish(truncated=event["reason"] == "max_tokens")
                 end = dict(event)
                 if parser.calls and end["reason"] != "max_tokens":
                     end["reason"] = "tool_call"

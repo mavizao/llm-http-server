@@ -320,7 +320,9 @@ def _read_tools(body: dict) -> tuple[dict[str, Any], list[dict]]:
         choice = {"type": "function", "function": {"name": choice.get("name")}}
     elif kind == "allowed_tools":
         allowed = choice.get("tools")
-        names = {tool["function"]["name"] for tool in nested if isinstance(tool["function"]["name"], str)}
+        # Validate the full list before filtering, including functions not selected for this turn.
+        translate_tools({"tools": nested})
+        names = {tool["function"]["name"] for tool in nested}
         if (choice.get("mode") not in ("auto", "required") or not isinstance(allowed, list) or not allowed
             or not all(isinstance(tool, dict) and tool.get("type") == "function" and isinstance(tool.get("name"), str)
                        and tool["name"] in names for tool in allowed)):
@@ -332,8 +334,11 @@ def _read_tools(body: dict) -> tuple[dict[str, Any], list[dict]]:
     elif choice not in (None, "auto", "none", "required"):
         raise _invalid("tool_choice", "accepts `none`, `auto`, `required`, `{\"type\": \"function\", \"name\": ...}` or "
                        "`{\"type\": \"allowed_tools\", ...}`")
-    return translate_tools({"tools": nested, "tool_choice": choice,
-                             "parallel_tool_calls": body.get("parallel_tool_calls")}), shown
+    campos = translate_tools({"tools": nested, "tool_choice": choice,
+                              "parallel_tool_calls": body.get("parallel_tool_calls")})
+    if kind == "allowed_tools":
+        campos["restrict_tools"] = True
+    return campos, shown
 
 
 class _ResponseBuilder:
@@ -352,6 +357,7 @@ class _ResponseBuilder:
         self._pieces: list[str] = []
         self._written = {"reasoning": 0, "message": 0}
         self._tokens: list[dict] = []
+        self._chamada_recusada = False
 
     def _event(self, kind: str, **fields: Any) -> dict:
         """Number an event.
@@ -443,6 +449,8 @@ class _ResponseBuilder:
             self._tokens = self._after(THINKING_END, MISTRAL_THINKING_END) or []
             yield self._event("response.reasoning_text.delta", **self._place(), delta=event["delta"])
         else:
+            if event.get("synthetic"):
+                self._tokens.clear()
             logprobs = self._take_logprobs(event["delta"], first=len(self._pieces) == 1)
             self._item["content"][0]["logprobs"].extend(logprobs)
             yield self._event("response.output_text.delta", **self._place(), delta=event["delta"], logprobs=logprobs)
@@ -494,6 +502,13 @@ class _ResponseBuilder:
         @return Events, with the arguments in a single delta.
         @throws OpenAIError 500 for arguments that are not valid JSON.
         """
+        # Engines can supply structured events directly without using the shared text parser.
+        escolha = self.response.get("tool_choice")
+        if isinstance(escolha, dict) and escolha.get("type") == "allowed_tools":
+            if not any(tool["name"] == event["name"] for tool in escolha["tools"]):
+                self._chamada_recusada = True
+                self._tokens.clear()
+                return
         call = openai_call(event)
         arguments = call["function"]["arguments"]
         self._tokens = self._after(CALL_CLOSING) or []
@@ -541,6 +556,10 @@ class _ResponseBuilder:
                 yield from self._call(event)
             elif event.get("delta"):
                 yield from self._delta(event)
+        if self._chamada_recusada and not any(item["type"] == "function_call" for item in self.response["output"]):
+            aviso = "The model requested a tool outside allowed_tools. Please retry."
+            yield from self._delta({"type": "text", "synthetic": True,
+                                    "delta": ("\n\n" if self._written["message"] else "") + aviso})
         cut = self._generation.reason == "length"
         status = "incomplete" if cut else "completed"
         yield from self._close(status)

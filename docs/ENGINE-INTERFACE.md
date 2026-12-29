@@ -96,8 +96,15 @@ computed from the start.
 `output_budget` and `thinking_active` are the shared rules for the output limit and for thinking. `llm_http_server.tools` and
 `llm_http_server.reasoning` turn model text into tool call and thinking events, in the `qwen` and `mistral` formats.
 
+For raw Mistral output with tools enabled, `parse_events` handles each complete JSON value or legacy list item
+independently. A schema mismatch rejects that call, not its neighbors. A broken JSON boundary stops parsing: a marker
+inside an argument is not a new call. The client gets the accepted calls and any preceding prose. If the turn contains
+only malformed calls, it gets a retry message, not the rejected arguments. See `tool_diagnostics` for the reason.
+`parse_mistral_calls` remains strict for callers that require the entire block to validate.
+
 An engine that already separates the tool calls sends them in `tool_call` events through `parse_events`, which checks
-them against the tools of the request. An invalid call reaches the client as text. Give each call an `id` that does not
+them against the tools of the request. An invalid call reaches the client as text; a call of a tool that is not in the
+request reaches it as a call, so that the client can answer the model with an error. Give each call an `id` that does not
 repeat in the conversation, or leave it out and the server creates one.
 
 The `end` event may correct the cache reuse announced in `start`, in `real_engine.reused_tokens` or in `usage`; the
