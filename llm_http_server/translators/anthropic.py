@@ -60,6 +60,7 @@ from typing import Any, Iterator
 from ..contract import (Capabilities, MediaError, ModelSwitchInProgress, Engine, Request, InvalidRequest,
                         REFUSAL_CONTEXT_EXCEEDED, thinking_active, resolve_prompt_tokens)
 from ..core.keepalive import GenerationStream
+from ..core.router_engine import ModelLoadError, ModelNotLoadedError, release_context_leases, resolve_context_engine
 from ..tools import (template_tool, prepare_tools, serialize_arguments, validate_tools,
                      validate_history)
 from . import (EngineDefaultsError, InvalidParameter, closest_effort, ignored_headers, open_generation, read_sampling,
@@ -108,11 +109,12 @@ DELTAS_SSE = {"text": "text_delta", "thinking": "thinking_delta"}
 class AnthropicError(Exception):
     """Error answered in the format of the Anthropic API."""
 
-    def __init__(self, kind: str, message: str) -> None:
-        """Store the type and the message.
+    def __init__(self, kind: str, message: str, *, status: int | None = None) -> None:
+        """Store the type, HTTP status and message.
 
         @param kind Key of STATUS_ERROR.
         @param message English message.
+        @param status Optional explicit HTTP status override (for example 409, 501, 503 or 507 from `ModelLoadError`).
         @throws ValueError Unknown type.
         """
         super().__init__(message)
@@ -120,6 +122,22 @@ class AnthropicError(Exception):
             raise ValueError(f"unknown Anthropic error type: {kind}")
         self.kind = kind
         self.message = message
+        self.status = STATUS_ERROR[kind] if status is None else int(status)
+
+
+def _model_load_anthropic_error(error: ModelLoadError) -> AnthropicError:
+    """Convert an in-process `ModelLoadError` into an `AnthropicError` preserving its HTTP status and message."""
+    if error.status == 404:
+        kind = "not_found_error"
+    elif error.status == 413:
+        kind = "request_too_large"
+    elif error.status == 503:
+        kind = "overloaded_error"
+    elif error.status < 500:
+        kind = "invalid_request_error"
+    else:
+        kind = "api_error"
+    return AnthropicError(kind, error.message, status=error.status)
 
 
 def _invalid(message: str) -> AnthropicError:
@@ -140,14 +158,16 @@ def register_routes(routes: Any) -> None:
     routes.register("POST", "/v1/messages/count_tokens", handle_count)
 
 
-def error_response(kind: str, message: str) -> dict:
+def error_response(kind: str, message: str, *, status: int | None = None) -> dict:
     """Build the route response of an error.
 
     @param kind Key of STATUS_ERROR.
     @param message English message.
+    @param status Optional explicit HTTP status override.
     @return Response in the format of the core.
     """
-    return {"status": STATUS_ERROR[kind], "headers": {"Content-Type": "application/json"},
+    http_status = STATUS_ERROR[kind] if status is None else int(status)
+    return {"status": http_status, "headers": {"Content-Type": "application/json"},
             "json": {"type": "error", "error": {"type": kind, "message": message}}}
 
 
@@ -296,7 +316,7 @@ def _read_document(block: dict, where: str, reader: MediaReader) -> list[Piece]:
     return [f"[Document: {title}]", *pieces] if title else pieces
 
 
-def _ler_midia(block: dict, where: str, reader: MediaReader) -> list[Piece]:
+def _read_media(block: dict, where: str, reader: MediaReader) -> list[Piece]:
     """Read an `image` or `document` block, turning its refusals into errors of the API.
 
     @param block Block.
@@ -311,6 +331,8 @@ def _ler_midia(block: dict, where: str, reader: MediaReader) -> list[Piece]:
         raise
     except MediaError as error:
         raise _invalid(f"{where}: {error}") from error
+    except ModelSwitchInProgress as switch:
+        raise AnthropicError("overloaded_error", f"engine: {switch}") from switch
     except InvalidRequest as refusal:
         if refusal.refusal == REFUSAL_CONTEXT_EXCEEDED and str(refusal).startswith("prompt is too long:"):
             raise _invalid(f"{refusal} ({where})") from refusal
@@ -367,13 +389,13 @@ def _read_user_block(block: dict, kind: Any, where: str, position: int, reader: 
     if kind == "text":
         return [_block_text(block, where)]
     if kind in ("image", "document"):
-        return _ler_midia(block, f"{where}.{position}", reader)
+        return _read_media(block, f"{where}.{position}", reader)
     if kind == "search_result":
         return [_read_search_result(block, where)]
     raise _block_refusal(kind, where)
 
 
-def _ler_tool_result(block: dict, where: str, reader: MediaReader) -> str | list[dict]:
+def _read_tool_result(block: dict, where: str, reader: MediaReader) -> str | list[dict]:
     """Read the content of a `tool_result` block.
 
     @param block `tool_result` block.
@@ -425,7 +447,7 @@ def _user_messages(blocks: list, where: str, reader: MediaReader) -> list[dict]:
         if pieces:
             output.append({"role": "user", "content": join_parts(pieces, "\n")})
             pieces = []
-        output.append({"role": "tool", "content": _ler_tool_result(block, f"{where}.tool_result", reader),
+        output.append({"role": "tool", "content": _read_tool_result(block, f"{where}.tool_result", reader),
                        "tool_call_id": block.get("tool_use_id")})
     if pieces or not output:
         output.append({"role": "user", "content": join_parts(pieces, "\n")})
@@ -761,12 +783,13 @@ def convert_output(body: dict, request: Request, capabilities: Capabilities,
 
 
 def _check_body(context: dict) -> dict:
-    """Read the body and check the requested model, on both routes.
+    """Read the body, resolve `context["engine"]` for `model` and check the requested model, on both routes.
 
     @param context Route context.
     @return Body.
     @throws AnthropicError `invalid_request_error` when the body is not an object or has no `model`; `not_found_error` (404)
-            when the switch controller refuses the model.
+            when the router or switch controller refuses the model; `overloaded_error` (529) when `--auto-load-lru` is
+            blocked by busy models.
     """
     body = context.get("body")
     if not isinstance(body, dict):
@@ -774,7 +797,15 @@ def _check_body(context: dict) -> dict:
     model = body.get("model")
     if not isinstance(model, str) or not model:
         raise _invalid("model: required field")
-    refusal = context["switch"].refuse_model(model, context["engine"].model_metadata())
+    try:
+        engine = resolve_context_engine(context, model)
+    except ModelNotLoadedError as not_loaded:
+        raise AnthropicError("not_found_error", str(not_loaded)) from not_loaded
+    except ModelSwitchInProgress as switch_busy:
+        raise AnthropicError("overloaded_error", f"engine: {switch_busy}") from switch_busy
+    except ModelLoadError as load_error:
+        raise _model_load_anthropic_error(load_error) from load_error
+    refusal = context["switch"].refuse_model(model, engine.model_metadata())
     if refusal is not None:
         raise AnthropicError("not_found_error", refusal)
     return body
@@ -846,6 +877,8 @@ def _error_from_event(event: dict) -> AnthropicError:
             token counts and trigger automatic compaction.
     """
     message = str(event.get("message", "error without a message"))
+    if event.get('reason') == 'invalid_tool_call':
+        return AnthropicError('api_error', message, status=422)
     if event.get("refusal") == REFUSAL_CONTEXT_EXCEEDED and message.startswith("prompt is too long:"):
         return AnthropicError(_error_class(event), message)
     return AnthropicError(_error_class(event), f"engine: {message}")
@@ -858,8 +891,12 @@ def _error_from_exception(error: Exception) -> AnthropicError:
     @return `invalid_request_error` for a refusal or a malformed request, `overloaded_error` during a model switch,
             `api_error` for any other failure.
     """
+    if isinstance(error, ModelNotLoadedError):
+        return AnthropicError("not_found_error", str(error))
     if isinstance(error, ModelSwitchInProgress):
         return AnthropicError("overloaded_error", f"engine: {error}")
+    if isinstance(error, ModelLoadError):
+        return _model_load_anthropic_error(error)
     if isinstance(error, InvalidRequest) and error.refusal == REFUSAL_CONTEXT_EXCEEDED and str(error).startswith("prompt is too long:"):
         return _invalid(str(error))
     if isinstance(error, ValueError):
@@ -897,7 +934,7 @@ def _base_message(request: Request, content: list, usage: dict) -> dict:
             "stop_reason": None, "stop_sequence": None, "usage": usage}
 
 
-def _uso(start_event: dict, end: dict | None = None) -> dict:
+def _usage(start_event: dict, end: dict | None = None) -> dict:
     """Build the `usage` object.
 
     @param start_event `start` event, whose cache reuse is an estimate.
@@ -958,9 +995,9 @@ def handle_messages(context: dict) -> dict:
     @return JSON or SSE response.
     @llmdoc The request is checked in the engine before choosing between JSON and SSE.
     """
-    engine = context["engine"]
     try:
         body = _check_body(context)
+        engine = context["engine"]
         if not isinstance(body.get("stream"), (bool, type(None))):
             raise _invalid("stream: must be a boolean")
         ignored: list[str] = []
@@ -969,7 +1006,7 @@ def handle_messages(context: dict) -> dict:
         try:
             engine.check_request(request)
             stream = bool(body.get("stream"))
-            events = open_generation(engine, request, None if stream else context.get("client_disconnected"))
+            events = open_generation(engine, request, context.get('client_disconnected'))
         except Exception as error:
             raise _error_from_exception(error) from error
         if stream:
@@ -978,7 +1015,9 @@ def handle_messages(context: dict) -> dict:
         return {"status": 200, "headers": {"Content-Type": "application/json", **headers},
                 "json": generate_response(events, request)}
     except AnthropicError as error:
-        return error_response(error.kind, error.message)
+        return error_response(error.kind, error.message, status=error.status)
+    finally:
+        release_context_leases(context)
 
 
 def generate_response(events: Iterator[dict], request: Request) -> dict:
@@ -1008,7 +1047,7 @@ def generate_response(events: Iterator[dict], request: Request) -> dict:
                 content.append(_tool_use_block(event, event["arguments"]))
             elif kind == "end":
                 message = _base_message(request, content or [_empty_block("text")],
-                                        _uso(start_event, event))
+                                        _usage(start_event, event))
                 return {**message, **_stop(event, request["stop"])}
             elif kind == "error":
                 raise _error_from_event(event)
@@ -1043,7 +1082,7 @@ def generate_stream(events: Iterator[dict], request: Request) -> Iterator[str]:
 
     try:
         start_event = _first_event(events)
-        yield block("message_start", message=_base_message(request, [], _uso(start_event)))
+        yield block("message_start", message=_base_message(request, [], _usage(start_event)))
         yield block("ping")
         index, is_open = -1, None
         for event in events:
@@ -1080,7 +1119,7 @@ def generate_stream(events: Iterator[dict], request: Request) -> Iterator[str]:
                     yield block("content_block_start", index=0, content_block=_empty_block("text"))
                 if is_open is not None:
                     yield block("content_block_stop", index=index)
-                yield block("message_delta", delta=stop_match, usage=_uso(start_event, event))
+                yield block("message_delta", delta=stop_match, usage=_usage(start_event, event))
                 yield block("message_stop")
                 return
             elif kind == "error":
@@ -1099,13 +1138,16 @@ def handle_count(context: dict) -> dict:
     @return `{"input_tokens": n}`, or an error.
     @llmdoc The body goes through the same `convert_prompt` as the generation, so both agree on the prompt.
     """
-    engine = context["engine"]
     try:
-        request = convert_prompt(_check_body(context), MediaReader(engine, count_only=True))
+        checked = _check_body(context)
+        engine = context["engine"]
+        request = convert_prompt(checked, MediaReader(engine, count_only=True))
         try:
             total = int(engine.count_tokens(request))
         except Exception as error:
             raise _error_from_exception(error) from error
     except AnthropicError as error:
-        return error_response(error.kind, error.message)
+        return error_response(error.kind, error.message, status=error.status)
+    finally:
+        release_context_leases(context)
     return {"status": 200, "headers": {"Content-Type": "application/json"}, "json": {"input_tokens": total}}

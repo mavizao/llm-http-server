@@ -313,7 +313,7 @@ class ThroughputSampler:
         self,
         request_id: str | None,
         *,
-        slot: int | None = None,
+        slot: int | str | None = None,
         start_time: float | None = None,
         end: float | None = None,
         prefill_tokens: int | None = None,
@@ -324,7 +324,7 @@ class ThroughputSampler:
         """Record the measured end of a request (`end` event), filling in the phases the sampling missed.
 
         @param request_id Id of the finished request.
-        @param slot Stable slot index, or None when unknown.
+        @param slot Stable slot index (integer or model-prefixed string such as `"Model-A:0"`), or None when unknown.
         @param start_time Unix time of the start of the request, or None.
         @param end Unix time of the end of the request (None uses the Unix clock of the sampler).
         @param prefill_tokens Prompt tokens actually computed (without the reused prefix), or None.
@@ -367,7 +367,7 @@ class ThroughputSampler:
                         request = item
                         break
             if request is None:
-                last_slot = 0 if slot is None else int(slot)
+                last_slot: int | str = 0 if slot is None else (slot if isinstance(slot, str) else int(slot))
                 t_start = now_unix if start_time is None else min(float(start_time), now_unix)
                 final_phase = "decode" if (dc_tokens or 0) > 0 else "prefill"
                 request = _Request({"id": request_id, "slot": last_slot, "phase": final_phase}, t_start)

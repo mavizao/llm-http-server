@@ -69,7 +69,7 @@ def _current_extras(text: str | None) -> str | None:
     extras = _rename_keys(json.loads(text))
     if isinstance(extras.get("reason"), str):
         extras["reason"] = _REASONS.get(extras["reason"], extras["reason"])
-    return json.dumps(extras, ensure_ascii=False)
+    return json.dumps(extras, ensure_ascii=True)
 
 
 def _old_tables(connection: sqlite3.Connection) -> set[str]:

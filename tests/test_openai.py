@@ -12,6 +12,7 @@ import json
 
 import pytest
 from support import BRAND, FakeRegistry, make_pdf, running_server
+from test_pdf_media import FOLHA, montar_pdf
 
 from llm_http_server.contract import (OPTIONAL_PARAMETERS, MEDIA_TYPES, Capabilities, MediaError, ModelSwitchInProgress,
                                       Engine, InvalidRequest, NoSwitch)
@@ -22,7 +23,7 @@ from llm_http_server.translators import anthropic, media, openai
 DEFAULTS = {True: {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
             False: {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "presence_penalty": 1.5}}
 TEXT_PDF = make_pdf(["This page has enough text to be read as text by any engine at all"])
-SCANNED_PDF = make_pdf([""])
+SCANNED_PDF = montar_pdf([("", FOLHA)])
 CHAT = "/v1/chat/completions"
 LEGACY = "/v1/completions"
 
@@ -658,8 +659,9 @@ def test_text_around_a_call_is_not_glued() -> None:
 
 
 @pytest.mark.parametrize("response", [TOOL_CALL.replace("=lines", "=pages"), TOOL_CALL.replace("\n10\n", "\n1.5\n")])
-def test_malformed_call_is_text(response) -> None:
-    """The whole answer returns as content."""
+def test_malformed_call_is_text_in_compat(response, monkeypatch) -> None:
+    """The legacy policy returns the whole answer as content."""
+    monkeypatch.setenv('LLM_HTTP_TOOL_POLICY', 'compat')
     choice = chat(fixed(response), tools=TOOLS)["json"]["choices"][0]
     assert (choice["message"]["content"], choice["finish_reason"]) == (response, "stop")
 

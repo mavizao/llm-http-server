@@ -34,6 +34,7 @@ the format puts them.
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
 from contextlib import contextmanager
@@ -41,14 +42,15 @@ from typing import Any, Iterator
 
 from ..contract import Capabilities, Engine, thinking_active
 from ..core.keepalive import GenerationStream
+from ..core.router_engine import ModelLoadError, release_context_leases
 from ..reasoning import MISTRAL_THINKING_END, THINKING_END
-from ..tools import CALL_CLOSING, validate_history
+from ..tools import CALL_CLOSING, politicas_ferramentas, validate_history
 from . import InvalidParameter, ignored_headers, structured_output
 from .anthropic import sse_block
 from .media import MediaReader, join_contents
-from .openai import (Generation, OpenAIError, chat_logprobs, check_in_engine, error_response, openai_call, parameter_error,
-                     read_body, read_content, read_media_kwargs, read_parameters, read_positive_integer, read_stream,
-                     structured_calls, thinking_options, translate_tools)
+from .openai import (Generation, OpenAIError, _model_load_error, chat_logprobs, check_in_engine, error_response,
+                     ler_argumentos_historicos, openai_call, parameter_error, read_body, read_content, read_media_kwargs,
+                     read_parameters, read_positive_integer, read_stream, thinking_options, translate_tools)
 
 MOVED_FIELDS = {"messages": "input", "response_format": "text.format", "max_tokens": "max_output_tokens",
                 "max_completion_tokens": "max_output_tokens", "reasoning_effort": "reasoning.effort"}
@@ -262,13 +264,10 @@ def _translate_input(body: dict, reader: MediaReader, ignored: list[str]) -> tup
                 message = add("assistant", "")
                 message["thinking"] = "\n\n".join(filter(None, (message.get("thinking"), thinking)))
         elif kind == "function_call":
-            function = {"name": item.get("name"), "arguments": item.get("arguments")}
-            try:
-                calls = structured_calls([{"id": item.get("call_id"), "function": function}], path)
-            except OpenAIError as error:
-                raise _invalid(f"{path}.arguments", "must be a JSON string of an object") from error
+            argumentos = ler_argumentos_historicos(item.get("arguments"), f"{path}.arguments")
             message = add("assistant", "")
-            message["tool_calls"] = message.get("tool_calls", []) + calls
+            message.setdefault("tool_calls", []).append({"id": item.get("call_id"), "name": item.get("name"),
+                                                         "arguments": argumentos})
         elif kind == "function_call_output":
             output.append({"role": "tool", "tool_call_id": item.get("call_id"),
                            "content": _read_item_content(item.get("output"), f"{path}.output", reader)})
@@ -334,11 +333,11 @@ def _read_tools(body: dict) -> tuple[dict[str, Any], list[dict]]:
     elif choice not in (None, "auto", "none", "required"):
         raise _invalid("tool_choice", "accepts `none`, `auto`, `required`, `{\"type\": \"function\", \"name\": ...}` or "
                        "`{\"type\": \"allowed_tools\", ...}`")
-    campos = translate_tools({"tools": nested, "tool_choice": choice,
+    fields = translate_tools({"tools": nested, "tool_choice": choice,
                               "parallel_tool_calls": body.get("parallel_tool_calls")})
     if kind == "allowed_tools":
-        campos["restrict_tools"] = True
-    return campos, shown
+        fields["restrict_tools"] = True
+    return fields, shown
 
 
 class _ResponseBuilder:
@@ -357,7 +356,7 @@ class _ResponseBuilder:
         self._pieces: list[str] = []
         self._written = {"reasoning": 0, "message": 0}
         self._tokens: list[dict] = []
-        self._chamada_recusada = False
+        self._call_refused = False
 
     def _event(self, kind: str, **fields: Any) -> dict:
         """Number an event.
@@ -503,10 +502,10 @@ class _ResponseBuilder:
         @throws OpenAIError 500 for arguments that are not valid JSON.
         """
         # Engines can supply structured events directly without using the shared text parser.
-        escolha = self.response.get("tool_choice")
-        if isinstance(escolha, dict) and escolha.get("type") == "allowed_tools":
-            if not any(tool["name"] == event["name"] for tool in escolha["tools"]):
-                self._chamada_recusada = True
+        selected_choice = self.response.get("tool_choice")
+        if isinstance(selected_choice, dict) and selected_choice.get("type") == "allowed_tools":
+            if not any(tool["name"] == event["name"] for tool in selected_choice["tools"]):
+                self._call_refused = True
                 self._tokens.clear()
                 return
         call = openai_call(event)
@@ -534,7 +533,7 @@ class _ResponseBuilder:
         output_tokens, thinking = usage["completion_tokens"], self._written["reasoning"]
         details: dict[str, Any] = {"reasoning_tokens": 0}
         if thinking:
-            details = {"reasoning_tokens": round(output_tokens * thinking / sum(self._written.values())),
+            details = {"reasoning_tokens": round(self._generation.visible_output_tokens * thinking / sum(self._written.values())),
                        "estimated": True}
         return {"input_tokens": usage["prompt_tokens"],
                 "input_tokens_details": {"cached_tokens": usage["prompt_tokens_details"]["cached_tokens"],
@@ -556,10 +555,15 @@ class _ResponseBuilder:
                 yield from self._call(event)
             elif event.get("delta"):
                 yield from self._delta(event)
-        if self._chamada_recusada and not any(item["type"] == "function_call" for item in self.response["output"]):
-            aviso = "The model requested a tool outside allowed_tools. Please retry."
-            yield from self._delta({"type": "text", "synthetic": True,
-                                    "delta": ("\n\n" if self._written["message"] else "") + aviso})
+        if self._call_refused and not any(item["type"] == "function_call" for item in self.response["output"]):
+            if politicas_ferramentas()[1]:
+                if not self._written['message'] and self._generation.reason != 'length':
+                    raise OpenAIError(422, 'The model requested a tool outside allowed_tools.',
+                                      'model_output_error', code='invalid_tool_call')
+            else:
+                notice = "The model requested a tool outside allowed_tools. Please retry."
+                yield from self._delta({"type": "text", "synthetic": True,
+                                        "delta": ("\n\n" if self._written["message"] else "") + notice})
         cut = self._generation.reason == "length"
         status = "incomplete" if cut else "completed"
         yield from self._close(status)
@@ -584,7 +588,8 @@ class _ResponseBuilder:
             for event in self._close("incomplete"):
                 yield sse_block(event["type"], event)
             self.response["status"] = "failed"
-            self.response["error"] = {"code": "server_error" if error.status >= 500 else "invalid_prompt",
+            codigo = 'server_error' if error.status >= 500 else 'invalid_prompt'
+            self.response["error"] = {"code": error.code if error.code == 'invalid_tool_call' else codigo,
                                       "message": error.message, "type": error.kind, "param": error.parameter}
             event = self._event("response.failed", response=self.response)
             yield sse_block(event["type"], event)
@@ -675,6 +680,19 @@ def _read_logprobs(body: dict, capabilities: Capabilities, ignored: list[str]) -
     return top or 0
 
 
+def _validar_numeros_finitos(valor: Any, campo: str) -> None:
+    """Reject non-finite floats in values that will be echoed in JSON or SSE."""
+    pendentes = [valor]
+    while pendentes:
+        item = pendentes.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            raise _invalid(campo, "must contain only finite numbers")
+        if isinstance(item, dict):
+            pendentes.extend(item.values())
+        elif isinstance(item, list):
+            pendentes.extend(item)
+
+
 def create_response(context: dict) -> dict:
     """Answer `POST /v1/responses`.
 
@@ -683,10 +701,11 @@ def create_response(context: dict) -> dict:
     @llmdoc Everything is validated before the response is opened, so an invalid request is a JSON 400 even with
             `stream: true`.
     """
-    engine, ignored = context["engine"], []
-    capabilities = engine.capabilities
+    ignored: list[str] = []
     try:
         body, model = read_body(context)
+        engine = context["engine"]
+        capabilities = engine.capabilities
         _refuse_unsupported(body)
         metadata = _read_metadata(body)
         reader = MediaReader(engine, options=read_media_kwargs(body, capabilities, ignored), ignored=ignored)
@@ -707,25 +726,36 @@ def create_response(context: dict) -> dict:
         if response_format is not None:
             request["response_format"] = response_format
         logprobs = _read_logprobs(body, capabilities, ignored)
+        if logprobs is not None and request.get('tools') and any(politicas_ferramentas()):
+            ignored.append('top_logprobs' if 'top_logprobs' in body else f'include.{INCLUDE_LOGPROBS}')
+            logprobs = None
         if logprobs is not None:
             request["logprobs"] = logprobs
         stream, _ = read_stream(body)
+        resposta = {
+            "id": identifier, "object": "response", "created_at": int(time.time()), "status": "in_progress",
+            "background": False, "completed_at": None, "error": None, "incomplete_details": None,
+            "instructions": body.get("instructions"), "max_output_tokens": limit, "max_tool_calls": body.get("max_tool_calls"),
+            "model": model, "output": [], "parallel_tool_calls": body.get("parallel_tool_calls") is not False,
+            "previous_response_id": None, "prompt_cache_key": body.get("prompt_cache_key"), "reasoning": shown_reasoning,
+            "safety_identifier": body.get("safety_identifier"), "service_tier": "default", "store": False,
+            "temperature": request.get("temperature"), "text": shown_text,
+            "tool_choice": "auto" if body.get("tool_choice") is None else body["tool_choice"], "tools": shown_tools,
+            "top_logprobs": logprobs or 0, "top_p": request.get("top_p"), "truncation": "disabled", "usage": None,
+            "user": body.get("user"), "metadata": metadata,
+        }
+        for campo, valor in resposta.items():
+            _validar_numeros_finitos(valor, campo)
         check_in_engine(engine, request)
         generation = Generation(context, request, stream)
+    except ModelLoadError as load_error:
+        return error_response(_model_load_error(load_error))
     except OpenAIError as error:
         return error_response(error)
+    finally:
+        release_context_leases(context)
 
-    builder = _ResponseBuilder({
-        "id": identifier, "object": "response", "created_at": int(time.time()), "status": "in_progress",
-        "background": False, "completed_at": None, "error": None, "incomplete_details": None,
-        "instructions": body.get("instructions"), "max_output_tokens": limit, "max_tool_calls": body.get("max_tool_calls"),
-        "model": model, "output": [], "parallel_tool_calls": body.get("parallel_tool_calls") is not False,
-        "previous_response_id": None, "prompt_cache_key": body.get("prompt_cache_key"), "reasoning": shown_reasoning,
-        "safety_identifier": body.get("safety_identifier"), "service_tier": "default", "store": False,
-        "temperature": request.get("temperature"), "text": shown_text,
-        "tool_choice": "auto" if body.get("tool_choice") is None else body["tool_choice"], "tools": shown_tools,
-        "top_logprobs": logprobs or 0, "top_p": request.get("top_p"), "truncation": "disabled", "usage": None,
-        "user": body.get("user"), "metadata": metadata}, generation)
+    builder = _ResponseBuilder(resposta, generation)
     headers = ignored_headers(ignored)
     if stream:
         return {"status": 200, "headers": headers, "sse": GenerationStream(builder.blocks(), generation.origin)}

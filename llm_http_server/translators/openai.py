@@ -74,7 +74,10 @@ from ..contract import (MEDIA_OPTIONS, REFUSAL_INVALID_CONTENT, REFUSAL_CONTEXT_
                         REFUSAL_ENGINE, REFUSAL_VISION_MISSING, Capabilities, MediaError, ServerStopping,
                         ModelSwitchInProgress, Engine, Request, InvalidRequest, thinking_active, resolve_prompt_tokens)
 from ..core.keepalive import GenerationStream
-from ..tools import template_tool, prepare_tools, serialize_arguments, validate_history
+from ..core.router_engine import ModelLoadError, ModelNotLoadedError, release_context_leases, resolve_context_engine
+from ..recovery import EscolhaMultipla
+from ..tools import (_defect, _read_json, template_tool, prepare_tools, serialize_arguments, validate_history,
+                     politicas_ferramentas)
 from . import (OPENAI_EFFORTS, SEED_MAX, SEED_MIN, EngineDefaultsError, InvalidParameter, ignored_headers,
                open_generation, read_sampling, structured_output)
 from .media import (AUDIO_REFUSAL, URL_REFUSAL, VIDEO_OPTIONS, MediaReader, Piece, MediaRefusal, check_mime, decode_base64,
@@ -189,28 +192,51 @@ def sse_block(data: Any) -> str:
     return f"data: {text}\n\n"
 
 
+def _model_load_error(error: ModelLoadError) -> OpenAIError:
+    """Convert an in-process `ModelLoadError` into a structured `OpenAIError` preserving its HTTP status and message."""
+    kind = "server_error" if error.status >= 500 else "invalid_request_error"
+    code = (
+        "model_not_found" if error.status == 404
+        else "model_switch_in_progress" if error.status in (409, 503)
+        else "insufficient_storage" if error.status == 507
+        else "not_implemented" if error.status == 501
+        else "model_load_error" if error.status >= 500
+        else "invalid_value"
+    )
+    return OpenAIError(error.status, error.message, kind=kind, code=code)
+
+
 def read_body(context: dict) -> tuple[dict, str]:
-    """Read the body and check the requested model.
+    """Read the body, resolve `context["engine"]` for `model` and check the requested model.
 
     @param context Route context.
-    @return Body and id of the active model.
+    @return Body and id of the resolved active model.
     @throws OpenAIError 400 when the body is not an object or `model` is not a string; 404 `model_not_found` when the
-            switch controller refuses the model (with a null `param`, like the official API).
+            router or switch controller refuses the model; 503 when `--auto-load-lru` is blocked by busy models; or
+            `ModelLoadError.status` when hot-loading fails.
     """
     body = context.get("body")
     if not isinstance(body, dict):
         raise OpenAIError(400, "The request body must be a JSON object.", code="invalid_body")
-    state = context["engine"].model_metadata()
     model = body.get("model")
     if model is not None and not isinstance(model, str):
         raise OpenAIError(400, "`model` must be a string.", code="invalid_type", parameter="model")
+    try:
+        engine = resolve_context_engine(context, model)
+    except ModelNotLoadedError as not_loaded:
+        raise OpenAIError(404, str(not_loaded), code="model_not_found") from not_loaded
+    except ModelSwitchInProgress as switch_busy:
+        raise _blocked_error(str(switch_busy), isinstance(switch_busy, ServerStopping)) from switch_busy
+    except ModelLoadError as load_error:
+        raise _model_load_error(load_error) from load_error
+    state = engine.model_metadata()
     refusal = context["switch"].refuse_model(model, state) if model is not None else None
     if refusal is not None:
         raise OpenAIError(404, refusal, code="model_not_found")
     return body, state["model"]
 
 
-def _ler_pdf(part: dict, reader: MediaReader) -> Piece:
+def _read_pdf(part: dict, reader: MediaReader) -> Piece:
     """Read a `file` or `input_file` part, with the fields in it or inside `file`.
 
     @param part Content part.
@@ -243,7 +269,7 @@ def _read_media_part(part: dict, reader: MediaReader) -> Piece:
     """
     kind = part["type"]
     if kind in ("file", "input_file"):
-        return _ler_pdf(part, reader)
+        return _read_pdf(part, reader)
     if kind == "image":
         raise MediaRefusal("use `image_url` or `input_image` for images")
     if kind in ("video_url", "video"):
@@ -281,6 +307,8 @@ def translate_media_part(part: dict, path: str, reader: MediaReader) -> Piece:
         raise OpenAIError(400, f"`{path}`: {error}.", code=code, parameter=path) from error
     except InvalidRequest as refusal:
         raise refusal_error(refusal.event(), path) from refusal
+    except ModelSwitchInProgress as switch:
+        raise _blocked_error(str(switch), isinstance(switch, ServerStopping)) from switch
     except Exception as error:
         raise engine_error(f"Engine failure while preparing media: {type(error).__name__}: {error}") from error
 
@@ -328,13 +356,28 @@ def read_content(content: Any, parameter: str, accept_null: bool = False,
     return join_parts(pieces, "")
 
 
+def ler_argumentos_historicos(argumentos: Any, campo: str) -> dict:
+    """Read a historical call without hiding duplicate keys or rounding numbers."""
+    try:
+        objeto = {} if argumentos is None or argumentos == "" else _read_json(argumentos)
+    except (TypeError, ValueError):
+        objeto = None
+    if not isinstance(objeto, dict):
+        raise OpenAIError(400, f"`{campo}` must be a JSON string of an object.", code="invalid_value", parameter=campo)
+    defeito = _defect(objeto)
+    if defeito is not None:
+        motivo = f"invalid Unicode: {defeito}" if defeito.startswith("an unpaired Unicode surrogate") else f"contains {defeito}"
+        raise OpenAIError(400, f"`{campo}` {motivo}.", code="invalid_value", parameter=campo)
+    return objeto
+
+
 def structured_calls(calls: Any, parameter: str) -> list[dict]:
     """Translate the `tool_calls` of an assistant message.
 
     @param calls Value of `tool_calls`.
     @param parameter Path of the field, for the message.
     @return `[{"id", "name", "arguments": dict}]`. Absent or empty `arguments` count as an empty object.
-    @throws OpenAIError 400 for a malformed call, or arguments that are not the JSON of an object.
+    @throws OpenAIError 400 for a malformed call or invalid arguments.
     @llmdoc `validate_history` checks ids and names later.
     """
     if not isinstance(calls, list):
@@ -345,14 +388,7 @@ def structured_calls(calls: Any, parameter: str) -> list[dict]:
         if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
             raise OpenAIError(400, f"`{path}` must be an object with `function`.", code="invalid_type",
                               parameter=path)
-        arguments = call["function"].get("arguments")
-        try:
-            arguments = {} if arguments is None or arguments == "" else json.loads(arguments)
-        except (TypeError, ValueError, RecursionError):
-            arguments = None
-        if not isinstance(arguments, dict):
-            raise OpenAIError(400, f"`{path}.function.arguments` must be a JSON string of an object.",
-                              code="invalid_value", parameter=f"{path}.function.arguments")
+        arguments = ler_argumentos_historicos(call["function"].get("arguments"), f"{path}.function.arguments")
         output.append({"id": call.get("id"), "name": call["function"].get("name"), "arguments": arguments})
     return output
 
@@ -759,8 +795,12 @@ def check_in_engine(engine: Engine, request: Request) -> None:
         engine.check_request(request)
     except InvalidRequest as refusal:
         raise refusal_error(refusal.event()) from refusal
+    except ModelNotLoadedError as not_loaded:
+        raise OpenAIError(404, str(not_loaded), code="model_not_found") from not_loaded
     except ModelSwitchInProgress as switch:
         raise _blocked_error(str(switch), isinstance(switch, ServerStopping)) from switch
+    except ModelLoadError as load_error:
+        raise _model_load_error(load_error) from load_error
     except ValueError as error:
         raise OpenAIError(400, f"Invalid request: {error}", code="invalid_value") from error
     except Exception as error:
@@ -790,10 +830,13 @@ class Generation:
         @throws OpenAIError 503 when it is blocked by a switch or by the stop of the server.
         """
         try:
-            self.origin = open_generation(context["engine"], request,
-                                          None if stream else context.get("client_disconnected"))
+            self.origin = open_generation(context['engine'], request, context.get('client_disconnected'))
+        except ModelNotLoadedError as not_loaded:
+            raise OpenAIError(404, str(not_loaded), code="model_not_found") from not_loaded
         except ModelSwitchInProgress as error:
             raise _blocked_error(str(error), isinstance(error, ServerStopping)) from error
+        except ModelLoadError as load_error:
+            raise _model_load_error(load_error) from load_error
         self.prompt_tokens = 0
         self.reused = 0
         self.output_tokens = 0
@@ -826,6 +869,8 @@ class Generation:
                     return
                 elif kind == "error":
                     message = event.get("message", "no message")
+                    if event.get('reason') == 'invalid_tool_call':
+                        raise OpenAIError(422, message, 'model_output_error', code='invalid_tool_call')
                     if event.get("invalid_request") is True:
                         raise refusal_error(event)
                     if event.get("model_switch") is True:
@@ -851,7 +896,9 @@ class Generation:
         if reason not in _END_REASON:
             raise engine_error(f"The engine finished with an unknown reason `{reason}`.")
         self.reason = _END_REASON[reason]
+        self._multiple_attempts = bool(event.get('multiple_attempts'))
         self.output_tokens = int(event.get("output_tokens", 0))
+        self.visible_output_tokens = int(event.get('visible_output_tokens', self.output_tokens))
         self.prompt_tokens, self.reused = resolve_prompt_tokens(self.prompt_tokens, self.reused, event)
         self.metrics = dict(event.get("metrics") or {})
         detail = event.get("real_engine") or {}
@@ -879,6 +926,11 @@ class Generation:
         ttft_ms = metrics.get("ttft_ms")
         if ttft_ms is None and self._first_delta is not None:
             ttft_ms = (self._first_delta - self._start) * 1000.0
+        if self._multiple_attempts:
+            # Public TTFT includes discarded generations; it is not a prefill duration.
+            return {'prompt_n': new_items, 'cache_n': self.reused, 'predicted_n': self.output_tokens,
+                    'ttft_ms': round(ttft_ms, 2) if ttft_ms is not None else None,
+                    'prompt_ms': None, 'predicted_ms': None, 'prompt_per_second': None, 'predicted_per_second': None}
         prompt_ms = ttft_ms if ttft_ms is not None else 0.0
         prefill = metrics.get("prefill_tok_s")
         if prefill is None and new_items > 0 and prompt_ms > 0:
@@ -943,7 +995,10 @@ class Choices:
         self._stop = threading.Event()
         try:
             for index in range(count):
-                self.generations.append(Generation(context, _numbered_request(request, index), stream))
+                escolha = _numbered_request(request, index)
+                if count > 1 and request.get('tools'):
+                    escolha = EscolhaMultipla(escolha)
+                self.generations.append(Generation(context, escolha, stream))
         except OpenAIError:
             self.close()
             raise
@@ -1245,11 +1300,11 @@ def chat_completions(context: dict) -> dict:
     @llmdoc Everything is validated before the response is opened, so an invalid request is a JSON 400 even with
             `stream: true`.
     """
-    engine = context["engine"]
-    capabilities = engine.capabilities
     ignored: list[str] = []
     try:
         body, model = read_body(context)
+        engine = context["engine"]
+        capabilities = engine.capabilities
         reader = MediaReader(engine, options=read_media_kwargs(body, capabilities, ignored), ignored=ignored)
         system, messages = translate_messages(body.get("messages"), reader, ignored)
         variables = thinking_options(body, capabilities, ignored)
@@ -1267,6 +1322,11 @@ def chat_completions(context: dict) -> dict:
         count = _read_choices(body, capabilities)
         request.update(read_parameters(body, engine, thinking_active(request, capabilities), ignored))
         wanted_logprobs = _read_chat_logprobs(body, capabilities, ignored)
+        if wanted_logprobs is not None and request.get('tools') and any(politicas_ferramentas()):
+            ignored.append('logprobs')
+            if 'top_logprobs' in body:
+                ignored.append('top_logprobs')
+            wanted_logprobs = None
         if wanted_logprobs is not None:
             request["logprobs"] = wanted_logprobs
         response_format = read_response_format(body, capabilities, ignored)
@@ -1277,6 +1337,8 @@ def chat_completions(context: dict) -> dict:
         choices = Choices(context, request, stream, count)
     except OpenAIError as error:
         return error_response(error)
+    finally:
+        release_context_leases(context)
 
     created, headers = int(time.time()), ignored_headers(ignored)
     with_logprobs = wanted_logprobs is not None
@@ -1474,11 +1536,11 @@ def completions(context: dict) -> dict:
             defaults of an answer without thinking. In the others the text goes as a single `user` message, with the
             default thinking of the engine.
     """
-    engine = context["engine"]
-    capabilities = engine.capabilities
     ignored: list[str] = []
     try:
         body, model = read_body(context)
+        engine = context["engine"]
+        capabilities = engine.capabilities
         identifier = f"cmpl-{uuid.uuid4().hex}"
         (prompt, suffix), wanted_logprobs = _legacy_prompt(body, engine), _read_logprobs(body, engine)
         if capabilities.raw_prompt:
@@ -1504,6 +1566,8 @@ def completions(context: dict) -> dict:
         choices = Choices(context, request, stream, best_of)
     except OpenAIError as error:
         return error_response(error)
+    finally:
+        release_context_leases(context)
 
     created, headers = int(time.time()), ignored_headers(ignored)
     with_logprobs = wanted_logprobs is not None
@@ -1524,27 +1588,103 @@ def models(context: dict) -> dict:
     """Answer `GET /v1/models`.
 
     @param context Route context.
-    @return Models of the switch controller.
+    @return Models of the switch controller, marking all co-resident loaded models with `active: true, loaded: true`.
     @throws Exception A failure of `state()`, which the core answers with 500: listing a model as active without knowing
             the engine would be a lie.
     """
-    items = context["switch"].openai_models(context["engine"].state())
+    state = context["engine"].state()
+    items = context["switch"].openai_models(state)
+    if state.get("multi_engine") is True and isinstance(state.get("loaded_models"), list):
+        loaded_ids = [m for m in state["loaded_models"] if isinstance(m, str) and m]
+        loaded_lower = {m.lower(): m for m in loaded_ids}
+        seen_lower: set[str] = set()
+        enriched: list[dict[str, Any]] = []
+        for item in items:
+            copy_item = dict(item)
+            item_id = str(copy_item.get("id") or "")
+            if item_id.lower() in loaded_lower:
+                copy_item["active"] = True
+                copy_item["loaded"] = True
+                seen_lower.add(item_id.lower())
+            else:
+                copy_item.setdefault("loaded", False)
+            enriched.append(copy_item)
+        for mid in loaded_ids:
+            if mid.lower() not in seen_lower:
+                enriched.append({"id": mid, "object": "model", "created": 0, "owned_by": "local",
+                                 "active": True, "loaded": True})
+        items = enriched
     return {"status": 200, "headers": {}, "json": {
         "object": "list", "data": items}}
+
+
+def _can_expose_health_models(context: dict) -> bool:
+    """Say whether `/health` may publish loaded model names and per-model state details.
+
+    @param context Route context.
+    @return True when the server requires no token, or when the request carries valid authentication.
+    """
+    policy = context.get("policy")
+    token_required = bool(getattr(policy, "token", None))
+    if "authenticated" in context:
+        return not token_required or bool(context["authenticated"])
+    if not token_required:
+        return True
+    headers = context.get("headers") or {}
+    return bool(
+        policy.headers_match(
+            headers.get("authorization") or headers.get("Authorization"),
+            headers.get("x-api-key") or headers.get("X-API-Key"),
+        )
+    )
 
 
 def health(context: dict) -> dict:
     """Answer `GET /health`.
 
     @param context Route context.
-    @return 200 with `status`, `engine` (state) and `queue`; 503 when the engine is in error or cannot tell its
-            state.
+    @return 200 with `status`, `engine` (state) and `queue` (plus per-model health on `MultiEngineRouter` when no token
+            is configured or the caller is authenticated); 503 when an engine is in error or cannot tell its state.
     """
+    expose_models = _can_expose_health_models(context)
     try:
         state = context["engine"].state()
     except Exception as error:
-        return error_response(OpenAIError(503, f"Engine unavailable: {error}", kind="server_error",
-                                           code="engine_unavailable"))
+        mensagem = f"Engine unavailable: {error}" if expose_models else "Engine unavailable."
+        return error_response(OpenAIError(503, mensagem, kind="server_error", code="engine_unavailable"))
+    if state.get("multi_engine") is True and isinstance(state.get("models_state"), dict):
+        per_model: dict[str, dict[str, Any]] = {}
+        for mid, m_state in state["models_state"].items():
+            is_err = m_state.get("state") == "error"
+            per_model[mid] = {
+                "status": "error" if is_err else "ok",
+                "engine": m_state.get("state"),
+                "queue": m_state.get("queue", 0),
+                "in_flight": m_state.get("in_flight", 0),
+            }
+        unhealthy = [mid for mid, info in per_model.items() if info["status"] == "error"]
+        if unhealthy or state["state"] == "error":
+            if not expose_models:
+                err_body = OpenAIError(
+                    503, "The engine is in an error state.", kind="server_error", code="engine_unavailable"
+                ).body()
+                return {
+                    "status": 503,
+                    "headers": {},
+                    "json": {**err_body, "status": "error", "engine": "error", "queue": state.get("queue", 0)},
+                }
+            msg = (f"Models in an error state: {', '.join(unhealthy)}."
+                   if unhealthy else "The engine router is in an error state (no loaded models).")
+            err_body = OpenAIError(503, msg, kind="server_error", code="engine_unavailable").body()
+            return {"status": 503, "headers": {}, "json": {
+                **err_body, "status": "error", "engine": "error", "queue": state.get("queue", 0),
+                "loaded_models": list(per_model.keys()), "models": per_model}}
+        if not expose_models:
+            return {"status": 200, "headers": {}, "json": {
+                "status": "ok", "engine": state["state"], "queue": state.get("queue", 0)}}
+        return {"status": 200, "headers": {}, "json": {
+            "status": "ok", "engine": state["state"], "queue": state.get("queue", 0),
+            "loaded_models": list(per_model.keys()), "models": per_model}}
     if state["state"] == "error":
         return error_response(OpenAIError(503, "The engine is in an error state.", kind="server_error",
                                            code="engine_unavailable"))

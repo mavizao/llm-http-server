@@ -29,7 +29,7 @@ import zlib
 from dataclasses import dataclass
 from typing import Any, BinaryIO
 
-from .pdf_scan import find_scanned_pages
+from .pdf_scan import MAX_CONTENT_BYTES, find_scanned_pages
 
 ATTACHMENT_LIMIT_BYTES = 25 * 1024 * 1024
 STREAM_DECOMPRESSION_LIMIT_BYTES = 16 * 1024 * 1024
@@ -37,7 +37,9 @@ PDF_OUTPUT_LIMIT_BYTES = ATTACHMENT_LIMIT_BYTES
 PDFTOTEXT_STDERR_LIMIT_BYTES = 4 * 1024
 PDFTOTEXT_TIMEOUT_S = 30.0
 MIN_ALNUM_TEXT_PAGE = 40
-"""A page with fewer letters and digits than this has no useful text: only a page number or a header."""
+"""Below this, even a drawing or chart can be more useful than the extracted text."""
+MAXIMO_ALFANUMERICO_CARIMBO = 200
+COBERTURA_MINIMA_DIGITALIZACAO = 0.80
 UNREAD_PAGE_NOTE = "[Note: this page has no text layer and was not read.]"
 UNREAD_IMAGE_NOTE = "[Note: only the text above was read; any image or drawing on this page was not.]"
 """Notes that take the place of a scanned page when only the text of the file is used."""
@@ -138,42 +140,93 @@ def _large_pdf_error() -> AttachmentError:
     return AttachmentError(422, f"extracted PDF text exceeds the {PDF_OUTPUT_LIMIT_BYTES // (1024 * 1024)} MiB safety limit")
 
 
-def _pypdf_pages(data: bytes) -> list[str]:
-    """Extract the text of each page with `pypdf`.
+def _cobre_folha(matriz: tuple[float, ...], caixa: Any) -> bool:
+    """Check the visible area of an axis-aligned image, including quarter turns."""
+    a, b, c, d, x, y = matriz
+    if not ((abs(b) < 0.001 and abs(c) < 0.001) or (abs(a) < 0.001 and abs(d) < 0.001)):
+        return False
+    esquerda, baixo, direita, alto = map(float, caixa)
+    largura = min(direita, x + max(a, 0) + max(c, 0)) - max(esquerda, x + min(a, 0) + min(c, 0))
+    altura = min(alto, y + max(b, 0) + max(d, 0)) - max(baixo, y + min(b, 0) + min(d, 0))
+    return (direita > esquerda and alto > baixo and largura > 0 and altura > 0
+            and largura * altura >= COBERTURA_MINIMA_DIGITALIZACAO * (direita - esquerda) * (alto - baixo))
 
-    @param data PDF bytes.
-    @return Text of each page, empty for a page without text.
-    @throws ImportError `pypdf` is not installed. AttachmentError 422 for a protected, corrupted or oversized file.
-    """
+
+def _tem_imagem_de_folha(pagina: Any) -> bool | None:
+    """Check image placements without rendering. None means the content exceeds the inspection limit."""
+    from pypdf import Transformation
+
+    fluxo = pagina.get_contents()
+    if fluxo is None:
+        return False
+    if len(fluxo.get_data()) > MAX_CONTENT_BYTES:
+        return None
+    recursos = pagina.get("/Resources")
+    objetos = recursos.get_object().get("/XObject") if recursos is not None else None
+    objetos = objetos.get_object() if objetos is not None else {}
+    matriz = Transformation()
+    recortado = False
+    pilha = []
+    for operandos, operador in fluxo.operations:
+        if operador == b"q":
+            pilha.append((matriz, recortado))
+        elif operador == b"Q" and pilha:
+            matriz, recortado = pilha.pop()
+        elif operador == b"cm" and len(operandos) == 6:
+            matriz = Transformation(tuple(map(float, operandos))).transform(matriz)
+        elif operador in (b"W", b"W*"):
+            recortado = True
+        elif not recortado and operador in (b"Do", b"INLINE IMAGE") and _cobre_folha(matriz.ctm, pagina.cropbox):
+            if operador == b"INLINE IMAGE":
+                return True
+            if operandos and operandos[0] in objetos and objetos[operandos[0]].get_object().get("/Subtype") == "/Image":
+                return True
+    return False
+
+
+def _pypdf_pages(data: bytes) -> tuple[list[str], tuple[int, ...], tuple[int, ...]]:
+    """Return page text, pages with full-page images and sparse pages too large to inspect."""
     import pypdf  # optional dependency
+    from pypdf.errors import DependencyError, FileNotDecryptedError
 
+    erro_dependencia = 'AES-encrypted PDF support requires the "llm-http-server[pdf]" extra'
     try:
         reader = pypdf.PdfReader(io.BytesIO(data))
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise AttachmentError(422, PROTECTED_PDF_MESSAGE)
+        total = len(reader.pages)
+    except AttachmentError:
+        raise
+    except DependencyError as error:
+        raise AttachmentError(422, erro_dependencia) from error
+    except FileNotDecryptedError as error:
+        raise AttachmentError(422, PROTECTED_PDF_MESSAGE) from error
     except Exception as error:
         raise AttachmentError(422, f"could not read the PDF: {error}") from error
-    if reader.is_encrypted:
-        try:
-            is_open = bool(reader.decrypt(""))
-        except Exception as error:
-            raise AttachmentError(422, PROTECTED_PDF_MESSAGE) from error
-        if not is_open:
-            raise AttachmentError(422, PROTECTED_PDF_MESSAGE)
-    try:
-        total = len(reader.pages)
-    except Exception as error:
-        raise AttachmentError(422, f"invalid PDF page structure: {error}") from error
     pages: list[str] = []
+    carimbadas: list[int] = []
+    incertas: list[int] = []
     accumulated = 0
     for index in range(total):
         try:
-            text = (reader.pages[index].extract_text() or "").strip()
+            pagina = reader.pages[index]
+            text = (pagina.extract_text() or "").strip()
+            letras = sum(map(str.isalnum, text))
+            if MIN_ALNUM_TEXT_PAGE <= letras <= MAXIMO_ALFANUMERICO_CARIMBO:
+                imagem = _tem_imagem_de_folha(pagina)
+                if imagem is None:
+                    incertas.append(index + 1)
+                elif imagem:
+                    carimbadas.append(index + 1)
+        except DependencyError as error:
+            raise AttachmentError(422, erro_dependencia) from error
         except Exception as error:
-            raise AttachmentError(422, f"failed to extract text from PDF page {index + 1}: {error}") from error
+            raise AttachmentError(422, f"failed to read PDF page {index + 1}: {error}") from error
         pages.append(text)
         accumulated += len(text.encode("utf-8", errors="replace"))
         if accumulated > PDF_OUTPUT_LIMIT_BYTES:
             raise _large_pdf_error()
-    return pages
+    return pages, tuple(carimbadas), tuple(incertas)
 
 
 def _drain(stream: BinaryIO, limit: int, target: bytearray, on_overflow=None) -> None:
@@ -326,10 +379,8 @@ def _pure_python_pages(data: bytes) -> list[str]:
 
     @param data PDF bytes.
     @return One text per page, as far as the streams can be matched to pages.
-    @throws AttachmentError 422 for a protected file or one whose text is too large.
+    @throws AttachmentError 422 when the text is too large. The caller checks the trailer for encryption first.
     """
-    if b"/Encrypt" in data:
-        raise AttachmentError(422, PROTECTED_PDF_MESSAGE)
     total = max(1, len(re.findall(rb"/Type\s*/Page\b", data)))
     texts: list[str] = []
     accumulated = 0
@@ -360,38 +411,66 @@ def _pure_python_pages(data: bytes) -> list[str]:
     return texts[:total - 1] + ["\n".join(texts[total - 1:])]
 
 
-def _extract_pdf_pages(data: bytes) -> tuple[list[str], str]:
-    """Extract the text of each page with the best extractor available.
+def _trailer_criptografado(dados: bytes) -> bool:
+    """Look for encryption metadata in the trailer or xref stream dictionary, never in page streams."""
+    fim = dados.rfind(b"%%EOF")
+    marcador = dados.rfind(b"startxref", 0, fim) if fim >= 0 else -1
+    if marcador < 0:
+        return False
+    referencia = re.compile(rb"\s+([0-9]{1,10})\s*").fullmatch(dados, marcador + len(b"startxref"), fim)
+    if referencia is None:
+        return False
+    inicio = int(referencia[1])
+    if inicio >= marcador:
+        return False
+    if re.compile(rb"xref\s").match(dados, inicio, marcador):
+        trailer = re.compile(rb"(?<![^\r\n])[ \t]*trailer\s*<<").search(dados, inicio, marcador)
+        if trailer is None:
+            return False
+        inicio = trailer.end()
+    else:
+        cabecalho = re.compile(rb"[0-9]+\s+[0-9]+\s+obj\s*<<").match(dados, inicio, marcador)
+        if cabecalho is None:
+            return False
+        fluxo = re.compile(rb"(?<=[\s>])stream\r?\n").search(dados, cabecalho.end(), marcador)
+        if fluxo is None:
+            return False
+        inicio, marcador = cabecalho.end(), fluxo.start()
+    chave = rb"/(?:E|#45)(?:n|#6[eE])(?:c|#63)(?:r|#72)(?:y|#79)(?:p|#70)(?:t|#74)(?=[\s%<])"
+    return re.compile(chave).search(dados, inicio, marcador) is not None
 
-    @param data PDF bytes.
-    @return (text of each page, extractor name).
-    @throws AttachmentError 422 when the content is not a readable PDF.
-    """
+
+def _extract_pdf_pages(data: bytes) -> tuple[list[str], str, tuple[int, ...], tuple[int, ...]]:
+    """Return page texts, extractor name, confirmed scans and pages too large to inspect."""
     if not data.lstrip().startswith(b"%PDF-"):
         raise AttachmentError(422, "file with the .pdf extension has no valid PDF signature")
     try:
-        return _pypdf_pages(data), "pypdf"
+        paginas, carimbadas, incertas = _pypdf_pages(data)
+        return paginas, "pypdf", carimbadas, incertas
     except ImportError:
         pass
+    if _trailer_criptografado(data):
+        raise AttachmentError(422, 'encrypted PDF support requires the "llm-http-server[pdf]" extra')
     pages = _pdftotext_pages(data)
     if pages is not None:
-        return pages, "pdftotext"
-    return _pure_python_pages(data), "internal"
+        return pages, "pdftotext", (), ()
+    return _pure_python_pages(data), "internal", (), ()
 
 
 @dataclass(frozen=True)
 class PdfContent:
     """Text of a PDF and which of its pages are scanned.
 
-    @llmdoc `pages` has the text of each page, empty for a page without any. `scanned_pages` has the numbers, starting at 1, of
-            the pages without useful text that draw something, such as a scan or a chart, in a file that also has pages with
-            useful text; it is empty in every other file. `is_scanned` says that the whole file is a scanned document.
+    @llmdoc `pages` has the text of each page, empty for a page without any. `scanned_pages` lists the page numbers,
+            starting at 1, that may need an image. `is_scanned` says no nonblank page can be read as text alone.
+            Without pypdf, an entirely textless file is assumed to need visual reading.
     """
 
     pages: list[str]
     scanned_pages: tuple[int, ...]
     is_scanned: bool
     extractor: str
+    incertas: tuple[int, ...] = ()
 
     def text(self) -> str:
         """Join the pages, with a `--- Page N ---` heading when there is more than one.
@@ -399,8 +478,9 @@ class PdfContent:
         @return Single text, without the blank pages and with a note in each scanned page of `scanned_pages`.
         """
         blocks = []
+        conjunto = set(self.scanned_pages)
         for number, text in enumerate(self.pages, start=1):
-            if number in self.scanned_pages:
+            if number in conjunto:
                 text = f"{text}\n{UNREAD_IMAGE_NOTE}" if text else UNREAD_PAGE_NOTE
             if text:
                 blocks.append(f"--- Page {number} ---\n{text}" if len(self.pages) > 1 else text)
@@ -410,19 +490,20 @@ class PdfContent:
         """Write what goes to the model for each page when the engine reads the scanned ones.
 
         @param header Text before the first page, such as `[PDF: name]` and a line break.
-        @return Value of `Media.page_texts`: the heading and the text of a page with text, only the heading of a scanned one,
-                whose image comes after it, and an empty text for a blank one.
+        @return Value of `Media.page_texts`: the heading and text of a page with extracted text, only the heading of a
+                confirmed scan, and an empty text for a blank one. Pages in `incertas` keep their text alongside the image.
         """
         blocks = []
         before = f"\n{header}"
+        conjunto = set(self.scanned_pages)
+        confirmadas = conjunto.difference(self.incertas)
         for number, text in enumerate(self.pages, start=1):
-            is_scanned = number in self.scanned_pages
-            if not text and not is_scanned:
+            if not text and number not in conjunto:
                 blocks.append("")
                 continue
-            blocks.append(f"{before}--- Page {number} ---\n{'' if is_scanned else text}")
+            blocks.append(f"{before}--- Page {number} ---\n{'' if number in confirmadas else text}")
             before = "\n\n"
-        if self.pages[-1] and len(self.pages) not in self.scanned_pages:
+        if self.pages[-1] and len(self.pages) not in confirmadas:
             blocks[-1] += "\n"
         return tuple(blocks)
 
@@ -431,24 +512,28 @@ def read_pdf(data: bytes) -> PdfContent:
     """Extract the text of a PDF and find its scanned pages.
 
     @param data PDF bytes.
-    @return Content of the file. A file is mixed when at least one page has useful text and another is scanned. Of the others, a
-            file with at least half of the pages without useful text is a scanned document.
+    @return Content of the file. Blank pages do not count as scans or as usable text.
     @throws AttachmentError 422 when the content is not a readable PDF.
-    @llmdoc Without `pypdf` nothing tells what a page draws, and every page without useful text counts as scanned in a file that
-            also has useful text. The internal extractor does not know which page a text came from, so it never points at one.
+    @llmdoc Without pypdf, pdftotext cannot tell blank pages from scans. The fallback marks empty pages beside extracted
+            text and sparse pages beside substantial text as possibly scanned, without discarding the extracted text.
     """
     if not data:
         raise AttachmentError(422, "empty file")
-    pages, extractor = _extract_pdf_pages(data)
-    without_text = [number for number, text in enumerate(pages, start=1)
-                    if sum(map(str.isalnum, text)) < MIN_ALNUM_TEXT_PAGE]
-    scanned: tuple[int, ...] = ()
-    if 0 < len(without_text) < len(pages) and extractor != "internal":
-        try:
-            scanned = find_scanned_pages(data, pages, without_text)
-        except ImportError:
-            scanned = tuple(without_text)
-    return PdfContent(pages, scanned, not scanned and len(without_text) * 2 >= len(pages), extractor)
+    pages, extractor, carimbadas, incertas = _extract_pdf_pages(data)
+    candidatas = [numero for numero, texto in enumerate(pages, start=1)
+                  if sum(map(str.isalnum, texto)) < MIN_ALNUM_TEXT_PAGE]
+    if extractor != "pypdf":
+        tem_texto = any(pages)
+        suspeitas = ()
+        if extractor == "pdftotext" and tem_texto:
+            suspeitas = tuple(candidatas if len(candidatas) < len(pages) else
+                              (numero for numero, texto in enumerate(pages, start=1) if not texto))
+        return PdfContent(pages, suspeitas, not tem_texto, extractor, suspeitas)
+    digitalizadas = carimbadas + (find_scanned_pages(data, pages, candidatas) if candidatas else ())
+    conjunto = set(digitalizadas)
+    somente_imagens = bool(digitalizadas) and not any(texto and numero not in conjunto
+                                                    for numero, texto in enumerate(pages, start=1))
+    return PdfContent(pages, tuple(sorted(digitalizadas + incertas)), somente_imagens, extractor, incertas)
 
 
 def _decode_text(data: bytes) -> str:
@@ -483,8 +568,8 @@ def extract_attachment(body: Any) -> dict[str, Any]:
     @param body JSON object with `name` and `content_base64`.
     @return Text and metadata (`name`, `category`, `extension`, `language`, `size_bytes`, `pages`, `scanned_pages`, `characters`, `original_characters`, `truncated`, `estimated_tokens`, `extractor`, `text`).
     @throws AttachmentError With the HTTP status of the answer.
-    @llmdoc `truncated` is always false and stays in the answer for the clients that read it. `scanned_pages` counts the scanned
-            pages of a PDF that also has text, each with a note in `text`: a client whose model reads them sends the file itself.
+    @llmdoc `truncated` is always false and stays in the answer for the clients that read it. `scanned_pages` counts the pages
+            that require an image, each with a note in `text`: a client whose model reads them sends the file itself.
     """
     if not isinstance(body, dict):
         raise AttachmentError(400, "the JSON body must be an object with name and content_base64")
@@ -500,10 +585,14 @@ def extract_attachment(body: Any) -> dict[str, Any]:
     pages, scanned_pages = None, 0
     if is_pdf:
         content = read_pdf(data)
+        if not any(content.pages):
+            if content.is_scanned:
+                raise AttachmentError(422, "PDF without extractable text (it may be a scanned image document)")
+            raise AttachmentError(422, "PDF contains no readable text or visible page content")
         pages, scanned_pages, extractor, text = (len(content.pages), len(content.scanned_pages), content.extractor,
                                                  content.text())
-        if not text:
-            raise AttachmentError(422, "PDF without extractable text (it may be a scanned image document)")
+        if len(text.encode("utf-8", errors="replace")) > PDF_OUTPUT_LIMIT_BYTES:
+            raise _large_pdf_error()
         category, language = "pdf", "text"
     else:
         text, extractor = _decode_text(data), "text"

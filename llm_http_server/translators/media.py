@@ -337,8 +337,11 @@ class MediaReader:
             raise MediaRefusal(error.message) from error
         if content.is_scanned:
             self.require("pdf")
-            return self._deliver("pdf", mime, data, name, options)
+            if not content.scanned_pages or len(content.scanned_pages) == len(content.pages):
+                return self._deliver("pdf", mime, data, name, options)
         text = content.text()
+        if not text:
+            raise MediaRefusal("PDF contains no readable text or visible page content")
         self._pdf_text += len(text.encode("utf-8", errors="replace"))
         if self._pdf_text > PDF_OUTPUT_LIMIT_BYTES:
             raise MediaRefusal(f"the text of the PDF files exceeds the {PDF_OUTPUT_LIMIT_BYTES // MIB} MiB limit of a "

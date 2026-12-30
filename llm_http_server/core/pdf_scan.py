@@ -39,7 +39,12 @@ def _is_white(operator: bytes, operands: Sequence[Any]) -> bool:
         return False
     if operator in (b"g", b"G"):
         return values == [1.0]
-    return values in ([1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0])
+    if operator in (b"rg", b"RG"):
+        return values == [1.0, 1.0, 1.0]
+    if operator in (b"k", b"K"):
+        return values == [0.0, 0.0, 0.0, 0.0]
+    # sc/scn may refer to Lab, ICC or a pattern, not device RGB or CMYK.
+    return False
 
 
 class _Ink:
@@ -84,8 +89,10 @@ class _Ink:
             elif operator in _COLORS:
                 is_white = _is_white(operator, operands)
                 white = (white[0], is_white) if _COLORS[operator] else (is_white, white[1])
-            elif operator in _SHOW_TEXT:
-                self.text = True
+            elif operator in _SHOW_TEXT and operands and not self.text:
+                # Empty strings, whitespace and TJ spacing numbers do not put text on the page.
+                fragmentos = operands[-1] if operator == b"TJ" else (operands[-1],)
+                self.text = any(isinstance(fragmento, (str, bytes)) and fragmento.strip() for fragmento in fragmentos)
             elif (operator in _FILL and not white[0] or operator in _STROKE and not white[1]
                   or operator in _FILL_STROKE and not all(white) or operator in (b"sh", b"INLINE IMAGE")):
                 return True
@@ -122,7 +129,9 @@ def _needs_image(page: Any, reader: Any, has_text: bool) -> bool:
     annotations = page.get("/Annots")
     for reference in annotations.get_object() if annotations is not None else ():
         annotation = reference.get_object()
-        if annotation.get("/AP") is not None and annotation.get("/Subtype") not in ("/Link", "/Popup"):
+        # Hidden (bit 2) and NoView (bit 6) appearances are not shown on screen.
+        if (annotation.get("/AP") is not None and annotation.get("/Subtype") not in ("/Link", "/Popup")
+                and not int(annotation.get("/F", 0)) & 0x22):
             return True
     # Spaces are text too, and a page with nothing else is blank.
     return not has_text and ink.text and not page.extract_text()

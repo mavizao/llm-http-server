@@ -5,4 +5,4 @@ An engine implements the classes of `llm_http_server.contract` and hands a `Comp
 @package llm_http_server
 """
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"

@@ -8,7 +8,7 @@ Responsibilities:
   to a call of the last calling assistant message that has no result yet.
 - Interpret the generated text as a stream (`CallParser`): text before a call leaves normally, the call is held
   until it is complete and then becomes a structured event. Invalid Mistral calls are isolated at JSON boundaries;
-  malformed Qwen calls return as text. Both record the reason.
+  malformed Qwen calls return as text only under the legacy permissive policy. Both formats record the reason.
   A well-formed call of a tool that is not in the request leaves as a call, with the reason recorded: the client answers it
   with an error the model can read, while text would end the turn in silence.
   With `single_call` only the first call leaves; the others are dropped, with the reason recorded.
@@ -34,8 +34,8 @@ and `mistral`: `[TOOL_CALLS]NAME[ARGS]{...}`, repeated once per call, or the old
 The `qwen` format does not escape values, so a value may contain the tags. In a call written over several lines, as the
 template does, a closing tag alone in its line always counts, and one in the middle of a line belongs to the value. A call
 written inside a value is nested: its tags do not count. In a call written in one line the first `</tool_call>` ends the call,
-and a `</parameter>` with a quote after it belongs to the value. What is left in doubt returns as text: a call that runs with
-half of its arguments does more harm than one that does not run.
+and a `</parameter>` with a quote after it belongs to the value. Ambiguous calls are not dispatched. Only the permissive
+fallback may return their payload as text.
 
 Values of the `qwen` format: the template writes a string argument as is and the others as JSON. On the way back, type
 `string` (or a schema without a type) stays text, and the other types are read as JSON and checked; a boolean may also be
@@ -52,17 +52,22 @@ while thinking is not taken for a real one.
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import math
+import os
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from enum import Enum
 from typing import Any, Callable, Iterator
 from urllib.parse import unquote
 
 from .reasoning import THINKING_END, MISTRAL_THINKING_END, split_thinking, partial_suffix
 
+AVISO_FERRAMENTA = "The model did not produce a valid tool call. Please retry."
 CALL_OPENING = "<tool_call>"
 CALL_CLOSING = "</tool_call>"
 PARAMETER_OPENING = "<parameter="
@@ -82,11 +87,13 @@ PYTHON_BOOLEANS = {"True": True, "False": False}
 
 _RE_NAME = re.compile(r"[^\s<>]+")
 _RE_FUNCTION = re.compile(r"<function=([^>\n]+)>(.*)</function>", re.DOTALL)
+_RE_FUNCTION_TEXT = re.compile(r'[^\s()<>{}\[\]]+\s*\(')
 _RE_CALL_TAG = re.compile(r"</?tool_call>")
 _RE_VALUE_TAG = re.compile(r"</?tool_call>|</parameter>|<parameter=([^>\n]+)>")
 _RE_CALL_HEADER = re.compile(r"<tool_call>\s*<function=[^>\n]+>")
 _RE_CALL_WITHOUT_ARGUMENTS = re.compile(r"<tool_call>\s*<function=[^>\n]+>\s*</function>\s*")
 _RE_ARGUMENTS_END = re.compile(r"</parameter>\s*</function>\s*")
+_RE_CLOSED_CALL = re.compile(r"(?:</parameter>|<function=[^>\n]+>)\s*</function>\s*</tool_call>")
 _RE_CALL_END_AHEAD = re.compile(r"[ \t]*</function>[ \t]*</tool_call>(?!['\"`\\])")
 _RE_FUNCTION_IN_NEXT_LINE = re.compile(r"\s*\n\s*<function=")
 _RE_FUNCTION_IN_SAME_LINE = re.compile(r"[ \t]*<function=[^>\n]+>")
@@ -107,6 +114,10 @@ class ParseError(ValueError):
     @llmdoc The interpreter records the reason in `diagnostics`, without argument values. Recovery depends on the
             format and on whether the next call boundary is known.
     """
+
+
+class _ReferenciaInvalida(ParseError):
+    """An unresolved reference cannot invalidate a definite sibling in anyOf."""
 
 
 @dataclass(frozen=True)
@@ -145,7 +156,7 @@ def _check_name(name: Any) -> str:
     @return The same name. It may not be in the tools of the request: that is for the client to refuse.
     @throws ParseError Not a string, empty, or with whitespace, `<` or `>`.
     """
-    if not isinstance(name, str) or not _RE_NAME.fullmatch(name):
+    if not isinstance(name, str) or not _RE_NAME.fullmatch(name) or _SUBSTITUTO.search(name):
         raise ParseError(f"invalid function name: {_short_name(str(name))}")
     return name
 
@@ -196,7 +207,7 @@ def validate_tools(tools: Any) -> dict:
         if not isinstance(function, dict):
             raise ValueError(f"tool {index}: expected {{\"type\": \"function\", \"function\": {{...}}}}")
         name = function.get("name")
-        if not isinstance(name, str) or not _RE_NAME.fullmatch(name):
+        if not isinstance(name, str) or not _RE_NAME.fullmatch(name) or _SUBSTITUTO.search(name):
             raise ValueError(f"tool {index}: name must be a non-empty string without spaces, '<' or '>'")
         if name in schemas:
             raise ValueError(f"tool {index}: duplicate name: {name}")
@@ -348,7 +359,8 @@ def _allowed_values(schema: Any) -> list | None:
     return None
 
 
-def _schema_types(schema: Any, nivel: int = 0) -> list[str]:
+def _schema_types(schema: Any, nivel: int = 0, *, raiz: dict | None = None,
+                  limite: list[int] | None = None) -> list[str]:
     """Return the JSON Schema types a parameter schema accepts.
 
     @param schema Parameter schema, or None.
@@ -357,10 +369,26 @@ def _schema_types(schema: Any, nivel: int = 0) -> list[str]:
     @throws ParseError `anyOf`/`oneOf` that is not a list. The schema comes from the client, and this error turns
             the call into text instead of escaping from the generator.
     """
+    if limite is not None:
+        limite[0] -= 1
+        if limite[0] < 0:
+            raise ParseError('schema validation budget exceeded')
     if not isinstance(schema, dict):
         return []
     if nivel > MAX_NESTING:
         raise ParseError("schema union nested too deeply")
+    if raiz is not None and '$ref' in schema and 'type' not in schema:
+        alvo = _referenced(schema['$ref'], raiz)
+        if alvo is None:
+            raise _ReferenciaInvalida('unsupported schema reference')
+        tipos = _schema_types(alvo, nivel + 1, raiz=raiz, limite=limite)
+        if 'type' not in alvo and _allowed_values(alvo) is None:
+            if any(k in alvo for k in ('properties', 'required', 'additionalProperties')) and 'object' not in tipos:
+                tipos.append('object')
+            if 'items' in alvo and 'array' not in tipos:
+                tipos.append('array')
+        if tipos:
+            return tipos
     kind = schema.get("type")
     if isinstance(kind, str):
         return [kind]
@@ -373,14 +401,19 @@ def _schema_types(schema: Any, nivel: int = 0) -> list[str]:
             if _value_type(value) not in types:
                 types.append(_value_type(value))
         return types
-    for key in ("anyOf", "oneOf"):
+    for key in ("anyOf", "oneOf", "allOf"):
         sub_schemas = schema.get(key)
         if sub_schemas is None:
             continue
         if not isinstance(sub_schemas, list):
             raise ParseError(f"schema `{key}` is not a list")
         for sub_schema in sub_schemas:
-            alternativas = _schema_types(sub_schema, nivel + 1)
+            try:
+                alternativas = _schema_types(sub_schema, nivel + 1, raiz=raiz, limite=limite)
+            except _ReferenciaInvalida:
+                if key != 'anyOf':
+                    raise
+                continue
             if isinstance(sub_schema, dict) and "type" not in sub_schema and _allowed_values(sub_schema) is None:
                 # Structural hints coexist with hints from nested unions. They guide Qwen decoding only.
                 if any(k in sub_schema for k in ("required", "properties", "additionalProperties")):
@@ -411,8 +444,10 @@ def _numero(texto: str) -> float | object:
     """Flag lossy decimal round trips without losing the surrounding JSON boundary."""
     valor = float(texto)
     try:
-        if math.isfinite(valor) and Decimal(texto) != Decimal(str(valor)):
-            return _NUMERO_IMPRECISO
+        if math.isfinite(valor):
+            exato = Decimal(texto)
+            if exato != Decimal(str(valor)) or (valor.is_integer() and exato != int(valor)):
+                return _NUMERO_IMPRECISO
     except InvalidOperation:
         return _NUMERO_IMPRECISO
     return valor
@@ -454,7 +489,11 @@ def _defect(value: Any, levels_above: int = 0) -> str | None:
                 return "duplicate JSON keys"
             if isinstance(item, str) and _SUBSTITUTO.search(item):
                 return "an unpaired Unicode surrogate"
-            if isinstance(item, dict) and any(isinstance(k, str) and _SUBSTITUTO.search(k) for k in item):
+            if isinstance(item, dict) and any(not isinstance(k, str) for k in item):
+                return 'a non-string object key'
+            if not isinstance(item, (dict, list, str, int, float, type(None))):
+                return 'a non-JSON value'
+            if isinstance(item, dict) and any(_SUBSTITUTO.search(k) for k in item):
                 return "an unpaired Unicode surrogate in a key"
             if isinstance(item, float) and not math.isfinite(item):
                 return "a non-finite number"
@@ -518,12 +557,80 @@ def _as_integer(value: Any, types: list[str]) -> Any:
     return value
 
 
-def _aceita_valor(valor: Any, schema: Any, nivel: int = 0) -> bool:
-    """Check type and value together in each branch of the supported schema subset."""
+# Only anchored literals and a single ASCII character class with one simple
+# quantifier are safe here. Never run an arbitrary client expression.
+_CLASSE_SIMPLES = re.compile(r'\^\[((?:[a-zA-Z0-9_](?:-[a-zA-Z0-9_])?)+)\]([+*?]?)\$')
+_LITERAL_SIMPLES = re.compile(r'\^([a-zA-Z0-9_ -]*)\$')
+
+
+def _padrao_simples(valor: str, padrao: Any) -> bool | None:
+    """Return None outside the bounded subset, not a negative match."""
+    if not isinstance(padrao, str) or len(padrao) > 256:
+        return None
+    literal = _LITERAL_SIMPLES.fullmatch(padrao)
+    if literal:
+        return valor == literal[1]
+    classe = _CLASSE_SIMPLES.fullmatch(padrao)
+    if not classe:
+        return None
+    corpo, repeticao = classe.groups()
+    if (not valor and repeticao in ('', '+')) or (len(valor) > 1 and repeticao in ('', '?')):
+        return False
+    permitidos = set()
+    for inicio, fim in re.findall(r'([a-zA-Z0-9_])(?:-([a-zA-Z0-9_]))?', corpo):
+        if fim and fim < inicio:
+            return None
+        permitidos.update(range(ord(inicio), ord(fim or inicio) + 1))
+    return all(ord(c) in permitidos for c in valor)
+
+
+class _Padrao(Enum):
+    # A single candidate can pass the supported subset. Two competing
+    # candidates need proof of exclusivity before changing a decoded value.
+    POSSIVEL = 'possible'
+    AMBIGUO = 'ambiguous'
+
+
+def _aceita_valor(valor: Any, schema: Any, nivel: int = 0, *, raiz: dict | None = None,
+                  limite: list[int] | None = None, validados: set[tuple[int, int, int, bool]] | None = None) -> bool:
+    """Do not coerce a decoded value when exclusivity cannot be determined."""
+    resultado = _avaliar_ramo(valor, schema, nivel, raiz, limite if limite is not None else [100000],
+                              validados, False, limite is not None)
+    if resultado is _Padrao.AMBIGUO:
+        raise ParseError('ambiguous schema pattern')
+    return resultado is not False
+
+
+def _avaliar_ramo(valor: Any, schema: Any, nivel: int, raiz: dict | None, limite: list[int] | None,
+                  validados: set[tuple[int, int, int, bool]] | None, discriminar: bool,
+                  exigir: bool = True) -> bool | _Padrao:
+    """Keep undecided alternatives local: a definite sibling can settle the union."""
+    estado: bool | _Padrao = True
     if nivel > MAX_NESTING:
         raise ParseError("schema union nested too deeply")
+    if limite is not None:
+        limite[0] -= 1
+        if limite[0] < 0:
+            raise ParseError('schema validation budget exceeded')
     if not isinstance(schema, dict):
         return schema is not False
+    if raiz is not None and '$ref' in schema:
+        alvo = _referenced(schema['$ref'], raiz)
+        if alvo is None:
+            raise _ReferenciaInvalida('unsupported schema reference')
+        resultado = _avaliar_ramo(valor, alvo, nivel + 1, raiz, limite, validados, discriminar, exigir)
+        if resultado is False:
+            return False
+        estado = resultado
+    if 'allOf' in schema:
+        if not isinstance(schema['allOf'], list):
+            raise ParseError('schema `allOf` is not a list')
+        for ramo in schema['allOf']:
+            resultado = _avaliar_ramo(valor, ramo, nivel + 1, raiz, limite, validados, discriminar, exigir)
+            if resultado is False:
+                return False
+            if resultado is not True and estado is not _Padrao.AMBIGUO:
+                estado = resultado
     # Validate the declared type at this level. A union is checked branch by branch below;
     # the type hints used to decode Qwen text need not cover every value of an untyped branch.
     tipos = _schema_types(schema) if "type" in schema else []
@@ -533,17 +640,52 @@ def _aceita_valor(valor: Any, schema: Any, nivel: int = 0) -> bool:
         obrigatorios = schema.get("required", [])
         if not isinstance(obrigatorios, list) or not all(isinstance(k, str) for k in obrigatorios):
             raise ParseError("invalid required fields in schema")
-        if any(k not in valor for k in obrigatorios):
+        if exigir and any(k not in valor for k in obrigatorios):
             return False
         propriedades = schema.get("properties", {})
         if not isinstance(propriedades, dict):
             raise ParseError("invalid properties in schema")
         for nome, item in valor.items():
             campo = propriedades.get(nome, schema.get("additionalProperties", True))
-            if not _aceita_valor(item, campo, nivel + 1):
+            # The direct-call retry replaces scalar strings, never mutates containers.
+            # Both the original arguments and the schema stay alive across the retry.
+            chave_campo = None
+            if validados is not None and isinstance(item, (dict, list)):
+                chave_campo = (id(item), id(campo), nivel, discriminar)
+                if chave_campo in validados:
+                    # A hit skips descendants, not the visit to this field.
+                    if limite is not None:
+                        limite[0] -= 1
+                        if limite[0] < 0:
+                            raise ParseError('schema validation budget exceeded')
+                    continue
+            resultado = _avaliar_ramo(item, campo, nivel + 1, raiz, limite, None, discriminar, exigir)
+            if resultado is False:
                 return False
+            if resultado is not True:
+                if estado is not _Padrao.AMBIGUO:
+                    estado = resultado
+            elif chave_campo is not None:
+                validados.add(chave_campo)
     if isinstance(valor, list) and isinstance(schema.get("items"), (dict, bool)):
-        if not all(_aceita_valor(item, schema["items"], nivel + 1) for item in valor):
+        for item in valor:
+            resultado = _avaliar_ramo(item, schema['items'], nivel + 1, raiz, limite, None, discriminar, exigir)
+            if resultado is False:
+                return False
+            if resultado is not True and estado is not _Padrao.AMBIGUO:
+                estado = resultado
+    if discriminar and isinstance(valor, str) and 'pattern' in schema:
+        if limite is not None:
+            limite[0] -= len(valor) // 64
+            if limite[0] < 0:
+                raise ParseError('schema validation budget exceeded')
+        corresponde = _padrao_simples(valor, schema['pattern'])
+        if corresponde is False:
+            return False
+        if corresponde is None and estado is True:
+            estado = _Padrao.POSSIVEL
+    if raiz is not None and 'const' in schema and 'enum' in schema:
+        if not isinstance(schema['enum'], list) or not any(_json_equal(valor, x) for x in schema['enum']):
             return False
     permitidos = _allowed_values(schema)
     if permitidos is not None and not any(_json_equal(valor, item) for item in permitidos):
@@ -554,13 +696,44 @@ def _aceita_valor(valor: Any, schema: Any, nivel: int = 0) -> bool:
         ramos = schema[chave]
         if not isinstance(ramos, list):
             raise ParseError(f"schema `{chave}` is not a list")
-        acertos = sum(_aceita_valor(valor, ramo, nivel + 1) for ramo in ramos)
-        if not acertos or (chave == "oneOf" and acertos != 1):
+        exclusivo = chave == 'oneOf'
+        acertos = possiveis = ambiguos = 0
+        referencia = None
+        for ramo in ramos:
+            try:
+                resultado = _avaliar_ramo(valor, ramo, nivel + 1, raiz, limite, validados, discriminar or exclusivo)
+            except _ReferenciaInvalida as erro:
+                if exclusivo:
+                    raise
+                referencia = erro
+                continue
+            acertos += resultado is True
+            if acertos and not exclusivo:
+                break
+            possiveis += resultado is _Padrao.POSSIVEL
+            ambiguos += resultado is _Padrao.AMBIGUO
+        if referencia is not None and not acertos:
+            raise referencia
+        candidatos = acertos + possiveis + ambiguos
+        if not candidatos or (exclusivo and acertos > 1):
             return False
-    return True
+        if exclusivo and (candidatos > 1 or ambiguos):
+            estado = _Padrao.AMBIGUO
+        elif not acertos and estado is not _Padrao.AMBIGUO:
+            estado = _Padrao.POSSIVEL if possiveis else _Padrao.AMBIGUO
+    return estado
 
 
-def convert_value(text: str, schema: Any) -> Any:
+class _DicasQwen(dict):
+    """Additional properties may validate an existing candidate, never invent a new conversion."""
+
+    def __init__(self, opcoes: list, adicionais: list):
+        super().__init__(anyOf=opcoes)
+        self.adicionais = adicionais
+        self.literal: tuple[str, bool] | None = None
+
+
+def convert_value(text: str, schema: Any, *, raiz: dict | None = None, limite: list[int] | None = None) -> Any:
     """Convert the text of a `<parameter=...>` by the schema type.
 
     @param text Value as the model wrote it, without the line breaks the format puts around it.
@@ -572,7 +745,7 @@ def convert_value(text: str, schema: Any) -> Any:
             `enum`/`const`, the first candidate that belongs to them wins. `True` and `False` are read as booleans when the
             schema accepts a boolean and no text.
     """
-    types = _schema_types(schema)
+    types = _schema_types(schema, raiz=raiz, limite=limite if limite is not None else [100000])
     non_text = [kind for kind in types if kind != "string"]
     unknown = [kind for kind in non_text if kind not in JSON_TYPES]
     if unknown:
@@ -597,7 +770,16 @@ def convert_value(text: str, schema: Any) -> Any:
     if not candidates:
         raise ParseError(reason)
     for candidate in candidates:
-        if _aceita_valor(candidate, schema):
+        # Validate decoded containers before preferring them over the literal.
+        # Only the full object can reject a raw string from a union of field hints.
+        if isinstance(schema, _DicasQwen) and candidate is text:
+            return text
+        explicito = _aceita_valor(candidate, schema, raiz=raiz, limite=limite)
+        if (explicito or isinstance(schema, _DicasQwen) and schema.adicionais
+                and _aceita_valor(candidate, {'anyOf': schema.adicionais}, raiz=raiz, limite=limite)):
+            # Keep track of conversions that rely only on additional properties.
+            if isinstance(schema, _DicasQwen) and 'string' in types:
+                schema.literal = (text, explicito)
             return candidate
     raise ParseError("value outside the schema enum/const")
 
@@ -617,18 +799,23 @@ def _referenced(reference: Any, root: Any) -> dict | None:
     return target if isinstance(target, dict) else None
 
 
-def resolve_union(schema: Any, root: Any, _seen: set | None = None, nivel: int = 0) -> Any:
+def resolve_union(schema: Any, root: Any, _seen: set | None = None, nivel: int = 0,
+                  _limite: list[int] | None = None) -> Any:
     """Replace the `$ref` branches of the `anyOf`/`oneOf` of a parameter schema by their targets.
 
     @param schema Parameter schema, or None.
     @param root `parameters` schema of the tool, which holds the definitions.
     @return Copy with the branches in place, or the same schema when it has no union.
     @llmdoc An optional field of Pydantic is a union of `$ref` and `null`; without the target, only `null` would be accepted.
-            Each reference is followed once, so a recursive schema ends. A `$ref` outside a union is left alone.
+            Each reference is followed once per path; siblings share the expansion budget, not their visited targets.
+            A `$ref` outside a union is left alone.
     """
     if nivel > MAX_NESTING:
         raise ParseError("schema union nested too deeply")
-    seen = set() if _seen is None else _seen
+    limite = [100000] if _limite is None else _limite
+    limite[0] -= 1
+    if limite[0] < 0:
+        raise ParseError('schema validation budget exceeded')
     if not isinstance(schema, dict):
         return schema
     for key in ("anyOf", "oneOf"):
@@ -636,18 +823,59 @@ def resolve_union(schema: Any, root: Any, _seen: set | None = None, nivel: int =
             continue
         branches = []
         for branch in schema[key]:
+            seen = set() if _seen is None else _seen.copy()
             while isinstance(branch, dict) and isinstance(branch.get("$ref"), str) and branch["$ref"] not in seen:
                 target = _referenced(branch["$ref"], root)
                 if target is None:
                     break
+                limite[0] -= len(target) + len(branch)
+                if limite[0] < 0 or len(seen) >= MAX_NESTING:
+                    raise ParseError('schema validation budget exceeded')
                 seen.add(branch["$ref"])
                 branch = {**target, **{name: value for name, value in branch.items() if name != "$ref"}}
-            branches.append(resolve_union(branch, root, seen, nivel + 1))
+            branches.append(resolve_union(branch, root, seen, nivel + 1, limite))
         schema = {**schema, key: branches}
     return schema
 
 
-def _parameter_schema(parameter: str, schema: Any, where: str) -> Any:
+def _campos_uniao(schema: Any, raiz: dict, campo: str, limite: list[int], presentes: dict,
+                  nivel: int = 0, discriminar: bool = False) -> Iterator[tuple[Any, bool, bool]]:
+    """Collect conversion hints only. The complete object decides which branch matches."""
+    limite[0] -= 1
+    if limite[0] < 0 or nivel > MAX_NESTING:
+        raise ParseError('schema validation budget exceeded')
+    if not isinstance(schema, dict):
+        return
+    obrigatorios = schema.get('required', [])
+    if not isinstance(obrigatorios, list) or not all(isinstance(k, str) for k in obrigatorios):
+        raise ParseError('invalid required fields in schema')
+    if any(k not in presentes for k in obrigatorios):
+        return
+    propriedades = schema.get('properties')
+    if isinstance(propriedades, dict) and campo in propriedades:
+        yield propriedades[campo], discriminar, False
+    elif nivel and isinstance(schema.get('additionalProperties'), dict):
+        yield schema['additionalProperties'], discriminar, True
+    if '$ref' in schema:
+        alvo = _referenced(schema['$ref'], raiz)
+        if alvo is None:
+            raise _ReferenciaInvalida('unsupported schema reference')
+        yield from _campos_uniao(alvo, raiz, campo, limite, presentes, nivel + 1, discriminar)
+    for chave in ('anyOf', 'oneOf', 'allOf'):
+        ramos = schema.get(chave, [])
+        if not isinstance(ramos, list):
+            raise ParseError('invalid schema union')
+        for ramo in ramos:
+            try:
+                yield from _campos_uniao(ramo, raiz, campo, limite, presentes, nivel + 1,
+                                         discriminar or chave == 'oneOf')
+            except _ReferenciaInvalida:
+                if chave != 'anyOf':
+                    raise
+
+
+def _parameter_schema(parameter: str, schema: Any, where: str, limite: list[int] | None = None,
+                      presentes: dict | None = None, *, inferir: bool = True, texto_qwen: bool = False) -> Any:
     """Find the schema of one parameter of a call.
 
     @param parameter Parameter name.
@@ -659,15 +887,39 @@ def _parameter_schema(parameter: str, schema: Any, where: str) -> Any:
             anything.
     """
     schema = schema or {}
+    raiz = schema
+    vistos = set()
+    while limite is not None and '$ref' in schema and 'properties' not in schema:
+        if id(schema) in vistos or len(vistos) >= MAX_NESTING:
+            raise ParseError('recursive schema reference')
+        vistos.add(id(schema))
+        limite[0] -= 1
+        if limite[0] < 0:
+            raise ParseError('schema validation budget exceeded')
+        schema = _referenced(schema['$ref'], raiz)
+        if schema is None:
+            raise _ReferenciaInvalida('unsupported schema reference')
     properties = schema.get("properties")
     has_properties = isinstance(properties, dict)
     if has_properties and parameter in properties:
-        return resolve_union(properties[parameter], schema)
+        return properties[parameter] if limite is not None else resolve_union(properties[parameter], schema)
+    uniao = any(chave in schema for chave in ('anyOf', 'oneOf', 'allOf'))
+    if limite is not None and uniao and presentes is not None and schema.get('additionalProperties', True) is True:
+        if not inferir and schema.get('additionalProperties', not has_properties) is True:
+            return None
+        opcoes, adicionais = [], []
+        for campo, exclusivo, adicional in _campos_uniao(schema, raiz, parameter, limite, presentes):
+            destino = adicionais if adicional else opcoes
+            destino.append({'oneOf': [campo]} if exclusivo else campo)
+        if opcoes:
+            if not inferir:
+                return None
+            return _DicasQwen(opcoes, adicionais) if texto_qwen else {'anyOf': opcoes}
     additional = schema.get("additionalProperties", not has_properties)
     if additional is True:
         return None
     if isinstance(additional, dict):
-        return resolve_union(additional, schema)
+        return additional if limite is not None else resolve_union(additional, schema)
     raise ParseError(f"{where} outside the schema")
 
 
@@ -748,18 +1000,85 @@ def _value_end(body: str, start: int, known: dict) -> int:
         elif depth == 0:
             starts_line = _starts_line(body, tag.start())
             alone = starts_line and _RE_LINE_END.match(body, tag.end()) is not None
-            first_line = "\n" not in body[start:tag.start()]
+            first_line = body.find('\n', start, tag.start()) < 0
+            if not first_line and not starts_line and body.startswith(('\n', '\r\n'), start):
+                # In a block value, inline parameter markup belongs to the data.
+                if tag.group() != PARAMETER_CLOSING or not re.compile(r'\s*\Z').match(body, tag.end()):
+                    continue
             if tag.group() == PARAMETER_CLOSING:
                 if alone or _RE_MARKUP_AHEAD.match(body, tag.end()):
                     return tag.start()
                 if _RE_CALL_END_AHEAD.match(body, tag.end()) or first_line and body[tag.end()] not in _QUOTES:
                     return -1
-            elif alone or tag.group(1).strip() in known or (starts_line or first_line) and not known:
+            elif alone or tag.group(1) in known or tag.group(1).strip() in known or (starts_line or first_line) and not known:
                 return -1
     return -1
 
 
-def parse_call(excerpt: str, schemas: dict) -> tuple[str, dict]:
+def _restaurar_por_ramo(argumentos: dict, literais: dict[str, tuple[str, bool]], raiz: dict,
+                         limite: list[int]) -> dict | None:
+    """Try one assignment per root alternative, never a product of per-field choices."""
+    escolhido = None
+    for chave in ('oneOf', 'anyOf'):
+        ramos = raiz.get(chave, [])
+        if not isinstance(ramos, list):
+            raise ParseError('invalid schema union')
+        for ramo in ramos:
+            limite[0] -= len(argumentos) + 1
+            if limite[0] < 0:
+                raise ParseError('schema validation budget exceeded')
+            if not isinstance(ramo, dict):
+                continue
+            candidato = argumentos.copy()
+            try:
+                for nome, (texto, _) in literais.items():
+                    for campo, _, _ in _campos_uniao(ramo, raiz, nome, limite, argumentos):
+                        if not _aceita_valor(argumentos[nome], campo, raiz=raiz, limite=limite):
+                            candidato[nome] = texto
+                            break
+                if candidato == argumentos or not _aceita_valor(candidato, ramo, raiz=raiz, limite=limite):
+                    continue
+            except _ReferenciaInvalida:
+                if chave == 'anyOf':
+                    continue
+                raise
+            if not _aceita_valor(candidato, raiz, raiz=raiz, limite=limite):
+                continue
+            if escolhido is not None and escolhido != candidato:
+                return None
+            escolhido = candidato
+    return escolhido
+
+
+def _chave_declarada(nome: str, raiz: dict, limite: list[int]) -> bool:
+    """Check spelling before binding values; required siblings may arrive later."""
+    pendentes = [raiz]
+    vistos = set()
+    while pendentes:
+        ramo = pendentes.pop()
+        if not isinstance(ramo, dict) or id(ramo) in vistos:
+            continue
+        vistos.add(id(ramo))
+        campos = ramo.get('properties')
+        if isinstance(campos, dict) and nome in campos:
+            return True
+        for chave in ('oneOf', 'anyOf', 'allOf'):
+            filhos = ramo.get(chave)
+            if isinstance(filhos, list):
+                limite[0] -= len(filhos)
+                if limite[0] < 0:
+                    raise ParseError('schema validation budget exceeded')
+                pendentes.extend(filhos)
+        if '$ref' in ramo:
+            limite[0] -= 1
+            if limite[0] < 0:
+                raise ParseError('schema validation budget exceeded')
+            pendentes.append(_referenced(ramo['$ref'], raiz))
+    return False
+
+
+def parse_call(excerpt: str, schemas: dict, *, limite: list[int] | None = None,
+               literais: dict[str, tuple[str, bool]] | None = None) -> tuple[str, dict]:
     """Interpret a complete `<tool_call>...</tool_call>` excerpt.
 
     @param excerpt Text from `<tool_call>` to `</tool_call>`.
@@ -778,20 +1097,25 @@ def parse_call(excerpt: str, schemas: dict) -> tuple[str, dict]:
     body = match.group(2)
     properties = (schemas.get(name) or {}).get("properties")
     known = properties if isinstance(properties, dict) else {}
+    orcamento_nomes = limite if limite is not None else [100000]
     arguments: dict = {}
     position = 0
     while True:
         while position < len(body) and body[position].isspace():
             position += 1
         if position == len(body):
-            return name, arguments
+            break
         if not body.startswith(PARAMETER_OPENING, position):
             raise ParseError(f"text outside <parameter=...> in function {_short_name(name)}")
         name_end = body.find(">", position)
         if name_end < 0:
             raise ParseError(f"<parameter= without '>' in function {_short_name(name)}")
-        parameter = body[position + len(PARAMETER_OPENING):name_end].strip()
-        if not parameter or "\n" in parameter:
+        parameter = body[position + len(PARAMETER_OPENING):name_end]
+        # Formatting spaces are a fallback, never an alias for an exact key.
+        if (parameter not in known and parameter.strip() in known
+                and not _chave_declarada(parameter, schemas[name], orcamento_nomes)):
+            parameter = parameter.strip()
+        if not parameter.strip() or '\n' in parameter or '\r' in parameter:
             raise ParseError(f"parameter without a valid name in function {_short_name(name)}")
         where = f"parameter {_short_name(parameter)} of function {_short_name(name)}"
         value_end = _value_end(body, name_end + 1, known)
@@ -799,18 +1123,27 @@ def parse_call(excerpt: str, schemas: dict) -> tuple[str, dict]:
             raise ParseError(f"{where} without </parameter>")
         if parameter in arguments:
             raise ParseError(f"{where} repeated")
-        parameter_schema = _parameter_schema(parameter, schemas.get(name), where)
         value = body[name_end + 1:value_end]
         value = value.removeprefix("\r\n") if value.startswith("\r\n") else value.removeprefix("\n")
         value = value.removesuffix("\r\n") if value.endswith("\r\n") else value.removesuffix("\n")
+        arguments[parameter] = value
+        position = value_end + len(PARAMETER_CLOSING)
+    # Collect all keys first: a later sibling can determine the applicable union branch.
+    for parameter, value in arguments.items():
+        where = f"parameter {_short_name(parameter)} of function {_short_name(name)}"
+        parameter_schema = _parameter_schema(parameter, schemas.get(name), where, limite, arguments, texto_qwen=True)
         try:
-            arguments[parameter] = convert_value(value, parameter_schema)
+            arguments[parameter] = convert_value(value, parameter_schema, limite=limite,
+                                                 raiz=schemas.get(name))
+            if (literais is not None and isinstance(parameter_schema, _DicasQwen)
+                    and parameter_schema.literal is not None):
+                literais[parameter] = parameter_schema.literal
         except ParseError as error:
             raise ParseError(f"{where}: {error}") from error
-        position = value_end + len(PARAMETER_CLOSING)
+    return name, arguments
 
 
-def _validate_json_arguments(name: str, arguments: dict, schema: Any) -> dict:
+def _validate_json_arguments(name: str, arguments: dict, schema: Any, limite: list[int] | None = None) -> dict:
     """Check already decoded JSON arguments, with the same strictness as the `qwen` format.
 
     @param name Called function.
@@ -826,21 +1159,30 @@ def _validate_json_arguments(name: str, arguments: dict, schema: Any) -> dict:
     converted = {}
     for parameter, value in arguments.items():
         where = f"parameter {_short_name(str(parameter))} of function {_short_name(name)}"
-        parameter_schema = _parameter_schema(parameter, schema, where)
-        types = _schema_types(parameter_schema)
+        # Native JSON needs branch hints only for normalization of whole floats,
+        # or to check names under the legacy implicit additional-property rule.
+        parameter_schema = _parameter_schema(parameter, schema, where, limite, arguments, inferir=isinstance(value, float))
+        if limite is not None and isinstance(value, str):
+            # The final object check validates decoded strings. They need neither
+            # type inference nor integer normalization here.
+            converted[parameter] = value
+            continue
+        types = _schema_types(parameter_schema, raiz=schema, limite=limite if limite is not None else [100000])
         unknown = [kind for kind in types if kind != "string" and kind not in JSON_TYPES]
         if unknown:
             raise ParseError(f"{where}: unknown schema type: {', '.join(unknown)}")
         if (types and "type" in parameter_schema
                 and not any(isinstance(value, str) if kind == "string" else _has_type(value, kind) for kind in types)):
             raise ParseError(f"{where}: value is not {' or '.join(types)}")
-        if not _aceita_valor(value, parameter_schema):
+        # Strict emission checks the full object once, with the actual root and budget.
+        if limite is None and not _aceita_valor(value, parameter_schema, raiz=schema):
             raise ParseError(f"{where}: value outside the schema enum/const")
         converted[parameter] = _as_integer(value, types)
     return converted
 
 
-def validate_ready_call(name: Any, arguments: Any, schemas: dict) -> dict:
+def validate_ready_call(name: Any, arguments: Any, schemas: dict, *, limite: list[int] | None = None,
+                        inferir_uniao: bool = False) -> dict:
     """Check a call the engine already separated from the text.
 
     @param name Function name.
@@ -859,14 +1201,15 @@ def validate_ready_call(name: Any, arguments: Any, schemas: dict) -> dict:
         if not isinstance(value, str):
             continue
         where = f"parameter {_short_name(str(parameter))} of function {_short_name(name)}"
-        schema = _parameter_schema(parameter, schemas.get(name), where)
+        schema = _parameter_schema(parameter, schemas.get(name), where, limite, arguments, inferir=inferir_uniao)
         # A decoded string has a known type. Only try the text protocol when the schema rejects it.
-        if not _aceita_valor(value, schema):
+        raiz = schemas.get(name)
+        if not _aceita_valor(value, schema, raiz=raiz, limite=limite):
             try:
-                converted[parameter] = convert_value(value, schema)
+                converted[parameter] = convert_value(value, schema, raiz=raiz, limite=limite)
             except ParseError as error:
                 raise ParseError(f"{where}: {error}") from error
-    return _validate_json_arguments(name, converted, schemas.get(name))
+    return _validate_json_arguments(name, converted, schemas.get(name), limite)
 
 
 def _json_reason(error: ValueError) -> str:
@@ -890,8 +1233,8 @@ def parse_mistral_calls(excerpt: str, schemas: dict) -> list[tuple[str, dict, st
     return list(_chamadas_mistral(excerpt, schemas))
 
 
-def _chamadas_mistral(excerpt: str, schemas: dict, diagnostics: list[str] | None = None,
-                      truncado: bool = False) -> Iterator[tuple[str, dict, str | None]]:
+def _chamadas_mistral(excerpt: str, schemas: dict, diagnostics: Callable[[str], None] | None = None,
+                      truncado: bool = False, limite: list[int] | None = None) -> Iterator[tuple[str, dict, str | None]]:
     """Yield only complete calls. Without a diagnostics sink the public parser stays strict.
 
     A decoded list item or a fully delimited JSON value can be rejected independently. A syntax error in the
@@ -901,10 +1244,30 @@ def _chamadas_mistral(excerpt: str, schemas: dict, diagnostics: list[str] | None
     if not body:
         raise ParseError("empty [TOOL_CALLS] block")
     if body.startswith("[") and not body.startswith((MISTRAL_ARGS_MARK, MISTRAL_CALL_ID_MARK)):
+        corte_lista = False
         try:
             list_ = _read_json(body)
         except ValueError as error:
-            raise ParseError(f"invalid JSON in [TOOL_CALLS]: {_json_reason(error)}") from error
+            if not truncado or diagnostics is None:
+                raise ParseError(f"invalid JSON in [TOOL_CALLS]: {_json_reason(error)}") from error
+            # A comma proves the preceding value ended. Never seek a new marker
+            # or delimiter inside an undecodable suffix.
+            list_ = []
+            corte_lista = True
+            cursor = 1
+            while cursor < len(body):
+                while cursor < len(body) and body[cursor] in ' \r\n\t':
+                    cursor += 1
+                try:
+                    item, cursor = _DECODER.raw_decode(body, cursor)
+                except (ValueError, RecursionError):
+                    break
+                while cursor < len(body) and body[cursor] in ' \r\n\t':
+                    cursor += 1
+                if not body.startswith(',', cursor):
+                    break
+                list_.append(item)
+                cursor += 1
         if not isinstance(list_, list) or not list_:
             raise ParseError("empty or invalid JSON list in [TOOL_CALLS]")
         for item in list_:
@@ -931,11 +1294,13 @@ def _chamadas_mistral(excerpt: str, schemas: dict, diagnostics: list[str] | None
                 call_id = item.get("id") or None
                 if call_id is not None and (not isinstance(call_id, str) or not _ID_MISTRAL.fullmatch(call_id)):
                     raise ParseError("invalid tool call id")
-                yield name, _validate_json_arguments(name, arguments, schemas.get(name)), call_id
+                yield name, _validate_json_arguments(name, arguments, schemas.get(name), limite), call_id
             except ParseError as error:
                 if diagnostics is None:
                     raise
-                diagnostics.append(str(error))
+                diagnostics(str(error))
+        if corte_lista:
+            raise ParseError('incomplete [TOOL_CALLS] list at output limit')
         return
 
     rest = excerpt.strip()
@@ -959,21 +1324,80 @@ def _chamadas_mistral(excerpt: str, schemas: dict, diagnostics: list[str] | None
             raise ParseError(f"invalid JSON after [ARGS] in function {_short_name(name)}: "
                              f"{_json_reason(error)}") from error
         rest = rest[end:].lstrip()
-        if rest and not rest.startswith(MISTRAL_CALL_OPENING):
-            if not (truncado and MISTRAL_CALL_OPENING.startswith(rest)):
-                raise ParseError(f"leftover text after the [ARGS] JSON in function {_short_name(name)}")
-            if diagnostics is not None:
-                diagnostics.append("incomplete [TOOL_CALLS] marker at output limit")
-            rest = ""
+        parcial = bool(rest and not rest.startswith(MISTRAL_CALL_OPENING))
+        if parcial and not (truncado and MISTRAL_CALL_OPENING.startswith(rest)):
+            raise ParseError(f"leftover text after the [ARGS] JSON in function {_short_name(name)}")
         try:
             _check_name(name)
             if not isinstance(arguments, dict):
                 raise ParseError(f"non-object arguments after [ARGS] in function {_short_name(name)}")
-            yield name, _validate_json_arguments(name, arguments, schemas.get(name)), raw_id.strip() or None
+            yield name, _validate_json_arguments(name, arguments, schemas.get(name), limite), raw_id.strip() or None
         except ParseError as error:
             if diagnostics is None:
                 raise
-            diagnostics.append(str(error))
+            diagnostics(str(error))
+        if parcial:
+            raise ParseError('incomplete [TOOL_CALLS] marker at output limit')
+
+
+class FalhaFerramenta(dict):
+    """An internal terminal event. Private data is never a mapping key or a registry field."""
+    __slots__ = ('chamada',)
+
+    def __init__(self, evento: dict, chamada: tuple[str, dict] | None):
+        super().__init__(evento)
+        self.chamada = chamada
+
+
+def perfil_ferramentas() -> tuple[str, int]:
+    """Return the process profile and the maximum number of additional generations."""
+    perfil = os.environ.get('LLM_HTTP_TOOL_POLICY')
+    tentativas = os.environ.get('LLM_HTTP_TOOL_RETRIES')
+    individuais = 'LLM_HTTP_TOOL_VALIDATION' in os.environ or 'LLM_HTTP_TOOL_ERROR_POLICY' in os.environ
+    if perfil is None:
+        # An explicit legacy switch retains the independent, non-retrying contract.
+        perfil = 'individual' if individuais else 'recover'
+    elif perfil not in ('compat', 'strict', 'recover'):
+        raise ValueError('LLM_HTTP_TOOL_POLICY must be compat, strict or recover')
+    elif individuais:
+        raise ValueError('Set either LLM_HTTP_TOOL_POLICY or the individual tool policies, not both')
+    if tentativas is not None and (perfil != 'recover' or tentativas not in ('1', '2')):
+        raise ValueError('LLM_HTTP_TOOL_RETRIES requires recover and must be 1 or 2')
+    return perfil, int(tentativas or '1') if perfil == 'recover' else 0
+
+
+def politicas_ferramentas() -> tuple[bool, bool]:
+    """Read server-side policy only. A client cannot relax either setting."""
+    perfil, _ = perfil_ferramentas()
+    if perfil != 'individual':
+        return perfil != 'compat', perfil != 'compat'
+    validar = os.environ.get('LLM_HTTP_TOOL_VALIDATION', 'compat')
+    falhar = os.environ.get('LLM_HTTP_TOOL_ERROR_POLICY', 'compat')
+    if validar not in ('compat', 'strict'):
+        raise ValueError('LLM_HTTP_TOOL_VALIDATION must be compat or strict')
+    if falhar not in ('compat', 'error'):
+        raise ValueError('LLM_HTTP_TOOL_ERROR_POLICY must be compat or error')
+    return validar == 'strict', falhar == 'error'
+
+
+def _codigo_falha(motivo: str) -> str:
+    """Classify legacy parser diagnostics without copying generated names or values."""
+    if any(p in motivo for p in ('schema validation budget exceeded', 'schema union nested too deeply',
+                                 'ambiguous schema pattern', 'unsupported schema reference', 'recursive schema reference', 'unknown schema type',
+                                 'invalid required fields in schema', 'invalid properties in schema', 'invalid schema union',
+                                 'schema `anyOf` is not a list', 'schema `oneOf` is not a list')):
+        return 'invalid_schema'
+    if motivo.startswith('invalid JSON'):
+        return 'invalid_json'
+    if motivo.startswith('invalid function name'):
+        return 'invalid_function_name'
+    if motivo.startswith('[TOOL_CALLS] block without'):
+        return 'missing_arguments_marker'
+    if motivo.startswith('duplicate JSON') or motivo.endswith(' repeated') or 'duplicate JSON keys' in motivo:
+        return 'duplicate_argument'
+    if motivo.startswith(('parameter ', 'non-object arguments', 'arguments with ')):
+        return 'invalid_argument_type'
+    return 'invalid_tool_call'
 
 
 class CallParser:
@@ -993,7 +1417,7 @@ class CallParser:
 
         @param schemas Name to `parameters` schema (not empty).
         @param prefix Text already at the end of the prompt that opens the answer (forced call). It counts as generated
-               text and is only delivered if the call turns out malformed.
+               text and is echoed only by the permissive fallback for malformed calls.
         @param single_call True when the request accepts at most one call.
         @param format_ One of CALL_FORMATS.
         @param required_name The only function the request accepts, or None.
@@ -1012,17 +1436,29 @@ class CallParser:
         self.calls = 0
         self._ids: set[str] = set()
         self.diagnostics: list[str] = []
+        self.validar, self.falhar = politicas_ferramentas()
+        self.recuperar = perfil_ferramentas()[0] == 'recover'
+        self.chamada_privada: tuple[str, dict] | None = None
+        self.limite = [100000] if self.validar else None
+        self.erros: list[dict] = []
+        self.rejeitadas = 0
+        self.texto_util = False
         self._opening = MISTRAL_CALL_OPENING if format_ == "mistral" else CALL_OPENING
         self._buffer = prefix
         self._only_prefix = bool(prefix)
+        self._abertura_obrigatoria = bool(prefix) or required_name is not None
+        self._abertura_repetida = False
+        self._fragmentos: list[str] | None = None
         self._mode = "text"
         self._after_call = False
         self._had_text = False
         self._whitespace_before = ""
-        self._scan_from = 0
-        self._depth = 0
         self._in_doubt = False
         self._truncated = False
+        self._inicio_texto = ''
+        self._delimitador = 0
+        self._crases = 0
+        self._fim_orfao = False
 
     def feed(self, delta: str) -> list[dict]:
         """Add a piece of generated text.
@@ -1032,19 +1468,28 @@ class CallParser:
         """
         if delta:
             self._only_prefix = False
+        if self._fragmentos is not None:
+            self._fragmentos.append(delta)
+            return []
         self._buffer += delta
         return self._process(final=False)
+
+    def _juntar_fragmentos(self) -> None:
+        if self._fragmentos is not None:
+            self._buffer += ''.join(self._fragmentos)
+            self._fragmentos = None
 
     def receive_call(self, event: dict) -> list[dict]:
         """Take a `tool_call` event of an engine that separates the calls from the text by itself.
 
         @param event Event `{"type": "tool_call", "id", "name", "arguments"}`; without `id`, one is created.
-        @return The text held until now, followed by the call. An invalid call returns as text, `name(arguments)`,
-                after the whitespace the model wrote before it.
+        @return Held text and accepted calls. Only the permissive fallback renders malformed arguments
+                as `name(arguments)`; `recover` and `strict` suppress rejected payloads.
         @llmdoc The same rules of the calls found in the text apply: schema, `single_call` and `required_name`. The prefix
                 of a forced call is dropped when the model wrote nothing after it, because the call arrived in this form.
         """
         events: list[dict] = []
+        self._juntar_fragmentos()
         whitespace = ""
         if self._only_prefix:
             self._only_prefix = False
@@ -1057,25 +1502,70 @@ class CallParser:
         self._mode = "text"
         name, arguments = event.get("name"), event.get("arguments")
         try:
-            arguments = validate_ready_call(name, arguments, self.schemas)
+            arguments = validate_ready_call(name, arguments, self.schemas, limite=self.limite)
         except ParseError as error:
             self._whitespace_before = whitespace
-            self._fall_back_to_text(events, _call_as_text(name, arguments), str(error))
+            if self.validar or self.falhar:
+                self._registrar(str(error))
+            else:
+                self._fall_back_to_text(events, _call_as_text(name, arguments), str(error))
             return events
-        self._emit_call(events, name, arguments, event.get("id"))
+        nome_id = event.get('id')
+        if nome_id is not None and (not isinstance(nome_id, str) or not nome_id.strip() or _SUBSTITUTO.search(nome_id)):
+            self._registrar('invalid tool call id', 'invalid_call_id')
+            return events
+        # The producer may reuse its nested containers as soon as the iterator resumes.
+        self._emit_call(events, name, deepcopy(arguments), nome_id, direta=True)
         return events
 
     def finish(self, truncated: bool = False) -> list[dict]:
         """Finish the interpretation at the end of the generation.
 
         @param truncated True when the generation stopped at the output limit.
-        @return Remaining events. Unfinished Qwen calls return as text. Mistral rejects malformed calls without
+        @return Remaining events. Only the permissive fallback echoes unfinished Qwen calls. Mistral rejects malformed calls without
                 replaying their payloads. After a call, trailing whitespace is dropped.
         @llmdoc In a truncated generation a `</tool_call>` that is the very last thing written does not end the call: the
                 rest of a value could come after it.
         """
+        self._juntar_fragmentos()
         self._truncated = truncated
-        return self._process(final=True)
+        eventos = self._process(final=True)
+        if (not self.validar and not self.falhar and self.somente_declaradas and not truncated
+                and not self.calls and not self.texto_util and self.format_ == 'qwen'
+                and any(e['code'] == 'disallowed_function' for e in self.erros)):
+            eventos.append({'type': 'text', 'synthetic': True,
+                            'delta': 'The model requested a tool outside allowed_tools. Please retry.'})
+        if (self.validar and not self.falhar and self.rejeitadas and not self.calls and not self.texto_util
+                and not truncated and not any(e.get('synthetic') for e in eventos)):
+            eventos.append({'type': 'text', 'synthetic': True, 'delta': AVISO_FERRAMENTA})
+        return eventos
+
+    def _registrar(self, motivo: str, codigo: str = '', nome: str | None = None,
+                   faltantes: list[str] | None = None, *, rejeitada: bool = True) -> None:
+        detalhe = {'code': codigo or _codigo_falha(motivo), 'call_index': self.calls + self.rejeitadas}
+        if nome and nome in self.schemas:
+            detalhe['function'] = nome[:MAX_NAME_LENGTH]
+        if faltantes:
+            detalhe['missing'] = [campo[:MAX_NAME_LENGTH] for campo in faltantes[:16]]
+        self.erros.append(detalhe)
+        self.rejeitadas += int(rejeitada)
+        self.diagnostics.append(motivo if not (self.validar or self.falhar) else detalhe['code'])
+
+    def concluir(self, end: dict) -> dict:
+        if self.format_ == 'qwen' and re.match(r'<function=[^>\n]+>', self._inicio_texto):
+            self._registrar('missing <tool_call> opening', 'missing_tool_opening', rejeitada=False)
+        if self.diagnostics:
+            end['tool_diagnostics'] = list(self.diagnostics)
+        if self.erros:
+            end['tool_validation'] = {'detected': self.calls + self.rejeitadas, 'accepted': self.calls,
+                                      'rejected': self.rejeitadas, 'errors': self.erros}
+        if self.falhar and self.rejeitadas and not self.calls and not self.texto_util and not self._truncated:
+            if self.recuperar and end.get('reason') == 'stop_sequence':
+                return end
+            end.update(type='error', reason='invalid_tool_call', message='The model generated an invalid tool call.')
+            if self.recuperar:
+                return FalhaFerramenta(end, self.chamada_privada if self.rejeitadas == 1 else None)
+        return end
 
     def _deliver(self, events: list[dict], text: str) -> None:
         """Append a `text` event, without leading whitespace when a call opened the answer.
@@ -1086,21 +1576,37 @@ class CallParser:
         if self._after_call and not self._had_text:
             text = text.lstrip()
         if text:
+            if self.format_ == 'mistral':
+                for trecho in re.finditer(r'`+|[^`]+', text):
+                    if text[trecho.start()] == '`':
+                        self._crases += trecho.end() - trecho.start()
+                    else:
+                        self._fechar_crases()
+            if self.format_ == 'qwen':
+                if len(self._inicio_texto) < 128:
+                    self._inicio_texto += (text if self._inicio_texto else text.lstrip())[:128 - len(self._inicio_texto)]
+                if _RE_ARGUMENTS_END.search(text):
+                    self._fim_orfao = True
             self._after_call = False
             self._had_text = True
+            self.texto_util |= bool(text.strip())
             events.append({"type": "text", "delta": text})
 
     def _fall_back_to_text(self, events: list[dict], excerpt: str, reason: str) -> None:
-        """Return a call that could not be interpreted as text, with the whitespace that preceded it.
+        """Record a rejected call and echo it only if neither protection is enabled.
 
         @param events Output list.
         @param excerpt Held excerpt, from the opening tag.
         @param reason Reason, kept in `diagnostics`.
         """
-        self.diagnostics.append(reason)
-        self._deliver(events, self._whitespace_before + excerpt)
+        self._registrar(reason, 'truncated_tool_call' if self._truncated else '')
+        if not (self.validar or self.falhar):
+            orfao = self._fim_orfao
+            self._deliver(events, self._whitespace_before + excerpt)
+            self._fim_orfao = orfao
 
-    def _emit_call(self, events: list[dict], name: str, arguments: dict, call_id: str | None = None) -> None:
+    def _emit_call(self, events: list[dict], name: str, arguments: dict, call_id: str | None = None,
+                   *, direta: bool = False, literais: dict[str, tuple[str, bool]] | None = None) -> None:
         """Append a `tool_call` event, or drop the call when the request does not accept it.
 
         @param events Output list.
@@ -1112,23 +1618,76 @@ class CallParser:
         """
         self._after_call = True
         if self.required_name is not None and name != self.required_name:
-            self.diagnostics.append(f"call of function {_short_name(name)} discarded: the request only accepts "
-                                    f"{_short_name(self.required_name)}")
+            self._registrar(f"call of function {_short_name(name)} discarded: the request only accepts "
+                            f"{_short_name(self.required_name)}", 'disallowed_function', name)
             return
         if self.somente_declaradas and name not in self.schemas:
-            self.diagnostics.append("call discarded: function outside allowed_tools")
+            self._registrar('call discarded: function outside allowed_tools', 'disallowed_function')
             return
         if self.single_call and self.calls:
-            self.diagnostics.append(f"call of function {_short_name(name)} discarded: the request accepts at most one "
-                                    "call")
+            self._registrar(f"call of function {_short_name(name)} discarded: the request accepts at most one call",
+                            'parallel_call_rejected', name)
             return
+        schema = self.schemas.get(name)
+        if self.validar and schema:
+            tentar = (direta and any(k in schema for k in ('oneOf', 'anyOf', '$ref'))
+                      and any(isinstance(v, str) for v in arguments.values()))
+            validados = set() if tentar else None
+            try:
+                valido = _aceita_valor(arguments, schema, raiz=schema, limite=self.limite, validados=validados)
+                if not valido and literais:
+                    # Preserve explicit conversions first. Both retries share the original budget.
+                    adicionais = {k: texto for k, (texto, explicito) in literais.items() if not explicito}
+                    todos = {k: texto for k, (texto, _) in literais.items()}
+                    for campos in ([adicionais, todos] if adicionais and adicionais != todos else [todos]):
+                        original = {**arguments, **campos}
+                        if _aceita_valor(original, schema, raiz=schema, limite=self.limite):
+                            arguments, valido = original, True
+                            break
+                    if not valido and len(literais) > 1:
+                        misto = _restaurar_por_ramo(arguments, literais, schema, self.limite)
+                        if misto is not None:
+                            arguments, valido = misto, True
+                # A union branch may leave a string unrestricted. Only infer types
+                # from other branches if the original object actually failed.
+                if not valido and tentar:
+                    try:
+                        convertido = validate_ready_call(name, arguments, self.schemas, limite=self.limite,
+                                                         inferir_uniao=True)
+                    except ParseError as erro:
+                        self._registrar(str(erro), nome=name)
+                        return
+                    if not _json_equal(convertido, arguments):
+                        valido = _aceita_valor(convertido, schema, raiz=schema, limite=self.limite, validados=validados)
+                        arguments = convertido
+            except ParseError as erro:
+                self._registrar(str(erro), 'invalid_schema', name)
+                return
+            if not valido:
+                obrigatorios = schema.get('required', [])
+                faltantes = ([k for k in obrigatorios if isinstance(k, str) and k not in arguments]
+                             if isinstance(obrigatorios, list) else [])
+                codigo = 'missing_required_argument' if faltantes else 'invalid_argument_schema'
+                if self.recuperar and not self.rejeitadas and not self.calls:
+                    self.chamada_privada = (name, arguments)
+                self._registrar(codigo, codigo, name, faltantes)
+                return
         if name not in self.schemas:
-            self.diagnostics.append(f"unknown function: {_short_name(name)}, sent to the client as a call")
+            self._registrar(f"unknown function: {_short_name(name)}, sent to the client as a call",
+                            'unknown_function', rejeitada=False)
         if not call_id or call_id in self._ids:
             call_id = uuid.uuid4().hex[:24]
         self._ids.add(call_id)
         events.append({"type": "tool_call", "id": call_id, "name": name, "arguments": arguments})
         self.calls += 1
+
+    def _fechar_crases(self) -> None:
+        if self._crases:
+            if not self._delimitador:
+                self._delimitador = self._crases
+            elif self._crases == self._delimitador:
+                self._delimitador = 0
+            self._crases = 0
 
     def _advance_text(self, events: list[dict], final: bool) -> bool:
         """Deliver the text before the next call.
@@ -1137,19 +1696,27 @@ class CallParser:
         @param final True at the end of the generation.
         @return True when a call opened and the mode is now `tool_call`.
         """
-        position = self._find_opening()
+        position = self._find_opening(final)
         if position >= 0:
             before = self._buffer[:position].rstrip()
             self._deliver(events, before)
-            if self.format_ == "qwen" and not final and not self._opens_function(position):
-                self._buffer = self._buffer[len(before):]
-                return False
+            if self.format_ == 'mistral':
+                self._fechar_crases()
+                if self._delimitador:
+                    fim = position + len(self._opening)
+                    self._deliver(events, self._buffer[len(before):fim])
+                    self._buffer = self._buffer[fim:]
+                    return True
+            if self.format_ == 'qwen' and not self._opens_function(position):
+                if not final:
+                    self._buffer = self._buffer[len(before):]
+                    return False
+                if self.validar or self.falhar:
+                    self._finalizar_mencoes(position, len(before), events)
+                    return False
             self._whitespace_before = self._buffer[len(before):position]
             self._buffer = self._buffer[position:]
             self._mode = "tool_call"
-            self._scan_from = len(self._opening)
-            self._depth = 0
-            self._in_doubt = False
             return True
         if final:
             self._deliver(events, self._buffer.rstrip() if self.calls else self._buffer)
@@ -1164,7 +1731,12 @@ class CallParser:
         """Say whether `<function=` comes right after the `<tool_call>` at `position` of the buffer."""
         return self._buffer[position + len(CALL_OPENING):].lstrip().startswith("<function=")
 
-    def _find_opening(self) -> int:
+    def _abertura_literal(self) -> bool:
+        """Only an isolated terminal opening in automatic mode can be prose."""
+        return not (self._truncated or self._abertura_obrigatoria or self._abertura_repetida
+                    or self.calls or self.rejeitadas)
+
+    def _find_opening(self, final: bool) -> int:
         """Find the mark that opens a call, or that still may open one.
 
         @return Its index in the buffer, or -1.
@@ -1177,69 +1749,150 @@ class CallParser:
             rest = self._buffer[position + len(CALL_OPENING):].lstrip()
             if rest.startswith("<function="):
                 return position
+            # A bare terminal tag is not evidence of a call in automatic mode.
+            # Keep partial functions, repeated openings and forced prefixes private.
+            if final and not rest and self._abertura_literal():
+                return -1
             if rest.startswith(CALL_OPENING):
+                self._abertura_repetida = True
                 self._buffer = self._buffer[:position] + rest
                 position = self._buffer.find(CALL_OPENING, position)
                 continue
             if "<function=".startswith(rest) or CALL_OPENING.startswith(rest):
+                return position
+            if self.validar or self.falhar:
+                if not final:
+                    # Do not rescan or concatenate a growing run of ambiguous mentions.
+                    self._fragmentos = []
+                    return position
                 return position
             if _RE_LINE_END.match(self._buffer, position + len(CALL_OPENING)):
                 self.diagnostics.append("<tool_call> without <function=...>")
             position = self._buffer.find(CALL_OPENING, position + len(CALL_OPENING))
         return position
 
-    def _call_end(self, final: bool) -> int:
-        """Find where the held `qwen` call ends.
+    def _finalizar_mencoes(self, inicio: int, entregue: int, eventos: list[dict]) -> None:
+        """Resolve a held Qwen suffix in one pass over the original string.
 
-        @param final True at the end of the generation.
-        @return Index after its `</tool_call>`, or -1 while there is none.
-        @llmdoc A tag in the line of `<function=NAME>` ends the call, which was written in one line. In any later line the
-                tag has to start the line, closing tags of the call aside. Alone in the line it ends the call, well formed
-                or not, so a malformed call never takes in what comes later; with text after it, it ends only a closed
-                function, and never before a quote. The tags of a call nested in a value are counted and skipped. The last
-                tag of the generation may close the function at the end of a line of the value. A tag whose next characters
-                are not known yet waits for them, and an opening waits for its whole line. After an opening in doubt the call
-                never ends: what follows may be text of the value, and an example there must not run as a call.
+        Keep offsets, not copies. A closing without an owner can turn a pending
+        mention into an outer block, so defer emission until boundaries are known.
+        A cut in the last candidate does not invalidate earlier complete calls.
         """
-        if self._in_doubt:
-            return -1
-        header = _RE_CALL_HEADER.match(self._buffer)
-        while (tag := _RE_CALL_TAG.search(self._buffer, self._scan_from)) is not None:
+        texto = self._buffer
+        cursor = inicio
+        blocos: list[tuple[int, int]] = []
+        aberturas: dict[int, int] = {}
+        suspeita = None
+        while (marca := _RE_CALL_TAG.search(texto, cursor)) is not None:
+            if marca.group() == CALL_CLOSING:
+                if suspeita is not None:
+                    pos, quantidade = suspeita
+                    del blocos[quantidade:]
+                    blocos.append((pos, -1))
+                    break
+                cursor = marca.end()
+                continue
+            cursor = marca.end()
+            while cursor < len(texto) and texto[cursor].isspace():
+                cursor += 1
+            # Match _find_opening: consume redundant openings, parse from the last
+            # one, and end preceding prose at the first one without copying suffixes.
+            if texto.startswith(CALL_OPENING, cursor):
+                aberturas[cursor] = aberturas.pop(marca.start(), marca.start())
+                continue
+            if cursor == len(texto) and not blocos and marca.start() not in aberturas and self._abertura_literal():
+                break
+            if not texto.startswith(('<function=', '{', '['), cursor):
+                if (_RE_LINE_END.match(texto, marca.end()) or texto.startswith('<', cursor)
+                        or _RE_FUNCTION_TEXT.match(texto, cursor)):
+                    blocos.append((marca.start(), -1))
+                    break
+                if suspeita is None:
+                    suspeita = (marca.start(), len(blocos))
+                continue
+            fim = self._call_end(inicio=marca.start())
+            blocos.append((marca.start(), fim))
+            if fim < 0:
+                break
+            cursor = fim
+        for pos, fim in blocos:
+            self._deliver(eventos, texto[entregue:aberturas.get(pos, pos)].rstrip())
+            if fim < 0:
+                # Quarantined text can still contain the outer argument's closing.
+                if _RE_ARGUMENTS_END.search(texto, pos):
+                    self._fim_orfao = True
+                self._registrar('incomplete tool block', 'truncated_tool_call' if self._truncated else 'invalid_tool_call')
+                entregue = len(texto)
+                break
+            self._emitir_xml(eventos, texto[pos:fim])
+            entregue = fim
+        resto = texto[entregue:]
+        self._deliver(eventos, resto.rstrip() if self.calls else resto)
+        self._buffer = ''
+
+    def _call_end(self, inicio: int = 0) -> int:
+        """Find the closing boundary of a held Qwen block, or -1 when ambiguous.
+
+        Raw arguments can contain nested examples. Count their boundaries and
+        never split at a loose closing before a complete nested function.
+        """
+        self._in_doubt = False
+        cursor = inicio + len(CALL_OPENING)
+        profundidade = 0
+        fechamento_solto = False
+        header = _RE_CALL_HEADER.match(self._buffer, inicio)
+        if header is None and (self.validar or self.falhar):
+            # Never search for an XML closing inside untrusted JSON. Wait for a
+            # complete value and an unambiguous boundary, or quarantine the suffix.
+            pos = cursor
+            while pos < len(self._buffer) and self._buffer[pos].isspace():
+                pos += 1
+            if not self._buffer.startswith(('{', '['), pos):
+                return -1
+            try:
+                _, fim = _DECODER.raw_decode(self._buffer, pos)
+            except (ValueError, RecursionError):
+                return -1
+            while fim < len(self._buffer) and self._buffer[fim].isspace():
+                fim += 1
+            return fim + len(CALL_CLOSING) if self._buffer.startswith(CALL_CLOSING, fim) else -1
+        while (tag := _RE_CALL_TAG.search(self._buffer, cursor)) is not None:
             position, end = tag.span()
-            self._scan_from = position
+            cursor = end
             if tag.group() == CALL_OPENING:
-                rest = self._buffer[end:].lstrip()
-                if not final and ("<function=".startswith(rest) or "\n" not in self._buffer[end:]):
-                    return -1
-                opens, self._scan_from = _nested_call(self._buffer, end)
+                opens, cursor = _nested_call(self._buffer, end)
                 if opens is None:
                     self._in_doubt = True
                     return -1
-                self._depth += opens
+                profundidade += opens
                 continue
             after = _RE_BLANKS.match(self._buffer, end).end()
             at_the_end = after == len(self._buffer)
-            if at_the_end and (self._truncated or not final):
+            if at_the_end and self._truncated:
                 return -1
             if header is None or self._buffer.find("\n", header.end(), position) < 0:
+                if (self.validar or self.falhar) and not self._closes_function(position, inicio):
+                    self._in_doubt = True
+                    return -1
                 return end
             starts_line = _after_closings(self._buffer, position)
-            if self._depth:
-                self._depth -= starts_line
-            elif starts_line and (at_the_end or self._buffer[after] == "\n"):
-                return end
-            elif ((starts_line or at_the_end) and self._closes_function(position)
+            if profundidade:
+                profundidade -= starts_line
+            elif ((starts_line or at_the_end) and self._closes_function(position, inicio)
                   and (at_the_end or self._buffer[end] not in _QUOTES)):
                 return end
-            self._scan_from = end
-        self._scan_from = max(self._scan_from, len(self._buffer) - len(CALL_CLOSING) + 1)
+            elif starts_line and not fechamento_solto and (at_the_end or self._buffer[after] == "\n"):
+                fechamento_solto = True
+                if not self._truncated and _RE_CLOSED_CALL.search(self._buffer, end) is None:
+                    return end
         return -1
 
-    def _closes_function(self, position: int) -> bool:
-        """Say whether the held call has a closed function right before `position`."""
-        last = max(self._buffer.rfind(PARAMETER_CLOSING, 0, position), 0)
-        return (_RE_ARGUMENTS_END.fullmatch(self._buffer, last, position)
-                or _RE_CALL_WITHOUT_ARGUMENTS.fullmatch(self._buffer, 0, position)) is not None
+    def _closes_function(self, position: int, inicio: int) -> bool:
+        """Check only the current candidate, not previous calls or prose."""
+        last = self._buffer.rfind(PARAMETER_CLOSING, inicio, position)
+        if last >= 0:
+            return _RE_ARGUMENTS_END.fullmatch(self._buffer, last, position) is not None
+        return _RE_CALL_WITHOUT_ARGUMENTS.fullmatch(self._buffer[inicio:position]) is not None
 
     def _unfinished_reason(self) -> str:
         """Say why the held call never ended.
@@ -1254,12 +1907,36 @@ class CallParser:
         position = self._buffer.find(CALL_CLOSING)
         if position >= 0:
             try:
-                parse_call(self._buffer[:position + len(CALL_CLOSING)], self.schemas)
+                parse_call(self._buffer[:position + len(CALL_CLOSING)], self.schemas, limite=self.limite)
             except ParseError as error:
                 return str(error)
         return "call without </tool_call> at the end of generation"
 
     def _process(self, final: bool) -> list[dict]:
+        if not final or self.format_ != 'qwen':
+            return self._avancar(final)
+        # A later outer closing can prove that apparent siblings were examples in a
+        # raw argument. Do not release any of this batch until its boundaries hold.
+        original = self._buffer
+        anteriores = self.calls, self.texto_util, self._had_text, self._after_call
+        diagnosticos, erros, rejeitadas = len(self.diagnostics), len(self.erros), self.rejeitadas
+        self._fim_orfao = False
+        eventos = self._avancar(final)
+        if not self._fim_orfao or self.calls == anteriores[0]:
+            return eventos
+        self.calls, self.texto_util, self._had_text, self._after_call = anteriores
+        del self.diagnostics[diagnosticos:]
+        del self.erros[erros:]
+        self.rejeitadas = rejeitadas
+        for evento in eventos:
+            if evento['type'] == 'tool_call':
+                self._ids.discard(evento['id'])
+        self.chamada_privada = None
+        eventos.clear()
+        self._fall_back_to_text(eventos, original, 'ambiguous tool call boundaries')
+        return eventos
+
+    def _avancar(self, final: bool) -> list[dict]:
         """Advance the state machine over the held text.
 
         @param final True at the end of the generation, when nothing else is held.
@@ -1275,21 +1952,29 @@ class CallParser:
                 if final:
                     self._finish_mistral(events)
                 break
-            cut_at = self._call_end(final)
+            if not final:
+                self._fragmentos = []
+                break
+            cut_at = self._call_end()
             if cut_at < 0:
-                if final:
-                    self._fall_back_to_text(events, self._buffer, self._unfinished_reason())
-                    self._buffer = ""
+                if _RE_ARGUMENTS_END.search(self._buffer) and not _RE_CALL_HEADER.match(self._buffer):
+                    self._fim_orfao = True
+                self._fall_back_to_text(events, self._buffer, self._unfinished_reason())
+                self._buffer = ""
                 break
             excerpt, self._buffer = self._buffer[:cut_at], self._buffer[cut_at:]
             self._mode = "text"
-            try:
-                name, arguments = parse_call(excerpt, self.schemas)
-            except ParseError as error:
-                self._fall_back_to_text(events, excerpt, str(error))
-                continue
-            self._emit_call(events, name, arguments)
+            self._emitir_xml(events, excerpt)
         return events
+
+    def _emitir_xml(self, events: list[dict], excerpt: str) -> None:
+        literais: dict[str, tuple[str, bool]] = {}
+        try:
+            name, arguments = parse_call(excerpt, self.schemas, limite=self.limite, literais=literais)
+        except ParseError as error:
+            self._fall_back_to_text(events, excerpt, str(error))
+            return
+        self._emit_call(events, name, arguments, literais=literais)
 
     def _finish_mistral(self, events: list[dict]) -> None:
         """Interpret everything held since `[TOOL_CALLS]`, at the end of the turn.
@@ -1300,18 +1985,19 @@ class CallParser:
         self._mode = "text"
         inicio = len(self.diagnostics)
         try:
-            for name, arguments, call_id in _chamadas_mistral(excerpt, self.schemas, self.diagnostics, self._truncated):
+            for name, arguments, call_id in _chamadas_mistral(
+                    excerpt, self.schemas, self._registrar, self._truncated, self.limite):
                 self._emit_call(events, name, arguments, call_id)
         except ParseError as error:
-            self.diagnostics.append(str(error))
-        if self.calls or len(self.diagnostics) == inicio:
+            self._registrar(str(error), 'truncated_tool_call' if self._truncated else '')
+        if self.falhar or self.calls or len(self.diagnostics) == inicio:
             return
         # A lone incomplete marker after prose can be a literal mention. Never echo a rejected payload to
         # clients that may themselves parse tool syntax in assistant text.
         if self._had_text and re.fullmatch(r"\[TOOL_CALLS\]\s*[\w.-]*\s*", excerpt):
             self._deliver(events, self._whitespace_before + excerpt)
         else:
-            aviso = "The model did not produce a valid tool call. Please retry."
+            aviso = AVISO_FERRAMENTA
             events.append({"type": "text", "delta": ("\n\n" if self._had_text else "") + aviso, "synthetic": True})
 
 
@@ -1324,9 +2010,49 @@ def _call_as_text(name: Any, arguments: Any) -> str:
     """
     try:
         written = json.dumps(arguments, ensure_ascii=False, default=str)
-    except RecursionError:
+    except (RecursionError, TypeError, ValueError):
         written = "..."
     return f"{name}({written})"
+
+
+def validar_eventos_diretos(eventos: Iterator[dict], pedido: dict) -> Iterator[dict]:
+    """Guard engines that yield structured calls without running parse_events. Never reparse text."""
+    if not any(politicas_ferramentas()):
+        for evento in eventos:
+            yield evento
+        return
+    if not pedido.get('tools'):
+        yield from _calls_without_tools(eventos)
+        return
+    parser = None
+    texto = False
+    for evento in eventos:
+        tipo = evento.get('type')
+        if tipo == 'tool_call':
+            if parser is None:
+                preparado = prepare_tools(pedido)
+                parser = CallParser(preparado.schemas, single_call=preparado.single_call,
+                                    required_name=preparado.required_name,
+                                    somente_declaradas=preparado.somente_declaradas or not preparado.schemas)
+            for chamada in parser.receive_call(evento):
+                yield {**evento, **chamada}
+            continue
+        if tipo == 'text' and evento.get('delta', '').strip():
+            texto = True
+        if tipo == 'logprobs':
+            # Raw tokens precede the tool validation decision and cannot be retracted from SSE.
+            continue
+        if tipo == 'end' and parser is not None:
+            parser.texto_util = texto
+            yield from parser.finish(truncated=evento.get('reason') == 'max_tokens')
+            evento = dict(evento)
+            if parser.calls and evento.get('reason') != 'max_tokens':
+                evento['reason'] = 'tool_call'
+            elif not parser.calls and evento.get('reason') == 'tool_call':
+                evento['reason'] = 'end_turn'
+            if parser.rejeitadas or not evento.get('tool_validation'):
+                evento = parser.concluir(evento)
+        yield evento
 
 
 def _calls_without_tools(events: Iterator[dict]) -> Iterator[dict]:
@@ -1337,12 +2063,28 @@ def _calls_without_tools(events: Iterator[dict]) -> Iterator[dict]:
             line per call.
     """
     diagnostics: list[str] = []
+    validar, falhar = politicas_ferramentas()
+    texto = False
     for event in events:
+        if event.get('type') == 'text' and event.get('delta', '').strip():
+            texto = True
         if event.get("type") == "tool_call":
+            if validar or falhar:
+                diagnostics.append('disallowed_function')
+                continue
             diagnostics.append(f"call of function {_short_name(str(event.get('name')))} in a request without tools")
             event = {"type": "text", "delta": _call_as_text(event.get("name"), event.get("arguments"))}
         elif event.get("type") == "end" and diagnostics:
             event = dict(event, tool_diagnostics=diagnostics)
+            if validar or falhar:
+                event['tool_validation'] = {'detected': len(diagnostics), 'accepted': 0, 'rejected': len(diagnostics),
+                                            'errors': [{'code': codigo, 'call_index': i}
+                                                       for i, codigo in enumerate(diagnostics)]}
+                if not texto and event['reason'] != 'max_tokens':
+                    if falhar:
+                        event.update(type='error', reason='invalid_tool_call', message='The model generated an invalid tool call.')
+                    else:
+                        yield {'type': 'text', 'synthetic': True, 'delta': AVISO_FERRAMENTA}
             if event["reason"] == "tool_call":
                 event["reason"] = "end_turn"
         yield event
@@ -1381,11 +2123,20 @@ def parse_events(events: Iterator[dict], prepared: PreparedTools, open_thinking:
         return
     parser = CallParser(prepared.schemas, prepared.prefix, prepared.single_call, format_=format_,
                         required_name=prepared.required_name, somente_declaradas=prepared.somente_declaradas)
+    proximo_aviso = time.monotonic() + 1
     try:
         for event in events:
             kind = event.get("type")
+            if kind == 'logprobs' and (parser.validar or parser.falhar):
+                continue
             if kind == "text":
-                yield from parser.feed(event["delta"])
+                saida = parser.feed(event['delta'])
+                if saida:
+                    yield from saida
+                elif time.monotonic() >= proximo_aviso:
+                    # Let the queue check cancellation even during a long private argument.
+                    yield {'type': 'phase', 'phase': 'generating'}
+                    proximo_aviso = time.monotonic() + 1
             elif kind == "tool_call":
                 yield from parser.receive_call(event)
             elif kind == "end":
@@ -1395,9 +2146,7 @@ def parse_events(events: Iterator[dict], prepared: PreparedTools, open_thinking:
                     end["reason"] = "tool_call"
                 elif not parser.calls and end["reason"] == "tool_call":
                     end["reason"] = "end_turn"
-                if parser.diagnostics:
-                    end["tool_diagnostics"] = list(parser.diagnostics)
-                yield end
+                yield parser.concluir(end)
             else:
                 yield event
     finally:

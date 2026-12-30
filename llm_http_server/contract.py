@@ -220,8 +220,8 @@ class Media:
             (int >= 1) and `do_sample_frames` (bool) only in a video, and `min_pixels` and `max_pixels` (int >= 1) in any
             item. Empty means the defaults of the engine.
 
-            `page_texts` and `scanned_pages` are only filled in a PDF that mixes pages with text and scanned pages. For each
-            page of the file, in order, the engine writes its entry of `page_texts` as it is, with no separator of its own,
+            `page_texts` and `scanned_pages` are filled when the engine should read only selected pages as images; other
+            pages may have text or be blank. In page order, the engine writes each `page_texts` entry as is, with no separator,
             and then the image of the page when its number, starting at 1, is in `scanned_pages`. An engine that ignores both
             and reads every page as an image loses nothing.
     """
@@ -336,13 +336,15 @@ class MediaBudget:
             raise InvalidRequest(REFUSAL_MEDIA_EXCEEDED,
                                  f"the first {self.items} media items of this request already take {self.tokens} "
                                  f"tokens, above the engine limit of {limit} media tokens per request; send fewer or "
-                                 "smaller items")
+                                 "smaller items. Media included in conversation history counts toward this limit; start "
+                                 "a new conversation or resend without older media")
         used_tokens = self.tokens + 2 * self.items
         if used_tokens >= self.capabilities.max_context:
             raise InvalidRequest(REFUSAL_CONTEXT_EXCEEDED,
                                  f"the first {self.items} media items of this request already take {used_tokens} tokens "
                                  f"and leave no room in the context of {self.capabilities.max_context} tokens; send "
-                                 "fewer or smaller items")
+                                 "fewer or smaller items. Media included in conversation history also counts toward "
+                                 "the context limit")
 
 
 def output_budget(prompt_tokens: int, max_tokens: int | None, capabilities: Capabilities) -> int:
@@ -534,7 +536,7 @@ class SwitchController(Protocol):
 
     @llmdoc Profiles are `{"id", "slots", "context", "label", "production", "cataloged"}`. The switch state is
             `{"in_progress", "phase", "model", "profile", "profile_label", "production", "label", "error",
-            "updated_at"}`, and goes to the clients as it is.
+            "updated_at"}`, and goes to the clients as it is; `profile` is null while the target profile is not chosen yet.
     """
 
     enabled: bool
@@ -550,7 +552,12 @@ class SwitchController(Protocol):
         """Return the profile the live engine is running."""
 
     def catalog(self, state: State) -> list[dict[str, Any]]:
-        """Return the models of `GET /api/models`, each with its `profiles`."""
+        """Return the models of `GET /api/models`, each with its `profiles`.
+
+        @param state State of the live engine.
+        @return Models. `largest_context_on_switch` true tells the pages that a switch to the model without a profile loads
+                the largest context that fits, and not the default profile.
+        """
 
     def openai_models(self, state: State) -> list[dict[str, Any]]:
         """Return the entries of `GET /v1/models`, the active model first."""
@@ -589,15 +596,39 @@ class NoSwitch:
         return None
 
     def active_profile(self, state: State) -> dict[str, Any]:
-        """Describe the live profile from the state."""
-        slots, context = state.get("slots"), state.get("max_context")
+        """Describe the live profile from the state (using primary model dimensions on `MultiEngineRouter`)."""
+        if state.get("multi_engine") is True:
+            p_slots, p_ctx = state.get("primary_slots"), state.get("primary_max_context")
+            slots = p_slots if isinstance(p_slots, int) and p_slots > 0 else None
+            context = p_ctx if isinstance(p_ctx, int) and p_ctx > 0 else None
+        else:
+            slots, context = state.get("slots"), state.get("max_context")
         if not isinstance(slots, int) or not isinstance(context, int):
             return {"id": None, "slots": None, "context": None, "label": None, "production": None, "cataloged": False}
         return {"id": f"{slots}x{context}", "slots": slots, "context": context,
                 "label": profile_label(slots, context), "production": None, "cataloged": True}
 
     def catalog(self, state: State) -> list[dict[str, Any]]:
-        """Return the live model as the only entry."""
+        """Return the live model (or all co-resident loaded models on `MultiEngineRouter`)."""
+        if state.get("multi_engine") is True and isinstance(state.get("models_state"), dict):
+            entries = []
+            for model_id in state.get("loaded_models") or ():
+                m_state = state["models_state"].get(model_id) or {}
+                profile = self.active_profile(m_state)
+                active = m_state.get("active_model") or {}
+                entries.append({
+                    "id": model_id,
+                    "name": active.get("name") or m_state.get("model_name") or model_id,
+                    "owned_by": self._owned_by,
+                    "active": True,
+                    "loaded": True,
+                    "available": True,
+                    "max_context": m_state.get("max_context"),
+                    "slots": m_state.get("slots"),
+                    "profiles": [dict(profile, switchable=False, on_trial=False, default=True, active=True)],
+                    "active_profile": profile["id"],
+                })
+            return entries
         profile = self.active_profile(state)
         active = state.get("active_model") or {}
         return [{"id": active.get("id") or state.get("model"), "name": active.get("name") or state.get("model_name"),
@@ -607,7 +638,19 @@ class NoSwitch:
                  "active_profile": profile["id"]}]
 
     def openai_models(self, state: State) -> list[dict[str, Any]]:
-        """Return the live model as the only entry."""
+        """Return the live model as the only entry, or all co-resident models on `MultiEngineRouter`."""
+        if state.get("multi_engine") is True and isinstance(state.get("models_state"), dict):
+            return [
+                {
+                    "id": model_id,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": self._owned_by,
+                    "active": True,
+                    "loaded": True,
+                }
+                for model_id in (state.get("loaded_models") or ())
+            ]
         return [{"id": state.get("model"), "object": "model", "created": 0, "owned_by": self._owned_by,
                  "active": True}]
 

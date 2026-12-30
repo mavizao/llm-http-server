@@ -146,7 +146,8 @@
     emptyText: 'Model…',
     menuMinWidth: 240,
     onChoose: function (chosen) {
-      requestModelSwitch(chosen);
+      if (state.multiEngine) chooseServedModel(chosen);
+      else requestModelSwitch(chosen);
     }
   }) : null;
   const profileSelectorUI = elements.profileBadge ? window.SelectorApp.create(elements.profileBadge, {
@@ -211,6 +212,9 @@
     lastCatalogMs: 0,
     remoteSwitchActive: false,
     activeProfile: null,
+    multiEngine: false,
+    chosenModel: '',
+    ultimoEstadoDosMotores: null,
     switchEnabled: false,
     switchingModel: null,
     pendingAttachments: [],
@@ -220,6 +224,9 @@
     editingIndex: -1,
     storedText: null,
     savedPrints: new Map(),
+    bancoDeGravacao: null,
+    gravacaoAgendada: null,
+    respostaPendente: null,
     pasted: true,
     demo: new URLSearchParams(window.location.search).has('demo')
   };
@@ -361,7 +368,19 @@
    * @llmdoc False until the capabilities arrive: nothing is offered before the engine says it can read it.
    */
   function supportsMedia(category) {
-    return state.media.has(CATEGORY_MEDIA[category]);
+    return readsMedia(CATEGORY_MEDIA[category]);
+  }
+
+  /**
+   * Tell whether the model reads a kind of media.
+   *
+   * @param {string} media Name in `capabilities.media`.
+   * @return {boolean} True when it does.
+   * @llmdoc Also true while the capabilities of the chosen model are unknown: the server refuses what the model does not read,
+   *         instead of the page dropping it in silence.
+   */
+  function readsMedia(media) {
+    return !state.media || state.media.has(media);
   }
 
   /**
@@ -371,7 +390,7 @@
    * @llmdoc The attachment part follows `capabilities.media`.
    */
   function shortcutsText() {
-    const items = ['images', 'video'].filter(function (media) { return state.media.has(media); });
+    const items = ['images', 'video'].filter(readsMedia);
     return SHORTCUTS_TEXT + (items.length
       ? ' · drop or paste ' + items.join(', ') + ', PDF or text' : ' · drag or attach text, code or PDF');
   }
@@ -384,14 +403,14 @@
    *         file by file in `attachFiles`.
    */
   function updateMediaControls() {
-    const images = state.media.has('images');
-    const videos = state.media.has('video');
+    const images = readsMedia('images');
+    const videos = readsMedia('video');
     const accept = [];
     if (images) accept.push.apply(accept, Object.keys(IMAGE_MIMES).concat(Object.keys(IMAGE_EXTS)));
     if (videos) accept.push.apply(accept, Object.keys(VIDEO_MIMES).concat(Object.keys(VIDEO_EXTS)));
     elements.fileInput.accept = accept.concat(ACCEPTED_DOCUMENTS).join(',');
     const visuals = [images ? 'Images' : '', videos ? (images ? 'videos' : 'Videos') : ''].filter(Boolean);
-    const withMedia = visuals.length > 0 || state.media.has('pdf');
+    const withMedia = visuals.length > 0 || readsMedia('pdf');
     elements.dropHelp.textContent = (visuals.length ? visuals.join(', ') + ', text' : 'Text') +
       ', source code or PDF files' + (withMedia
       ? ' (up to 24 MiB per media file, 42 MiB of media in total, 25 MiB per document)' : ' (up to 25 MiB)');
@@ -414,15 +433,38 @@
     state.capabilities = capabilities;
     state.media = new Set(Array.isArray(capabilities.media) ? capabilities.media : []);
     state.efforts = Array.isArray(capabilities.thinking_efforts) ? capabilities.thinking_efforts : [];
-    if (Number.isInteger(capabilities.max_output_tokens)) state.maxOutput = capabilities.max_output_tokens;
-    elements.maxTokens.max = String(state.maxOutput);
+    state.maxOutput = Number.isInteger(capabilities.max_output_tokens) ? capabilities.max_output_tokens : Infinity;
+    if (Number.isFinite(state.maxOutput)) elements.maxTokens.max = String(state.maxOutput);
+    else elements.maxTokens.removeAttribute('max');
     const defaultValue = capabilities.default_max_tokens;
-    if (Number.isInteger(defaultValue)) {
+    if (Number.isInteger(defaultValue) && Number.isFinite(state.maxOutput)) {
       elements.maxTokens.placeholder = 'Server default (up to ' + formatNumber(defaultValue, 0) + ')';
       elements.limitHint.textContent = 'Total output tokens, thinking included. Leave blank for the server default (up to ' +
         formatNumber(defaultValue, 0) + ', capped to free context). The largest limit is ' +
         formatNumber(state.maxOutput, 0) + '.';
+    } else {
+      elements.maxTokens.placeholder = 'Server default';
+      elements.limitHint.textContent = 'Total output tokens, thinking included. Leave blank for the server default.';
     }
+    updateMediaControls();
+    if (getActiveConversation()) renderParameters();
+  }
+
+  /**
+   * Mark the capabilities as unknown, for a model that is not loaded.
+   *
+   * @return {void}
+   * @llmdoc Unknown is not "none": the saved effort and the media of the chat stay in the request that loads the model.
+   */
+  function forgetCapabilities() {
+    if (state.media === null) return;
+    state.capabilities = null;
+    state.media = null;
+    state.efforts = null;
+    state.maxOutput = Infinity;
+    elements.maxTokens.removeAttribute('max');
+    elements.maxTokens.placeholder = 'Server default';
+    elements.limitHint.textContent = 'Total output tokens, thinking included. Leave blank for the server default.';
     updateMediaControls();
     if (getActiveConversation()) renderParameters();
   }
@@ -555,13 +597,28 @@
    * Summarize a chat to find out later whether this tab changed it.
    *
    * @param {Object} conversation Chat.
-   * @return {string} JSON of the chat, with the size of each media in place of its content.
-   * @llmdoc The media never changes after it is attached, and copying it would double the memory of the page.
+   * @return {Object} Normalized JSON and references to the media strings.
+   * @llmdoc Field order and the displayed server temperature are not edits. Keeping references avoids copying media into
+   *         the JSON while still distinguishing attachments with different content and the same size.
    */
   function fingerprint(conversation) {
-    return JSON.stringify(conversation, function (key, value) {
-      return key === 'data_url' ? String(value).length : value;
+    const normalizada = conversation ? migrateConversation(conversation, null) : null;
+    const campos = normalizada && Object.fromEntries(Object.keys(normalizada).sort().map(function (campo) {
+      return [campo, normalizada[campo]];
+    }));
+    const midias = [];
+    const texto = JSON.stringify(campos, function (key, value) {
+      if (key !== 'data_url' || typeof value !== 'string') return value;
+      midias.push(value);
+      return value.length;
     });
+    return {
+      texto, midias,
+      igual: function (outra) {
+        return Boolean(outra && texto === outra.texto && midias.length === outra.midias.length &&
+          midias.every(function (midia, indice) { return midia === outra.midias[indice]; }));
+      }
+    };
   }
 
   /**
@@ -571,9 +628,9 @@
    * @return {void}
    * @llmdoc Common base of the comparison made by `absorbStored`.
    */
-  function markSaved(text) {
+  function markSaved(text, conversas = state.conversations) {
     state.storedText = text;
-    state.savedPrints = new Map(state.conversations.map(function (c) { return [c.id, fingerprint(c)]; }));
+    state.savedPrints = new Map(conversas.map(function (c) { return [c.id, fingerprint(c)]; }));
   }
 
   /**
@@ -598,9 +655,8 @@
    * Bring into this tab what another tab saved since the last read or write.
    *
    * @return {boolean} True when some chat was added, updated or removed here.
-   * @llmdoc Compares each chat with the last text both sides knew. A chat only changed in the other tab comes from there, a
-   *         chat changed in this one stays, and a chat deleted on one side goes unless the other changed it. The open chat is
-   *         never removed, nor replaced during an answer. When both tabs changed the same chat, this one wins.
+   * @llmdoc Uses the last shared history as the baseline. Divergent local versions get a new ID, leaving the remote
+   *         version at the original ID. An editor, an answer in progress or a draft keeps its original context.
    */
   function absorbStored() {
     const text = readStored(CONVERSATIONS_KEY);
@@ -608,62 +664,124 @@
     const theirs = chatsById(text);
     if (!theirs) return false;
     const base = chatsById(state.storedText) || new Map();
-    const same = function (a, b) { return JSON.stringify(a) === JSON.stringify(b); };
-    const mine = new Set(state.conversations.map(function (c) { return c.id; }));
+    const same = function (a, b) { return fingerprint(a).igual(fingerprint(b)); };
+    const mine = new Map(state.conversations.map(function (c) { return [c.id, c]; }));
+    const novas = [];
     let changed = false;
     const kept = state.conversations.filter(function (conversation) {
       const id = conversation.id;
       const active = id === state.activeId;
       const their = theirs.get(id);
-      const untouched = !(active && state.generating) && fingerprint(conversation) === state.savedPrints.get(id);
-      if (!their) {
-        const remove = untouched && !active && base.has(id);
-        changed = changed || remove;
-        return !remove;
-      }
-      if (untouched && !same(their, base.get(id))) {
-        Object.keys(conversation).forEach(function (key) { delete conversation[key]; });
-        Object.assign(conversation, migrateConversation(their, null));
+      const anterior = base.get(id);
+      if (same(their, anterior)) return true;
+      const digitando = active && (elements.input.value !== '' || state.pendingAttachments.length > 0);
+      const emUso = active && (state.generating || state.editingIndex >= 0 || digitando);
+      const alteradaAqui = !fingerprint(conversation).igual(state.savedPrints.get(id));
+      if ((emUso || alteradaAqui) && !same(their, conversation)) {
+        // Keep the same object: the streaming response and message editor may still be using it.
+        conversation.id = generateId();
+        conversation.title += ' (local copy)';
+        if (active) state.activeId = conversation.id;
+        if (digitando) {
+          showAttachmentError(their
+            ? 'This chat changed in another tab. Your draft and attachments are in a local copy with the original context.'
+            : 'This chat was deleted in another tab. Your draft and attachments are in a local copy.');
+        }
+        if (their) novas.push(migrateConversation(their, null));
         changed = true;
+        return true;
       }
+      changed = true;
+      if (!their) return false;
+      Object.keys(conversation).forEach(function (key) { delete conversation[key]; });
+      Object.assign(conversation, migrateConversation(their, null));
       return true;
     });
-    const added = Array.from(theirs.values()).filter(function (their) {
-      return !mine.has(their.id) && !(base.has(their.id) && same(their, base.get(their.id)));
-    }).map(function (their) { return migrateConversation(their, null); });
-    if (added.length) {
+    theirs.forEach(function (their, id) {
+      if (!mine.has(id) && !same(their, base.get(id))) novas.push(migrateConversation(their, null));
+    });
+    if (novas.length) {
       changed = true;
-      kept.push.apply(kept, added);
+      kept.push.apply(kept, novas);
       kept.sort(function (a, b) { return (b.created || 0) - (a.created || 0); });
     }
-    const touched = new Map(state.savedPrints);
+    const touched = state.savedPrints;
     state.conversations = kept;
     markSaved(text);
-    // A chat this tab changed and has not saved yet must still count as changed in the next comparison.
+    // Only versions acknowledged by storage become clean. Local copies stay dirty until written.
     kept.forEach(function (c) {
-      if (mine.has(c.id) && !(theirs.has(c.id) && same(theirs.get(c.id), c))) state.savedPrints.set(c.id, touched.get(c.id));
+      if (!theirs.has(c.id) || !same(theirs.get(c.id), c)) state.savedPrints.set(c.id, touched.get(c.id));
     });
+    if (!getActiveConversation()) {
+      if (kept.length) state.activeId = kept[0].id;
+      else createConversation();
+    }
     return changed;
   }
 
   /**
-   * Save the chats and the active one in the `localStorage`.
-   *
-   * @return {void}
-   * @llmdoc Called on every change. What another tab saved meanwhile is kept (see `absorbStored`). When the quota is
-   *         exceeded, it saves the attachments without their media and with shorter text, and says so. Writes nothing in demo mode, so sample chats never mix with the real history.
+   * Queue a history write behind the other tabs of the same session.
+   * @return {Promise<void>} Resolves after the write or a visible storage error.
+   * @llmdoc An IndexedDB read-write transaction serializes the synchronous localStorage read/merge/write, including on
+   *         HTTP origins without Web Locks. The history format stays unchanged, and rapid edits share a pending write.
    */
   function saveConversations() {
-    if (state.demo) return;
-    absorbStored();
+    if (state.demo) return Promise.resolve();
+    if (state.gravacaoAgendada) return state.gravacaoAgendada;
+    if (!state.bancoDeGravacao) {
+      state.bancoDeGravacao = new Promise(function (resolve, reject) {
+        const abertura = window.indexedDB.open(CONVERSATIONS_KEY + '.writes', 1);
+        abertura.onupgradeneeded = function () { abertura.result.createObjectStore('history'); };
+        abertura.onsuccess = function () { resolve(abertura.result); };
+        abertura.onerror = function () { reject(abertura.error); };
+        abertura.onblocked = function () { reject(new Error('History synchronization is blocked')); };
+      });
+    }
+    state.gravacaoAgendada = state.bancoDeGravacao.then(function (banco) {
+      return new Promise(function (resolve, reject) {
+        // The request runs under the exclusive transaction. localStorage writes are synchronous.
+        const transacao = banco.transaction('history', 'readwrite');
+        transacao.onabort = function () { reject(transacao.error); };
+        transacao.objectStore('history').get(0).onsuccess = function () {
+          state.gravacaoAgendada = null;
+          try {
+            gravarConversas();
+            resolve();
+          } catch (erro) {
+            reject(erro);
+          }
+        };
+      });
+    }).catch(function (erro) {
+      state.bancoDeGravacao = null;
+      state.gravacaoAgendada = null;
+      console.warn('Could not synchronize chat history:', erro);
+      showAttachmentError('The browser did not allow safe history synchronization. Your changes are still in this tab.');
+    });
+    return state.gravacaoAgendada;
+  }
+
+  /**
+   * Merge and write history while holding the browser's shared write transaction.
+   * @return {void}
+   * @llmdoc An in-flight answer remains in memory only. Under quota pressure, save compacted attachments and report it.
+   */
+  function gravarConversas() {
+    const antes = fingerprint(getActiveConversation());
+    const mudou = absorbStored();
+    const conversas = state.respostaPendente ? state.conversations.map(function (c) {
+      return c.messages.includes(state.respostaPendente) ? Object.assign({}, c, {
+        messages: c.messages.filter(function (m) { return m !== state.respostaPendente; })
+      }) : c;
+    }) : state.conversations;
     try {
-      const text = JSON.stringify(state.conversations);
+      const text = JSON.stringify(conversas);
       localStorage.setItem(CONVERSATIONS_KEY, text);
-      markSaved(text);
+      markSaved(text, conversas);
       localStorage.setItem(ACTIVE_KEY, state.activeId || '');
     } catch (error) {
       try {
-        const compact = state.conversations.map(function (c) {
+        const compact = conversas.map(function (c) {
           return Object.assign({}, c, {
             messages: (c.messages || []).map(function (m) {
               if (!Array.isArray(m.attachments) || !m.attachments.length) return m;
@@ -682,7 +800,8 @@
         });
         const compactText = JSON.stringify(compact);
         localStorage.setItem(CONVERSATIONS_KEY, compactText);
-        markSaved(compactText);
+        // Full attachments are still local changes relative to the compacted data shared with other tabs.
+        markSaved(compactText, compact);
         localStorage.setItem(ACTIVE_KEY, state.activeId || '');
         showAttachmentError('The storage of the browser is full. The attachments of every chat, the newest included, were saved without their media and with shortened text; this page keeps them until it is reloaded.');
       } catch (error2) {
@@ -692,6 +811,18 @@
           : 'The storage of the browser is full and this chat could not be saved. Delete older chats to free space.');
       }
     }
+    if (mudou) redesenharAposSincronizacao(antes);
+  }
+
+  /**
+   * Refresh the history after merging, without interrupting a streaming answer or wiping a message editor.
+   * @param {Object} antes Fingerprint of the active chat before the merge.
+   * @return {void}
+   * @llmdoc The composer stays attached to its original chat or to the local copy created by the merge.
+   */
+  function redesenharAposSincronizacao(antes) {
+    if (state.generating || state.editingIndex >= 0 || fingerprint(getActiveConversation()).igual(antes)) renderList();
+    else renderAll();
   }
 
   /**
@@ -867,7 +998,7 @@
     fillThinkingOptions(elements.quickThinking, true, conversation);
     const effectiveLimit = effectiveOutputLimit(conversation);
     const limits = Array.from(new Set(QUICK_LIMITS.concat(state.maxOutput, effectiveLimit === null ? [] : effectiveLimit)))
-      .filter(function (limit) { return limit <= state.maxOutput; })
+      .filter(function (limit) { return Number.isFinite(limit) && limit <= state.maxOutput; })
       .sort(function (a, b) { return a - b; });
     const defaultValue = state.capabilities && state.capabilities.default_max_tokens;
     const defaultOption = document.createElement('option');
@@ -1880,9 +2011,12 @@
             content_base64: contentBase64
           })
         });
-        const data = await answer.json().catch(function () { return {}; });
+        const data = await answer.json().catch(function () {
+          if (answer.ok) throw new Error('Could not read the extraction response');
+          return null;
+        });
         if (!answer.ok) {
-          const errorMessage = String(data.error || '');
+          const errorMessage = String(data?.error || '');
           const scannedPdf = isPdf && answer.status === 422 &&
             errorMessage.toLowerCase().includes('without extractable text');
           if (scannedPdf && !supportsMedia('pdf_visual')) {
@@ -1899,8 +2033,9 @@
             throw new Error(errorMessage || ('HTTP ' + answer.status));
           }
         }
-        const sendInline = !answer.ok || (data.scanned_pages > 0 && supportsMedia('pdf_visual') &&
+        const sendInline = !answer.ok || (data?.scanned_pages > 0 && supportsMedia('pdf_visual') &&
           file.size <= MEDIA_LIMIT_BYTES && totalPendingMediaBytes() + file.size <= TOTAL_MEDIA_LIMIT_BYTES);
+        if (!sendInline && typeof data?.text !== 'string') throw new Error('The extraction response did not contain text');
         const target = state.pendingAttachments.find(function (a) { return a.id === id; });
         if (target) {
           Object.assign(target, sendInline ? {
@@ -2250,9 +2385,8 @@
       stream: true,
       stream_options: { include_usage: true }
     };
-    if (state.modelName) {
-      requestBody.model = state.modelName;
-    }
+    const destino = (state.multiEngine && state.chosenModel) || state.modelName;
+    if (destino) requestBody.model = destino;
     if (conversation.custom_temperature) {
       requestBody.temperature = conversation.temperature;
     }
@@ -2317,6 +2451,8 @@
   async function requestAnswer() {
     const conversation = getActiveConversation();
     readParameters();
+    // The tab stays with the model it showed when it sent its first message, even if the server unloads it later.
+    if (state.multiEngine && !state.chosenModel) state.chosenModel = state.modelName;
     const requestBody = buildApiRequest(conversation);
     const message = { role: 'assistant', content: '', thinking: '' };
     const accumulator = {
@@ -2325,6 +2461,7 @@
     };
     state.sending = accumulator;
     state.editingIndex = -1;
+    state.respostaPendente = message;
     conversation.messages.push(message);
     setGenerating(true);
     updateProgress('Sending to the server…');
@@ -2408,8 +2545,7 @@
           message.metrics = consolidateMetrics(accumulator);
         }
         conversation.messages.push({ role: 'assistant', content: error.message, error: true });
-        finishAnswer(conversation);
-        return;
+        return finishAnswer(conversation);
       }
     }
     accumulator.end = performance.now();
@@ -2419,7 +2555,7 @@
       accumulator.firstAnswer = performance.now();
     }
     message.metrics = consolidateMetrics(accumulator);
-    finishAnswer(conversation);
+    return finishAnswer(conversation);
   }
 
   /**
@@ -2443,13 +2579,14 @@
   /**
    * Close the cycle of an answer: save and redraw.
    * @param {Object} conversation Chat that got the answer.
-   * @return {void}
+   * @return {Promise<void>} Resolves once the history write has been handled.
    * @llmdoc Also names an old chat that still had the default title. Keeps the reading position when the user scrolled up.
    */
-  function finishAnswer(conversation) {
+  async function finishAnswer(conversation) {
     state.controller = null;
+    state.respostaPendente = null;
     updateTitle(conversation);
-    saveConversations();
+    await saveConversations();
     setGenerating(false);
     renderList();
     renderMessages();
@@ -2467,6 +2604,10 @@
     const loadingAttachment = state.pendingAttachments.some(function (a) { return a.loading; });
     const readyAttachments = state.pendingAttachments.filter(function (a) { return !a.loading; });
     if (state.generating || loadingAttachment || (!text.trim() && !readyAttachments.length)) {
+      return;
+    }
+    if (state.multiEngine && !state.modelName) {
+      showAttachmentError('Choose a model before sending a message.');
       return;
     }
     const refused = readyAttachments.find(function (a) { return isVisualAttachment(a) && !supportsMedia(a.category); });
@@ -2540,11 +2681,12 @@
    *         accepted with an attachment that will really be sent.
    */
   function saveEdit(index, text) {
+    if (state.generating || state.editingIndex !== index) return;
+    // Fork before applying an edit if another tab updated this chat but its storage event has not arrived yet.
+    if (!state.demo) absorbStored();
     const conversation = getActiveConversation();
-    const targetMessage = conversation && conversation.messages[index];
-    if (state.generating || !targetMessage) {
-      return;
-    }
+    const targetMessage = conversation?.messages[index];
+    if (targetMessage?.role !== 'user' || index !== lastUserIndex()) return;
     const attachments = Array.isArray(targetMessage.attachments) ? targetMessage.attachments : [];
     if (!text.trim() && !attachments.some(hasEngineContent)) {
       if (attachments.length) showAttachmentError('Write a message: the media attached to this one can no longer be sent.');
@@ -2617,15 +2759,18 @@
    * Update the selection and the lock of the model dropdown.
    *
    * @return {void}
-   * @llmdoc Locked during a generation, during a switch (this page's or another one's) and without support in the server.
+   * @llmdoc Locked during a generation, during a switch (this page's or another one's) and without support in the server. A
+   *         server with several models needs no switch support: the choice only changes the `model` of the next messages.
    */
   function updateModelSelectorFromState() {
     if (!modelSelectorUI) return;
     const switching = Boolean(state.switchingModel);
     modelSelectorUI.setVisualState({ switching: switching });
     modelSelectorUI.setDisabled(
-      state.demo || state.generating || switching || state.remoteSwitchActive || !state.switchEnabled ||
-      state.catalogModels.length < 2
+      state.demo || state.generating || switching || state.remoteSwitchActive ||
+      (state.multiEngine ? !state.catalogModels.some(function (modelo) {
+        return modelo.id !== state.modelName && modelo.available !== false;
+      }) : !state.switchEnabled || state.catalogModels.length < 2)
     );
     const wantedValue = switching ? state.switchingModel.target : state.modelName;
     modelSelectorUI.setValue(wantedValue || '', state.modelName || 'Model…');
@@ -2699,7 +2844,8 @@
       title: profileTitle
     });
     profileSelectorUI.setDisabled(
-      state.demo || state.generating || switching || state.remoteSwitchActive || !state.switchEnabled || targets < 1
+      state.demo || state.generating || switching || state.remoteSwitchActive || state.multiEngine ||
+      !state.switchEnabled || targets < 1
     );
   }
 
@@ -2760,28 +2906,40 @@
   function applyModelCatalog(catalog) {
     if (!catalog || !Array.isArray(catalog.models)) return;
     window.ModalApp.setDeadline(catalog.switch_timeout_s);
-    state.catalogModels = catalog.models;
+    const ultimo = state.ultimoEstadoDosMotores;
+    const modelos = catalog.models.slice();
+    if (state.multiEngine && ultimo?.auto_load_lru) {
+      // A switch controller may only list residents. The router also publishes IDs it can load on demand.
+      const conhecidos = new Set(modelos.map(function (modelo) { return modelo.id; }));
+      for (const id of ultimo.catalog_models || []) {
+        if (!conhecidos.has(id)) modelos.push({ id, name: id, loaded: (ultimo.loaded_models || []).includes(id) });
+      }
+    }
+    state.catalogModels = modelos;
     state.lastCatalogMs = Date.now();
     state.switchEnabled = Boolean(catalog.switch_enabled);
-    if (catalog.active_profile) state.activeProfile = catalog.active_profile;
+    const chosenModel = state.multiEngine ? state.chosenModel : '';
+    if (catalog.active_profile && !chosenModel) state.activeProfile = catalog.active_profile;
     if (modelSelectorUI) {
-      modelSelectorUI.setOptions(catalog.models.map(function (item) {
+      modelSelectorUI.setOptions(modelos.map(function (item) {
         const dims = [];
         if (item.layers) dims.push(item.layers + 'L');
         if (item.experts) dims.push(item.experts + 'E' + (item.top_k ? ' top-' + item.top_k : ''));
         if (item.precision) dims.push(item.precision);
         return {
           value: item.id,
-          text: item.name + (item.available === false ? ' (unavailable)' : ''),
+          text: item.name + (item.available === false ? ' (unavailable)'
+            : state.multiEngine && item.loaded === false ? ' (not loaded)' : ''),
           detail: dims.join(' · '),
           tooltip: item.description || '',
           off: item.available === false && !item.active
         };
       }));
     }
-    if (catalog.active_model) {
-      state.model = catalog.active_model;
-      state.modelName = catalog.active_model;
+    const currentModel = state.multiEngine ? chosenModel || rotaPrincipal(ultimo) : catalog.active_model;
+    if (currentModel) {
+      state.model = currentModel;
+      state.modelName = currentModel;
     }
     updateModelSelectorFromState();
     followRunningSwitch(catalog.switch);
@@ -2819,6 +2977,63 @@
   }
 
   /**
+   * Choose which model of a server with several models answers the next messages of this tab.
+   *
+   * @param {string} modelId ID of the chosen model.
+   * @return {void}
+   * @llmdoc Nothing is switched in the server. The choice stays when the model is unloaded: the next message loads it again,
+   *         or gets the refusal of the server, and never goes to another model.
+   */
+  function chooseServedModel(modelId) {
+    if (!modelId || state.generating) return;
+    state.chosenModel = modelId;
+    if (state.ultimoEstadoDosMotores) applyEngineState(state.ultimoEstadoDosMotores);
+    scheduleStatePoll(0);
+  }
+
+  /**
+   * Resolve the primary route without using engine metadata as a request destination.
+   * @param {Object|null} dados Router snapshot.
+   * @return {string} Loaded primary route, configured cold-start route, or no route.
+   * @llmdoc Matches the router: prefer the configured route among the loaded models, then the first loaded route.
+   */
+  function rotaPrincipal(dados) {
+    const filas = dados?.loaded_models || [];
+    const padrao = dados?.configured_default_model || '';
+    return filas.find(function (id) { return id.toLowerCase() === padrao.toLowerCase(); }) || filas[0] || padrao;
+  }
+
+  /**
+   * Show the state of the chosen model in place of the primary one, in a server with several models.
+   *
+   * @param {Object} data Body of `/api/state`.
+   * @return {Object} The same body, with the model fields, the capabilities and the profile of the chosen model.
+   * @llmdoc The capabilities of a model that is not loaded are unknown, so they come out empty (`forgetCapabilities`).
+   */
+  function viewChosenModel(data) {
+    const chosen = state.chosenModel;
+    if (!state.multiEngine || !chosen) return data;
+    const own = (data.models_state || {})[chosen];
+    if (!own) {
+      const entry = state.catalogModels.find(function (m) { return m.id === chosen; });
+      return Object.assign({}, data, {
+        model: chosen, model_name: (entry && entry.name) || chosen, active_model: { id: chosen }, chosen_not_loaded: true,
+        active_profile: { id: null, label: '' }, capabilities: {},
+        gdn_mxfp4: false, gdn_mxfp4_mode: null, context_used: 0, primary_max_context: null, prefix_cache: null
+      });
+    }
+    const primary = rotaPrincipal(data) === chosen;
+    return Object.assign({}, data, own, {
+      capabilities: (data.capabilities_by_model || {})[chosen],
+      primary_max_context: own.max_context,
+      active_profile: primary ? data.active_profile : {
+        id: own.slots + 'x' + own.max_context,
+        label: own.slots + (own.slots === 1 ? ' slot × ' : ' slots × ') + formatNumber(own.max_context, 0) + ' tokens'
+      }
+    });
+  }
+
+  /**
    * Open the switch dialog for another model or another profile.
    *
    * @param {string} targetModel ID of the chosen model; in a profile switch, the active one.
@@ -2846,7 +3061,9 @@
     await trackSwitchInModal(targetModel, profile, window.ModalApp.switchModel({
       title: sameModel ? 'Switch profile' : 'Switch model',
       origin: { model: state.modelName, profileLabel: live.label || live.id || null, production: live.production || null },
-      target: { model: targetModel, profile: profile, profileLabel: chosenProfile ? chosenProfile.label : null,
+      target: { model: targetModel, profile: profile,
+        profileLabel: !profile && catalogModel && catalogModel.largest_context_on_switch
+          ? 'largest context that fits in memory' : chosenProfile ? chosenProfile.label : null,
         production: chosenProfile ? chosenProfile.production : null },
       observation: 'The context kept in the engine for this chat is dropped; the chat history in this browser stays.'
     }), focusOrigin);
@@ -2882,9 +3099,12 @@
       const switchActiveNow = Boolean(stateData && stateData.model_switch && stateData.model_switch.in_progress);
       const switchFinished = state.remoteSwitchActive && !switchActiveNow;
       state.remoteSwitchActive = switchActiveNow;
+      const knewMultiEngine = state.multiEngine;
       applyEngineState(stateData);
       const activeEntry = state.catalogModels.find(function (m) { return m.active; }) || null;
-      const modelChanged = Boolean(activeEntry && state.realStateModelId && activeEntry.id !== state.realStateModelId);
+      const modelChanged = state.multiEngine
+        ? !knewMultiEngine || state.catalogModels.some(function (m) { return Boolean(m.loaded) !== (stateData.loaded_models || []).includes(m.id); })
+        : Boolean(activeEntry && state.realStateModelId && activeEntry.id !== state.realStateModelId);
       const catalogExpired = !state.generating && (Date.now() - state.lastCatalogMs >= 15000);
       if (!state.catalogModels.length || switchFinished || (!state.generating && modelChanged) || catalogExpired) {
         await pollModelCatalog();
@@ -2915,8 +3135,12 @@
    * @llmdoc Updates capabilities, live profile, model names, indicator, tooltip and tab title, and opens the progress of a
    *         switch in progress. The phase of the request only changes during a generation of this tab, and until the server
    *         accepts the message (first event with its `id`) it stays at "Sending", whatever the engine is doing for others.
+   *         In a server with several models, everything shown is of the model chosen in this tab (`viewChosenModel`).
    */
   function applyEngineState(data) {
+    state.multiEngine = data.multi_engine === true;
+    state.ultimoEstadoDosMotores = state.multiEngine ? data : null;
+    data = viewChosenModel(data);
     const stateName = data.state || 'unknown';
     const engineStart = (data.engine_start && typeof data.engine_start === 'object') ? data.engine_start : null;
     const starting = Boolean(engineStart && engineStart.phase === 'starting');
@@ -2927,7 +3151,11 @@
     if (data.active_profile && typeof data.active_profile === 'object') {
       state.activeProfile = data.active_profile;
     }
-    applyCapabilities(data.capabilities);
+    if (state.multiEngine && !Object.keys(data.capabilities || {}).length) forgetCapabilities();
+    else applyCapabilities(data.capabilities);
+    if (data.chosen_not_loaded) {
+      text += data.auto_load_lru ? ' · the next message loads the model' : ' · model not loaded';
+    }
     const weightsMode = labelWeightsMode(data.gdn_mxfp4_mode);
     if (data.gdn_mxfp4 === true) {
       text += ' · ' + weightsMode.short;
@@ -2942,7 +3170,8 @@
     const realStateId = String((active && active.id) || data.model || data.model_name || (active && active.name) || '');
     state.realStateModelId = realStateId;
     const stateActiveEntry = state.catalogModels.find(function (m) { return m.active; }) || null;
-    const modelId = realStateId || (stateActiveEntry && stateActiveEntry.id) || state.modelName;
+    const modelId = state.multiEngine ? state.chosenModel || rotaPrincipal(data)
+      : realStateId || (stateActiveEntry && stateActiveEntry.id) || state.modelName;
     const modelName = data.model_name || (active && active.name) || (stateActiveEntry && stateActiveEntry.name) || modelId ||
       'the model';
     state.modelName = modelId;
@@ -2965,14 +3194,17 @@
       if (active.dll_dir || active.dll) tooltipLines.push('Build: ' + [active.dll_dir, active.dll].filter(Boolean).join('\\'));
       if (active.mode) tooltipLines.push('Mode: ' + labelEngineMode(active.mode) + (active.slots ? ' (' + active.slots + ' slots)' : '') + (active.batch_route ? ' · ' + active.batch_route : ''));
     }
-    if (state.media.size) {
+    if (state.media && state.media.size) {
       tooltipLines.push('Reads: ' + Array.from(state.media, function (media) { return MEDIA_NAMES[media] || media; }).join(', '));
     }
     if (Number.isInteger(data.gdn_mxfp4_mode)) {
       tooltipLines.push('Weights mode: ' + weightsMode.long);
     }
-    if (Number.isFinite(data.max_context)) {
-      tooltipLines.push('Max context: ' + formatNumber(data.max_context, 0) + ' tokens per slot');
+    const perSlotMaxContext = (data.multi_engine === true)
+      ? (Number.isFinite(data.primary_max_context) && data.primary_max_context > 0 ? data.primary_max_context : null)
+      : data.max_context;
+    if (Number.isFinite(perSlotMaxContext)) {
+      tooltipLines.push('Max context: ' + formatNumber(perSlotMaxContext, 0) + ' tokens per slot');
     }
     if (state.activeProfile && state.activeProfile.label) {
       tooltipLines.push('Profile: ' + state.activeProfile.label + (state.activeProfile.cataloged !== false ? '' : ' (not in catalog)'));
@@ -3151,13 +3383,15 @@
    *         reads images; otherwise the text of the clipboard, if any, is pasted as usual.
    */
   function bindEvents() {
+    window.addEventListener('beforeunload', function (event) {
+      if (!state.gravacaoAgendada) return;
+      event.preventDefault();
+      event.returnValue = true;
+    });
     window.addEventListener('storage', function (event) {
       if (event.key !== CONVERSATIONS_KEY || state.demo) return;
-      const before = fingerprint(getActiveConversation() || null);
-      if (!absorbStored()) return;
-      // A message being edited is not redrawn: closing the edit, saved or not, shows the new messages.
-      if (state.editingIndex >= 0 || fingerprint(getActiveConversation() || null) === before) renderList();
-      else renderAll();
+      const antes = fingerprint(getActiveConversation());
+      if (absorbStored()) redesenharAposSincronizacao(antes);
     });
     elements.composer.addEventListener('submit', function (event) {
       event.preventDefault();

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from .app import add_options, run, options_from
@@ -30,9 +31,22 @@ def main(arguments: list[str] | None = None) -> int:
     parser.add_argument("--context", type=int, default=131072, metavar="N",
                         help="context tokens per slot (default: 131072)")
     parser.add_argument("--media", action="store_true", help="accept images, video and scanned PDF files")
+    parser.add_argument('--tool-policy', choices=('compat', 'strict', 'recover'), action='append',
+                        help='server tool policy (default: recover unless configured by environment)')
+    parser.add_argument('--tool-retries', choices=('1', '2'), action='append',
+                        help='maximum additional generations in recover mode (default: 1)')
     add_options(parser)
     options = parser.parse_args(arguments)
+    ajustes = {}
+    for chave, valores in [('LLM_HTTP_TOOL_POLICY', options.tool_policy), ('LLM_HTTP_TOOL_RETRIES', options.tool_retries)]:
+        if valores:
+            if len(set(valores)) > 1 or os.environ.get(chave, valores[0]) != valores[0]:
+                parser.error(f'conflicting values for {chave}')
+            ajustes[chave] = valores[0]
+    os.environ.update(ajustes)
     try:
+        from .tools import politicas_ferramentas
+        politicas_ferramentas()
         capabilities = Capabilities(slots=options.slots, max_context=options.context,
                                     media=frozenset(MEDIA_TYPES if options.media else ()),
                                     parameters=frozenset(OPTIONAL_PARAMETERS), raw_prompt=True, max_logprobs=20,

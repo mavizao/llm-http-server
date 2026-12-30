@@ -29,6 +29,33 @@ python -m llm_http_server --slots 2 --media
 
 Open `http://127.0.0.1:8080/` for the dashboard or `http://127.0.0.1:8080/chat` for the chat.
 
+The chat saves conversations in this browser's local storage. It uses IndexedDB to serialize writes from different
+tabs. If two tabs change the same conversation, the chat can keep a separate local copy rather than overwrite
+either version. If the browser blocks synchronization, the chat warns you and changes stay in the tab only.
+
+## Tool calls
+
+The default is **`recover` with at most one additional generation**. For Chat Completions, Responses and
+Messages, the server checks tool arguments against the supported schema subset. If a call is malformed or a
+mandatory call is missing, the server can send private structural feedback to the same model before returning
+a result. It never runs tools or judges whether the model completed the task. Ordinary text is allowed in
+`auto` mode. An extra generation can increase latency and prefill work; all attempts share the output budget.
+
+Set these process environment variables before starting the server:
+
+| Setting | Behavior |
+|---|---|
+| No tool settings, or `LLM_HTTP_TOOL_POLICY=recover` | Strict validation and up to one retry |
+| `LLM_HTTP_TOOL_RETRIES=2` | Allow up to two retries with implicit or explicit `recover` |
+| `LLM_HTTP_TOOL_POLICY=strict` | Same validation and explicit errors, no retry |
+| `LLM_HTTP_TOOL_POLICY=compat` | Previous permissive behavior, no retry |
+
+**Upgrading:** clients must handle HTTP 422 or a terminal streaming error when no usable result survives.
+With tools, `recover` and `strict` suppress raw log probabilities. To keep the previous default, set `compat`
+and unset retry and individual switches. Explicit legacy switches retain their independent behavior; do not
+combine them with named profiles or retry settings. The simulated server also accepts `--tool-policy` and
+`--tool-retries`. See [policy details and retry limits](docs/ENGINE-INTERFACE.md#tool-recovery).
+
 ## Use it in an engine
 
 ```python
@@ -92,11 +119,20 @@ print(response.output_text)
   than `none`.
 - The server stores nothing. `store` is accepted and answered as `false`; send the whole history in `input`.
   `previous_response_id`, `conversation`, `background: true`, stored prompts, uploaded files and the tools hosted by OpenAI
-  are refused with a 400.
+  are refused with a 400. Only flat `function` tools are supported. For Codex, select the Responses wire API,
+  set `web_search = "disabled"` and disable agent or MCP integrations that emit `namespace` groups. Check the
+  actual request: if the client still sends `namespace` or `web_search`, it is not compatible with this endpoint.
 - The thinking leaves as `reasoning_text` in the `content` of a `reasoning` item, without summary or encryption. Send the
   item back as it came to keep it in the history.
 - `usage.output_tokens_details.reasoning_tokens` is an estimate when there is thinking, marked with `estimated: true`.
 - `strict` of a tool has no effect and is answered as `false`.
+
+## Serving multiple models
+
+An engine integration can supply a `MultiEngineRouter` to serve several models on one port. `GET /v1/models`
+lists loaded models. Pass the desired identifier in `model` on each request. The chat selects the model for
+subsequent messages in that tab; the dashboard can display metrics for a selected model. Single-engine
+integrations keep their existing switch behavior. See [routing and loading](docs/ENGINE-INTERFACE.md#multi-model-routing).
 
 ## Options
 
@@ -110,7 +146,11 @@ print(response.output_text)
 | `--token-file FILE` | none | File with the API token |
 | `--allow-no-token` | off | Allow external access without a token |
 | `--metrics-db FILE` | set by the engine | SQLite file for the metrics |
+| `--auto-load-lru` | off | Load on demand with a multi-model router and loader, evicting idle models when needed; not for the single-engine demo |
 | `--quiet` | off | Turn the access log off |
+
+When listening externally, `--allowed-origins` replaces the implicit list derived from allowed hosts.
+Include the server's own browser origin (scheme, host and port) if you use the built-in chat or dashboard.
 
 ## Network access
 
@@ -134,9 +174,11 @@ do not trust, put a TLS proxy in front.
   not limited.
 - The server accepts 256 connections at a time and answers 503 above that.
 - A request body can have 64 MiB.
-- When its client disconnects, a request leaves the queue or stops generating, within about a second. Without a stream, a
-  client that closes only its sending side counts as disconnected. A prompt being read is only interrupted when the engine
-  hands over the next event.
+- Keep both sides of the connection open until the response ends, including for streams. Closing just the sending
+  side counts as a disconnect. The server checks for disconnects while queued and during generation. An engine
+  that is reading a prompt or generating an argument can stop only when it yields control.
+- Media limits count the entire request, including history. Start a new conversation or remove older media from
+  the history you send if the next attachment would exceed a limit. The server never silently removes attachments.
 
 On SIGTERM or Ctrl+C the server refuses new generations and waits up to 30 seconds for the responses in progress. A second
 Ctrl+C, or a second SIGTERM at least 2 seconds later, stops it at once. Give a service manager more than 30 seconds before
@@ -146,7 +188,10 @@ it kills the process.
 
 A PDF with a text layer becomes text for any engine. Install the `pdf` extra for the best extraction
 (`pip install "llm-http-server[pdf]"`); without it the server uses the `pdftotext` program when it is installed, and a small
-built-in parser for simple files otherwise. A scanned PDF needs an engine that reads it.
+built-in parser for simple files otherwise. Install the same extra for AES-encrypted files that open without a
+password. Password-protected documents requiring a nonempty password are not supported. A scanned PDF needs an
+engine that reads it. With the extra, a nearly full-page image can also identify a scan behind a text stamp;
+this heuristic may miss cropped images or images embedded in PDF forms.
 
 In a PDF that mixes pages with text and scanned pages, an engine that reads scanned files gets the text of the first and the
 image of the others, in the order of the document. A page with little text that draws something, such as a title over a chart,

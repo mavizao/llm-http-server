@@ -17,6 +17,7 @@ import pytest
 
 from llm_http_server.contract import ModelSwitchInProgress, InvalidRequest
 from llm_http_server.core.queue import MultiplexedQueue
+from llm_http_server.core.security import Policy
 from llm_http_server.core.streams import FOLLOW_END_BLOCK
 from llm_http_server.metrics.registry import Registry
 from llm_http_server.mock import SimulatedEngine
@@ -234,6 +235,173 @@ def test_disconnection_cancels_the_generation(core):
     assert (status, json.loads(body)["text"]) == (200, "t0 ")
 
 
+@pytest.mark.parametrize(('caminho', 'corpo'), [
+    ('/v1/chat/completions', {'messages': [{'role': 'user', 'content': 'Hello'}]}),
+    ('/v1/completions', {'prompt': 'Hello'}),
+    ('/v1/messages', {'max_tokens': 16, 'messages': [{'role': 'user', 'content': 'Hello'}]}),
+    ('/v1/responses', {'input': 'Hello'}),
+])
+def test_transmissao_desconectada_sai_da_fila(core, caminho, corpo):
+    """Drop a disconnected stream before the occupied slot becomes available."""
+    servidor, motor, registro = core
+    vaga = servidor.engine.admit({'id': 'occupied', 'messages': []})
+    try:
+        dados = json.dumps({'model': 'm', 'stream': True, **corpo}).encode()
+        with socket.create_connection(('127.0.0.1', servidor.server_address[1]), timeout=5) as cliente:
+            cliente.sendall(f'POST {caminho} HTTP/1.1\r\nHost: localhost\r\n'
+                            f'Content-Length: {len(dados)}\r\n\r\n'.encode() + dados)
+            limite = time.monotonic() + 5
+            while servidor.engine.state()['queue'] != 1 and time.monotonic() < limite:
+                time.sleep(0.02)
+            assert servidor.engine.state()['queue'] == 1
+        limite = time.monotonic() + 5
+        while not registro.rows and time.monotonic() < limite:
+            time.sleep(0.02)
+        assert [(linha['status'], linha['reason']) for linha in registro.rows] == [(499, 'cancelled')]
+        assert servidor.engine.state()['queue'] == 0 and not motor.order
+    finally:
+        vaga.close()
+
+
+def test_prompt_substitui_apenas_substitutos_isolados(core, monkeypatch):
+    """Repair broken prompt prose without changing a pair or a literal backslash escape."""
+    servidor, motor, _ = core
+    pedidos = []
+    monkeypatch.setattr(motor, 'check_request', pedidos.append)
+    corpo = {'model': 'm', 'messages': [{'role': 'user', 'content': [
+        {'type': 'text', 'text': '\ud83d😀\udfff literal: ' + r'\ud83d'},
+    ]}]}
+    assert http_request(servidor, 'POST', '/v1/chat/completions', body=corpo)[0] == 200
+    assert pedidos[-1]['messages'][0]['content'] == '�😀� literal: ' + r'\ud83d'
+
+
+def test_argumentos_preservam_chaves_e_valores_validos(core, monkeypatch):
+    """Keep Unicode keys and values and literal escapes in nested tool arguments."""
+    servidor, motor, _ = core
+    pedidos = []
+    monkeypatch.setattr(motor, 'check_request', pedidos.append)
+    argumentos = {'😀': ['�', r'\ud800', {'texto': 'ação'}]}
+    corpo = {'model': 'm', 'messages': [
+        {'role': 'user', 'content': 'Hello'},
+        {'role': 'assistant', 'tool_calls': [
+            {'id': 'call_1', 'function': {'name': 'read', 'arguments': json.dumps(argumentos)}},
+        ]},
+        {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'Done'},
+    ]}
+    assert http_request(servidor, 'POST', '/v1/chat/completions', body=corpo)[0] == 200
+    assert pedidos[-1]['messages'][1]['tool_calls'][0]['arguments'] == argumentos
+
+
+@pytest.mark.parametrize(('caminho', 'corpo'), [
+    ('/v1/messages', {'max_tokens': 16, 'messages': [{'role': 'assistant', 'content': [
+        {'type': 'tool_use', 'name': 'read', 'id': 'call_1', 'input': {'nested': [{'text': '\ud800'}]}},
+    ]}]}),
+    ('/v1/chat/completions', {'messages': [{'role': 'user', 'content': 'Hello', '\ud800': 1}]}),
+    ('/v1/chat/completions', {'messages': [{'role': 'assistant', 'tool_calls': [
+        {'id': 'call_1', 'function': {'name': 'read', 'arguments': r'{"\ud800": "value"}'}},
+    ]}]}),
+    ('/v1/responses', {'input': [{'type': 'function_call', 'call_id': 'call_1', 'name': 'read',
+                                 'arguments': r'{"nested": ["\uDFFF"]}'}]}),
+])
+def test_dados_estruturados_rejeitam_substitutos_isolados(core, caminho, corpo):
+    """Reject malformed keys and nested arguments explicitly, even inside JSON strings."""
+    servidor, motor, _ = core
+    status, _, resposta = http_request(servidor, 'POST', caminho, body={'model': 'm', **corpo})
+    assert status == 400
+    assert 'invalid Unicode' in json.loads(resposta)['error']['message']
+    assert not motor.order
+
+
+@pytest.mark.parametrize('perfil', ['compat', 'strict', 'recover'])
+def test_historico_anthropic_preserva_argumento_integral(core, monkeypatch, perfil):
+    """An integral JSON decimal in a historical tool input reaches the engine exactly."""
+    monkeypatch.setenv('LLM_HTTP_TOOL_POLICY', perfil)
+    servidor, motor, _ = core
+    pedidos = []
+    monkeypatch.setattr(motor, 'check_request', pedidos.append)
+    corpo = {'model': 'm', 'max_tokens': 16, 'messages': [
+        {'role': 'user', 'content': 'Hello'},
+        {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': 'call_1', 'name': 'read', 'input': {'nested': ['NUMBER']}},
+        ]},
+        {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'call_1', 'content': 'Done'}]},
+    ]}
+    dados = json.dumps(corpo).encode().replace(b'"NUMBER"', b'9007199254740993.0')
+    status, _, resposta = http_request(servidor, 'POST', '/v1/messages', raw=dados)
+    assert status == 200, resposta
+    assert pedidos[-1]['messages'][1]['tool_calls'][0]['arguments'] == {'nested': [9007199254740993]}
+    dados = dados.replace(b'9007199254740993.0', b'0.10000000000000001')
+    status, _, resposta = http_request(servidor, 'POST', '/v1/messages', raw=dados)
+    assert status == 400
+    assert 'lossy numeric value in historical tool input' in json.loads(resposta)['error']['message']
+
+
+@pytest.mark.parametrize('caminho', ['/v1/chat/completions', '/v1/responses'])
+@pytest.mark.parametrize(('argumentos', 'motivo'), [
+    (r'{"nested": [{"destino": "A", "desti\u006eo": "B"}]}', 'duplicate JSON keys'),
+    ('{"n": 9007199254740993.0}', 'lose precision'),
+    ('{"n": 1000000000000000100.0}', 'lose precision'),
+])
+def test_historico_openai_rejeita_argumentos_com_perda(core, caminho, argumentos, motivo):
+    """Both APIs reject lossy history before the call can reach the engine."""
+    servidor, motor, _ = core
+    if caminho == '/v1/chat/completions':
+        dados = {'messages': [
+            {'role': 'user', 'content': 'Hello'},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'call_1', 'function': {'name': 'read', 'arguments': argumentos}},
+            ]},
+            {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'Done'},
+        ]}
+        campo = 'messages[1].tool_calls[0].function.arguments'
+    else:
+        dados = {'input': [
+            {'role': 'user', 'content': 'Hello'},
+            {'type': 'function_call', 'call_id': 'call_1', 'name': 'read', 'arguments': argumentos},
+            {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'Done'},
+        ]}
+        campo = 'input[1].arguments'
+    status, _, resposta = http_request(servidor, 'POST', caminho, body={'model': 'm', **dados})
+    assert status == 400, resposta
+    erro = json.loads(resposta)['error']
+    assert erro['param'] == campo and motivo in erro['message']
+    assert not motor.order
+
+
+@pytest.mark.parametrize('token', [None, 'test-token'])
+def test_health_oculta_erro_de_estado_sem_autenticacao(monkeypatch, token):
+    """Only callers allowed to see model details receive the state exception."""
+    motor = FakeEngine()
+    detalhe = '/private/test-model/weights'
+
+    def falhar():
+        raise RuntimeError(detalhe)
+
+    with running_server(motor, FakeRegistry(), policy=Policy.create('127.0.0.1', token=token)) as servidor:
+        monkeypatch.setattr(motor, 'state', falhar)
+        status, _, resposta = http_request(servidor, 'GET', '/health')
+        assert status == 503 and json.loads(resposta)['error']['code'] == 'engine_unavailable'
+        assert (detalhe.encode() in resposta) == (token is None)
+        if token:
+            status, _, resposta = http_request(servidor, 'GET', '/health',
+                                               headers={'Authorization': f'Bearer {token}'})
+            assert status == 503 and detalhe.encode() in resposta
+
+
+@pytest.mark.parametrize('transmissao', [False, True])
+def test_responses_rejeita_numeros_nao_finitos_no_eco(core, transmissao):
+    """A number overflowing a float returns a JSON error, not a broken JSON or SSE response."""
+    servidor, motor, _ = core
+    for campo, numero in [('max_tool_calls', b'1e400'), ('prompt_cache_key', b'{"nested": [-1e400]}')]:
+        corpo = {'model': 'm', 'input': 'Hello', 'stream': transmissao, campo: 'NUMBER'}
+        dados = json.dumps(corpo).encode().replace(b'"NUMBER"', numero)
+        status, cabecalhos, resposta = http_request(servidor, 'POST', '/v1/responses', raw=dados)
+        assert status == 400 and cabecalhos['content-type'].startswith('application/json')
+        erro = json.loads(resposta)['error']
+        assert erro['param'] == campo and 'finite numbers' in erro['message']
+    assert not motor.order
+
+
 @pytest.fixture
 def integrated(tmp_path):
     """Server with the simulated engine, the translators and a registry on disk."""
@@ -263,6 +431,23 @@ TOOL_BODY = {"model": "m", "max_tokens": 512, "messages": [{"role": "user", "con
                                                          "properties": {"n": {"type": "integer"}}}}]}
 
 
+def test_tool_addition_preserva_precisao_do_const(integrated, monkeypatch):
+    """A tool added in a system message keeps the exact numeric constraint."""
+    monkeypatch.setenv('LLM_HTTP_TOOL_POLICY', 'strict')
+    servidor, motor, _ = integrated
+    definicao = {'name': 'read', 'input_schema': {'type': 'object', 'properties': {'n': {'const': 'NUMBER'}}}}
+    adicao = {'type': 'tool_addition', 'tool': {'type': 'tool_definition', 'definition': definicao}}
+    corpo = {**TOOL_BODY, 'messages': [{'role': 'system', 'content': [adicao]}, *TOOL_BODY['messages']]}
+    del corpo['tools']
+    dados = json.dumps(corpo).encode().replace(b'"NUMBER"', b'9007199254740993.0')
+    for argumento, esperado in [(9007199254740992, 422), (9007199254740993, 200)]:
+        motor.fixed_answer = TOOL_CALL.replace('\n1\n', f'\n{argumento}\n')
+        status, _, resposta = http_request(servidor, 'POST', '/v1/messages', raw=dados)
+        assert status == esperado, resposta
+        if status == 200:
+            assert json.loads(resposta)['content'][-1]['input'] == {'n': argumento}
+
+
 def _post(server, path: str, body: dict) -> dict:
     """Post JSON, check the 200 and return the decoded body."""
     status, _, data = http_request(server, "POST", path, body=body)
@@ -282,7 +467,7 @@ def test_tools_through_the_core(integrated):
             > _post(server, "/v1/messages/count_tokens", without_tools)["input_tokens"])
     rows = registry.requests(10)
     assert [row["reason"] for row in rows] == ["tool_call", "tool_call"]
-    assert "unknown function" in rows[0]["tool_diagnostics"][0]
+    assert rows[0]['tool_diagnostics'] == ['unknown_function']
     assert "tool_diagnostics" not in rows[1]
 
 
@@ -290,15 +475,18 @@ def test_diagnostics_never_have_generated_values(integrated):
     """The recorded diagnostics have names and reasons, never a value the model generated."""
     server, engine, registry = integrated
     engine.fixed_answer = TOOL_CALL.replace("\n1\n", "\nuser-SECRET\n")
-    assert _post(server, "/v1/messages", TOOL_BODY)["stop_reason"] == "end_turn"
+    status, _, data = http_request(server, 'POST', '/v1/messages', TOOL_BODY,
+                                   headers={'anthropic-version': '2023-06-01'})
+    assert status == 422 and b'SECRET' not in data
     engine.fixed_answer = TOOL_CALL + "\n" + TOOL_CALL.replace("\n1\n", "\n2\n")
     response = _post(server, "/v1/messages",
                      dict(TOOL_BODY, tool_choice={"type": "auto", "disable_parallel_tool_use": True}))
     assert [block["type"] for block in response["content"]] == ["tool_use"]
     rows = registry.requests(10)
-    assert rows[1]["tool_diagnostics"] == ["parameter 'n' of function 'read': value is not integer"]
+    assert rows[1]['tool_diagnostics'] == ['invalid_argument_type']
+    assert rows[1]['tool_recovery']['attempts'] == 2
     assert "SECRET" not in json.dumps(rows)
-    assert "discarded" in rows[0]["tool_diagnostics"][0]
+    assert rows[0]['tool_diagnostics'] == ['parallel_call_rejected']
 
 
 @pytest.mark.parametrize("event, status", [

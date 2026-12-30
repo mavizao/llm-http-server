@@ -175,7 +175,13 @@ def test_text_without_calls_is_unchanged() -> None:
     assert parser.diagnostics == []
 
 
-def test_fallback_to_text_records_the_reason() -> None:
+@pytest.fixture
+def compat(monkeypatch):
+    """Opt in only where the legacy text fallback is the contract under test."""
+    monkeypatch.setenv('LLM_HTTP_TOOL_POLICY', 'compat')
+
+
+def test_fallback_to_text_records_the_reason(compat) -> None:
     """An invalid and an unfinished call return as text; the valid one between them is still interpreted."""
     invalid_one = TOOL_CALL.replace("=lines", "=pages")
     parser = CallParser(SCHEMAS)
@@ -186,7 +192,7 @@ def test_fallback_to_text_records_the_reason() -> None:
                                   "call without </tool_call> at the end of generation"]
 
 
-def test_forced_prefix() -> None:
+def test_forced_prefix(compat) -> None:
     """The prefix already in the prompt opens the call; if the call fails, it returns with the text."""
     prefix = "<tool_call>\n<function=read>\n"
     events = feed(CallParser(SCHEMAS, prefix), TOOL_CALL[len(prefix):])
@@ -198,7 +204,7 @@ def test_forced_prefix() -> None:
         through_wrapper(TOOL_CALL[len(prefix):], True, tool_choice=SPECIFIC)
 
 
-def test_single_call_drops_the_others() -> None:
+def test_single_call_drops_the_others(compat) -> None:
     """A malformed call does not use up the only one allowed."""
     parser = CallParser(SCHEMAS, single_call=True)
     events = feed(parser, TOOL_CALL.replace("=lines", "=pages") + "\n" + TOOL_CALL + "\n"
@@ -241,7 +247,7 @@ def test_malformed_mistral_calls(excerpt, reason) -> None:
         parse_mistral_calls(excerpt, SCHEMAS)
 
 
-def test_mistral_stream() -> None:
+def test_mistral_stream(compat) -> None:
     """Thinking closes with `[/THINK]`, the forced prefix uses the Mistral marks and a bad call returns as text."""
     events = through_wrapper("Let me see.[/THINK]Reading. " + MISTRAL_CALL, True, format_="mistral")
     assert [(e["type"], e.get("delta") or e["arguments"]) for e in events] == [

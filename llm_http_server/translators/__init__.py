@@ -20,6 +20,7 @@ Responsibilities:
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Callable, Iterator
 
 from ..contract import (EXTENDED_PARAMETERS, IGNORED_HEADER, OPTIONAL_PARAMETERS, STRUCTURED_OUTPUTS, Capabilities, Event,
@@ -41,6 +42,28 @@ OPENAI_EFFORTS = {"minimal": ("low",), "low": ("low",), "medium": ("medium", "hi
                   "xhigh": ("xhigh", "max"), "max": ("max", "xhigh")}
 """Effort of the APIs to the efforts of the chat template, best first: the request takes the first one the engine has. The
 templates know three efforts, `low`, `medium` and `xhigh` or `low`, `high` and `max`."""
+
+
+_SUBSTITUTO_UNICODE = re.compile(r"[\ud800-\udfff]")
+
+
+def corrigir_unicode_textual(texto: str) -> str:
+    """Replace only lone surrogates left by the JSON decoder in prompt text."""
+    return _SUBSTITUTO_UNICODE.sub("\ufffd", texto)
+
+
+def validar_unicode(valor: Any) -> None:
+    """Reject lone surrogates in structured JSON without changing keys or values."""
+    if isinstance(valor, str):
+        if _SUBSTITUTO_UNICODE.search(valor):
+            raise UnicodeError("invalid Unicode: unpaired surrogate in structured data")
+    elif isinstance(valor, dict):
+        for chave, item in valor.items():
+            validar_unicode(chave)
+            validar_unicode(item)
+    elif isinstance(valor, list):
+        for item in valor:
+            validar_unicode(item)
 
 
 def ignored_headers(ignored: list[str]) -> dict[str, str]:
@@ -73,8 +96,7 @@ def open_generation(engine: Engine, request: Request, gave_up: Callable[[], bool
 
     @param engine Engine of the route: the queue, or an engine used directly.
     @param request Checked request.
-    @param gave_up Says whether the client has left, asked while the request waits and generates. None for a
-           stream, whose writes already tell.
+    @param gave_up Says whether the client has left, asked while the request waits and generates, including streams.
     @return Events. The caller must close them, even without reading any.
     @throws ModelSwitchInProgress The queue is reserved for a switch, or the server is stopping.
     """

@@ -248,7 +248,7 @@ def test_count_tokens() -> None:
     count_request(engine, **forced_prefix)
     assert engine.counted == {k: v for k, v in engine.last_request.items() if k in engine.counted}
     assert engine.counted["tool_choice"] == {"type": "specific", "name": "Read"}
-    simulated = SimulatedEngine(time_scale=0)
+    simulated = SimulatedEngine(time_scale=0, fixed_answer=TOOL_CALL.removeprefix('<tool_call>\n<function=Read>\n'))
     counted = count_request(simulated, **forced_prefix)["json"]["input_tokens"]
     assert counted > count_request(simulated, tools=[READ])["json"]["input_tokens"]
     assert counted == message(simulated, **forced_prefix)["json"]["usage"]["input_tokens"]
@@ -482,8 +482,9 @@ def test_two_calls_and_only_one_allowed() -> None:
         assert [d["index"] for n, d in received if n == "content_block_start"] == list(range(len(paths)))
 
 
-def test_malformed_call_is_text() -> None:
-    """The whole answer returns as text."""
+def test_malformed_call_is_text_in_compat(monkeypatch) -> None:
+    """Only the legacy policy echoes the malformed block."""
+    monkeypatch.setenv('LLM_HTTP_TOOL_POLICY', 'compat')
     for response in (TOOL_CALL.replace("=limit", "=pages"), TOOL_CALL.replace("\n10\n", "\nNaN\n"), "Text " + TOOL_CALL[:-12]):
         body = message(fixed(response), tools=[READ])["json"]
         assert (body["content"], body["stop_reason"]) == ([{"type": "text", "text": response}], "end_turn")

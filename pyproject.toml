@@ -17,8 +17,8 @@ Repository = "https://github.com/mavizao/llm-http-server"
 Changelog = "https://github.com/mavizao/llm-http-server/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-pdf = ["pypdf>=4.0"]
-dev = ["pytest>=8.0", "pypdf>=4.0"]
+pdf = ["pypdf[crypto]>=4.0"]
+dev = ["pytest>=8.0", "pypdf[crypto]>=4.0"]
 
 [tool.setuptools.dynamic]
 version = { attr = "llm_http_server.__version__" }

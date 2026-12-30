@@ -39,16 +39,24 @@ def test_source_code(extract):
 
 
 @pytest.mark.parametrize("extractor", ["_pypdf_pages", "_pdftotext_pages", "_pure_python_pages"])
-def test_pdf_with_several_pages(extract, monkeypatch, extractor):
+def test_pdf_with_several_pages(monkeypatch, extractor):
     """Each extractor marks the pages of a PDF."""
-    chosen = getattr(attachments, extractor)
+    def sem_pypdf(_dados):
+        raise ImportError("pypdf not installed")
+
     if extractor == "_pypdf_pages":
         pytest.importorskip("pypdf")
+    else:
+        monkeypatch.setattr(attachments, "_pypdf_pages", sem_pypdf)
     if extractor == "_pdftotext_pages" and not attachments.shutil.which("pdftotext"):
         pytest.skip("pdftotext is not installed")
-    monkeypatch.setattr(attachments, "_pypdf_pages", chosen)
-    status, body = extract("report.pdf", make_pdf(["First page of the report", "Second page (conclusion)"]))
-    assert (status, body["category"], body["pages"]) == (200, "pdf", 2)
+    if extractor == "_pure_python_pages":
+        monkeypatch.setattr(attachments, "_pdftotext_pages", lambda _dados: None)
+    dados = make_pdf(["First page of the report", "Second page (conclusion)"])
+    body = attachments.extract_attachment({"name": "report.pdf", "content_base64": base64.b64encode(dados).decode()})
+    assert body["extractor"] == {"_pypdf_pages": "pypdf", "_pdftotext_pages": "pdftotext",
+                                 "_pure_python_pages": "internal"}[extractor]
+    assert (body["category"], body["pages"]) == ("pdf", 2)
     assert body["text"] == ("--- Page 1 ---\nFirst page of the report\n\n"
                             "--- Page 2 ---\nSecond page (conclusion)")
 

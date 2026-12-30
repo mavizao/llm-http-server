@@ -149,6 +149,7 @@
     now: Date.now() / 1000,
     engineState: null,
     modelCatalog: null,
+    chosenModel: '',
     recentSwitchSSE: false,
     uptime: null,
     requests: null,
@@ -469,15 +470,49 @@
   /* ---------------- Live throughput ---------------- */
 
   /**
+   * Map model-local slots to the dashboard's flat slot order.
+   * @param {Object|null} estado Engine state.
+   * @returns {Map<string, {indice: number, modelo: string, cache: *}>|null} Flat slots, or null for a single engine.
+   * @llmdoc Sequences and throughput share the router's `model:slot` identifier. Two models can both have a slot zero.
+   */
+  function mapaDasVagas(estado) {
+    if (estado?.multi_engine !== true) return null;
+    const vagas = new Map();
+    for (const modelo of estado.loaded_models || []) {
+      const motor = estado.models_state?.[modelo];
+      const quantidade = number(motor?.slots);
+      if (!Number.isInteger(quantidade) || quantidade < 1) continue;
+      const cache = motor.prefix_cache?.positions_per_slot ?? motor.active_model?.radix_cache?.positions_per_slot;
+      for (let local = 0; local < quantidade; local += 1) {
+        vagas.set(`${modelo}:${local}`, { indice: vagas.size, modelo, cache: Array.isArray(cache) ? cache[local] : null });
+      }
+    }
+    return vagas;
+  }
+
+  /**
+   * Resolve a slot from a single engine or from the router.
+   * @param {*} valor Raw slot identifier.
+   * @param {Map|null} vagas Flat slots for the router.
+   * @returns {number|null} Dashboard slot index when known.
+   * @llmdoc An unknown model or slot does not fall back to another model's slot.
+   */
+  function indiceDaVaga(valor, vagas) {
+    return vagas ? vagas.get(valor)?.indice ?? null : number(valor);
+  }
+
+  /**
    * Convert a request of `live_throughput` into prefill and decode series.
    * @param {Object} raw Request (`id`, `slot`, `active`, `start`, `end`, `series` of `[t, prefill, decode]`).
+   * @param {Map|null} vagas Flat slots for the router.
    * @returns {Object} Request with `prefill` and `decode` as `{t, v}` points.
    * @llmdoc A null point stays null, and a request without a slot keeps `slot` null instead of falling on the first slot.
    */
-  function normalizeLiveRequest(raw) {
+  function normalizeLiveRequest(raw, vagas = null) {
     const rawSeries = Array.isArray(raw.series) ? raw.series : [];
     return {
-      id: raw.id, slot: number(raw.slot), active: raw.active === true, phase: raw.phase,
+      id: raw.id, slot: indiceDaVaga(raw.slot, vagas), modelo: vagas?.get(raw.slot)?.modelo,
+      active: raw.active === true, phase: raw.phase,
       start: instant(raw.start), end: instant(raw.end),
       prefillTokens: number(raw.prefill_tokens), decodeTokens: number(raw.decode_tokens),
       prefill: rawSeries.map((p) => ({ t: instant(p[0]), v: number(p[1]) })).filter((p) => p.t !== null),
@@ -665,7 +700,8 @@
     const engineSlots = Math.max(0, Math.floor(number(panel.engineState?.slots) ?? 0));
     const multipleBySlots = engineSlots > 1;
     if (!v.requests.length && !multipleBySlots) return null;
-    const requests = v.requests.map(normalizeLiveRequest);
+    const vagas = mapaDasVagas(panel.engineState);
+    const requests = v.requests.map((p) => normalizeLiveRequest(p, vagas));
     const active = requests.filter((p) => p.active).sort((a, b) => (a.slot ?? Infinity) - (b.slot ?? Infinity));
     const finished = requests.filter((p) => !p.active && p.end !== null).sort((a, b) => b.end - a.end);
     const mode = active.length ? 'live' : (finished.length ? 'last' : 'idle');
@@ -753,22 +789,32 @@
     // The "now" numbers and the top bar read only active requests, never the ones that just finished.
     const prefillActive = sumSeriesByTime(active, 'prefill', -Infinity, Infinity);
     const decodeActive = sumSeriesByTime(active, 'decode', -Infinity, Infinity);
+    const porModelo = new Map();
+    for (const pedido of active) {
+      if (pedido.modelo === undefined) continue;
+      if (!porModelo.has(pedido.modelo)) porModelo.set(pedido.modelo, []);
+      porModelo.get(pedido.modelo).push(pedido);
+    }
+    const decodeAtivosPorModelo = new Map(Array.from(porModelo, ([modelo, pedidos]) =>
+      [modelo, sumSeriesByTime(pedidos, 'decode', -Infinity, Infinity)]));
     return {
       mode, requests: show, multi, totalSlots, activeSlots, start, end, intervalS, prefill, decode,
       prefillRef: prefill[0], decodeRef: decode[0],
-      prefillActive, decodeActive,
+      prefillActive, decodeActive, decodeAtivosPorModelo,
     };
   }
 
   /**
    * Current decode rate: the batch total or the only request in flight, measured in the last 3 s.
+   * @param {string|null} [modelo=null] Model for the top bar, or null for the aggregate state strip.
    * @returns {number|null} tok/s, or null when nothing is being generated.
-   * @llmdoc Top bar and caption of the state strip; reads only active requests (`decodeActive`).
+   * @llmdoc Only active requests contribute. A model without a rate never borrows another model's rate.
    */
-  function decodeNow() {
+  function decodeNow(modelo = null) {
     const live = panel.live;
     if (!live || live.mode !== 'live' || connection.state !== 'live') return null;
-    return recentValue(live.decodeActive, panel.now);
+    const pontos = modelo === null ? live.decodeActive : live.decodeAtivosPorModelo.get(modelo);
+    return pontos ? recentValue(pontos, panel.now) : null;
   }
 
   /**
@@ -1058,24 +1104,27 @@
    *         last request from its row in `/api/requests`.
    */
   function renderSummary() {
-    const r = lastFinished();
+    const est = shownState();
+    const modelo = est?.multi_engine === true ? getDashboardLiveModel(est, panel.modelCatalog).id : null;
+    const pedidos = modelo === null ? panel.requests : panel.requests?.filter((pedido) => pedido.model === modelo);
+    const r = pedidos?.find((pedido) => number(pedido.status) === 200);
     const h = instant(r?.time);
     el('last-hour').textContent = panel.requestsFailure ? 'history not updating' : r ? (h === null ? 'no time' : formatTime(h)) : 'none yet';
-    const attempt = panel.requests?.[0];
+    const attempt = pedidos?.[0];
     const warning = el('last-attempt');
     warning.hidden = !attempt || attempt === r;
     if (!warning.hidden) {
-      warning.textContent = `Latest attempt ${attempt.status === 499 ? 'was cancelled' : 'failed'}; showing the last successful one.`;
+      warning.textContent = `Latest attempt ${attempt.status === 499 ? 'was cancelled' : 'failed'}${r ? '; showing the last successful one.' : '.'}`;
     }
-    const data = [['Decode', ofLast('tok_s'), 1, 'tok/s'], ['Prefill', ofLast('prefill_tok_s'), 0, 'tok/s'],
-      ['TTFT (prefill)', ofLast('ttft_ms'), 0, 'ms'], ['Swap setup', ofLast('setup_ms'), 0, 'ms'],
-      ['TTFT (engine)', ofLast('ttft_with_setup_ms'), 0, 'ms'], ['Output', ofLast('output'), 0, 'tok']];
+    const valor = (campo) => number(r?.[campo]);
+    const data = [['Decode', valor('tok_s'), 1, 'tok/s'], ['Prefill', valor('prefill_tok_s'), 0, 'tok/s'],
+      ['TTFT (prefill)', valor('ttft_ms'), 0, 'ms'], ['Swap setup', valor('setup_ms'), 0, 'ms'],
+      ['TTFT (engine)', valor('ttft_with_setup_ms'), 0, 'ms'], ['Output', valor('output'), 0, 'tok']];
     const present = data.filter(([, value]) => value !== null);
     el('request-summary').innerHTML = present.length
       ? present.map(([name, value, decimals, unit]) => `<div><span>${name}</span><strong class="num">${format(value, decimals)}<small>${unit}</small></strong></div>`).join('')
       : '<div class="empty">No completed request yet.</div>';
 
-    const est = panel.engineState;
     const engine = est?.real_engine;
     let residentText;
     if (!engine) {
@@ -1149,7 +1198,10 @@
    */
   function getDashboardLiveModel(est, catalog) {
     const active = est && est.active_model && typeof est.active_model === 'object' ? est.active_model : null;
-    const rawId = (active && active.id) || (est && (est.model || est.model_name)) ||
+    const filas = est?.multi_engine === true ? est.loaded_models : null;
+    const padrao = String(est?.configured_default_model || '').toLowerCase();
+    const rota = filas?.length ? (est.rotaExibida || filas.find((id) => id.toLowerCase() === padrao) || filas[0]) : null;
+    const rawId = rota || (active && active.id) || (est && (est.model || est.model_name)) ||
       (catalog && catalog.active_model) || '';
     let id = String(rawId);
     let name = String((est && est.model_name) || (active && active.name) || id);
@@ -1161,6 +1213,37 @@
       }
     }
     return { id, name };
+  }
+
+  /**
+   * State shown in the top bar and in the summary: the one of the engine or, in a server with several models, the one of the
+   * model chosen in this tab.
+   * @returns {Object|null} `panel.engineState`, with the fields of the chosen model on top of it.
+   * @llmdoc A chosen model that was unloaded gives way to the primary one, and comes back when it is loaded again.
+   */
+  function shownState() {
+    const est = panel.engineState;
+    if (est?.multi_engine !== true) return est;
+    const principal = getDashboardLiveModel(est, panel.modelCatalog).id;
+    const modelo = est.models_state?.[panel.chosenModel] ? panel.chosenModel : principal;
+    const own = est.models_state?.[modelo];
+    if (!own) return est;
+    return {
+      ...est,
+      ...own,
+      rotaExibida: modelo,
+      model: modelo,
+      active_model: { ...own.active_model, id: modelo },
+      prefix_cache: own.prefix_cache,
+      real_engine: own.real_engine,
+      gdn_mxfp4_mode: own.gdn_mxfp4_mode,
+      engine_start: own.engine_start,
+      engine_version: own.engine_version,
+      active_profile: modelo === principal ? est.active_profile : {
+        id: `${own.slots}x${own.max_context}`,
+        label: `${own.slots} ${own.slots === 1 ? 'slot' : 'slots'} × ${format(own.max_context, 0)} tokens`,
+      },
+    };
   }
 
   /**
@@ -1183,15 +1266,17 @@
    * Update the model (`#top-model`) and profile (`#top-profile`) dropdowns of the top bar.
    * @returns {void}
    * @llmdoc Without the event stream both show "Offline" and are locked. The model dropdown lists every model, and the
-   *         profile one only the profiles of the loaded model (`<model>|<profile>`).
+   *         profile one only the profiles of the loaded model (`<model>|<profile>`). With several models on the server, the
+   *         model dropdown only chooses which loaded model is shown, so it needs no switch support and no idle engine.
    */
   function renderTopSelectors() {
     const modelSelect = panel.modelSelector;
     const profileSelect = panel.profileSelector;
     if (!modelSelect || !profileSelect) return;
 
-    const est = panel.engineState;
+    const est = shownState();
     const catalog = panel.modelCatalog;
+    const multiEngine = Boolean(est && est.multi_engine === true);
     const online = connection.state === 'live' || Boolean(window.EXAMPLE_APP);
     const models = catalog && Array.isArray(catalog.models) ? catalog.models : [];
     const { id: liveId, name: liveName } = getDashboardLiveModel(est, catalog);
@@ -1201,7 +1286,9 @@
       : (catalog && catalog.switch && catalog.switch.in_progress ? catalog.switch : null);
     const switching = Boolean(modelSwitch);
     const busy = engineBusyForSwitch(est);
-    const canSwitchBase = !window.EXAMPLE_APP && online && !switching && Boolean(catalog && catalog.switch_enabled) && !busy;
+    const canSwitchBase = !window.EXAMPLE_APP && online && !switching && !multiEngine &&
+      Boolean(catalog && catalog.switch_enabled) && !busy;
+    const canChooseModel = multiEngine ? !window.EXAMPLE_APP && online : canSwitchBase;
 
     let modelTargets = 0;
     const modelOptions = models.map((item) => {
@@ -1209,11 +1296,12 @@
       if (item.layers) dims.push(`${item.layers}L`);
       if (item.experts) dims.push(`${item.experts}E${item.top_k ? ` top-${item.top_k}` : ''}`);
       if (item.precision) dims.push(item.precision);
-      const off = item.available === false && item.id !== liveId;
+      const notLoaded = multiEngine && !(est.loaded_models || []).includes(item.id);
+      const off = (item.available === false || notLoaded) && item.id !== liveId;
       if (!off && item.id !== liveId) modelTargets += 1;
       return {
         value: item.id,
-        text: item.name + (item.available === false ? ' (unavailable)' : ''),
+        text: item.name + (item.available === false ? ' (unavailable)' : notLoaded ? ' (not loaded)' : ''),
         detail: dims.join(' · '),
         tooltip: item.description || '',
         off,
@@ -1244,7 +1332,7 @@
       dot: !online || (est && est.state === 'error') ? 'error' : 'default',
       title: modelHint,
     });
-    modelSelect.setDisabled(!canSwitchBase || modelTargets < 1);
+    modelSelect.setDisabled(!canChooseModel || modelTargets < 1);
 
     const live = (est && est.active_profile) || (catalog && catalog.active_profile) || null;
     const liveLabel = (live && (live.label || live.id)) || '';
@@ -1335,6 +1423,22 @@
   }
 
   /**
+   * Handle the choice in the model dropdown: show another loaded model, or switch the only one of the server.
+   * @param {string} modelId ID of the chosen model.
+   * @returns {void}
+   * @llmdoc With several models, nothing changes in the server: each request says its own `model`.
+   */
+  function chooseModel(modelId) {
+    if (!(panel.engineState && panel.engineState.multi_engine === true)) {
+      requestDashboardSwitch(modelId, null);
+      return;
+    }
+    panel.chosenModel = modelId;
+    renderTop();
+    renderSummary();
+  }
+
+  /**
    * Ask for a model or profile switch through the shared dialog, which confirms, sends the request and follows it.
    * @param {string} targetModel ID of the chosen model.
    * @param {string|null} [targetProfile=null] ID of the chosen profile (for example `4x65536`), or `null` for the default
@@ -1372,7 +1476,8 @@
       target: {
         model: targetModel,
         profile,
-        profileLabel: profileObj ? profileObj.label : profile,
+        profileLabel: !profile && catalogModel && catalogModel.largest_context_on_switch
+          ? 'largest context that fits in memory' : profileObj ? profileObj.label : profile,
         production: profileObj ? profileObj.production : null,
       },
     });
@@ -1405,14 +1510,15 @@
    * @llmdoc The engine version is optional in the state; without it, only the one of the HTTP server is shown. The decode rate is the one of the live chart. The weights mode comes from `gdn_mxfp4_mode`; without it, "—".
    */
   function renderTop() {
-    const est = panel.engineState;
+    const est = shownState();
+    const modelo = est?.multi_engine === true ? getDashboardLiveModel(est, panel.modelCatalog).id : null;
     renderTopSelectors();
     if (est && est.server_version) {
       el('versions').textContent = [est.engine_version, `HTTP server ${est.server_version}`].filter(Boolean).join(' · ');
       el('versions').title = est.engine_version ? 'Versions of the loaded engine and of the HTTP server' : 'Version of the HTTP server';
     }
     const weightsMode = el('top-weights-mode');
-    const code = est ? est.gdn_mxfp4_mode : undefined;
+    const code = est?.gdn_mxfp4_mode;
     const mode = Number.isInteger(code) ? (WEIGHT_MODES[code] || ['Unknown', `Unknown weights mode ${code}`]) : null;
     weightsMode.textContent = mode ? mode[0] : '—';
     weightsMode.title = mode ? mode[1] : 'No data. Source: gdn_mxfp4_mode of the state';
@@ -1425,7 +1531,7 @@
       : engineStart && engineStart.phase === 'starting' ? 'Engine starting'
         : stateName ? (STATE_LABELS[stateName] || stateName) : '—';
     topState.style.color = stateName === 'error' ? 'var(--danger)' : stateName === 'generating' ? 'var(--highlight)' : stateName === 'reading' ? 'var(--series-2)' : '';
-    setNumber(el('top-tok'), decodeNow(), 1, SOURCES.live_throughput);
+    setNumber(el('top-tok'), decodeNow(modelo), 1, SOURCES.live_throughput);
     const uptime = panel.uptime ? panel.uptime.seconds + (Date.now() / 1000 - panel.uptime.receivedAt) : null;
     el('top-uptime').textContent = formatDuration(uptime);
     el('top-uptime').classList.toggle('absent', uptime === null);
@@ -1512,23 +1618,23 @@
     }
     grid.hidden = false;
     const connected = connection.state === 'live';
+    const vagas = mapaDasVagas(est);
     const bySlot = new Map();
     const liveBySlot = new Map();
     if (connected) {
       for (const s of sequences) {
-        const idx = number(s && s.slot);
+        const idx = indiceDaVaga(s?.slot, vagas);
         if (Number.isInteger(idx) && idx >= 0 && idx < slotCount) bySlot.set(idx, s);
       }
-      const liveRequests = Array.isArray(panel.throughput?.requests) ? panel.throughput.requests.map(normalizeLiveRequest) : [];
+      const liveRequests = Array.isArray(panel.throughput?.requests)
+        ? panel.throughput.requests.map((p) => normalizeLiveRequest(p, vagas)) : [];
       for (const p of liveRequests) {
         if (p.active && Number.isInteger(p.slot) && p.slot >= 0 && p.slot < slotCount) liveBySlot.set(p.slot, p);
       }
     }
-    const posCache = connected
-      ? (Array.isArray(est.prefix_cache?.positions_per_slot)
-        ? est.prefix_cache.positions_per_slot
-        : (Array.isArray(est.active_model?.radix_cache?.positions_per_slot) ? est.active_model.radix_cache.positions_per_slot : []))
-      : [];
+    const posCache = !connected ? [] : vagas ? Array.from(vagas.values(), (vaga) => vaga.cache)
+      : Array.isArray(est.prefix_cache?.positions_per_slot) ? est.prefix_cache.positions_per_slot
+        : Array.isArray(est.active_model?.radix_cache?.positions_per_slot) ? est.active_model.radix_cache.positions_per_slot : [];
     const items = [];
     for (let i = 0; i < slotCount; i += 1) {
       const seq = bySlot.get(i) || null;
@@ -2243,7 +2349,7 @@
       withDot: true,
       emptyText: '—',
       menuMinWidth: 240,
-      onChoose: (chosen) => { requestDashboardSwitch(chosen, null); },
+      onChoose: chooseModel,
     });
     panel.profileSelector = window.SelectorApp.create(el('top-profile'), {
       ariaLabel: 'Slots and context profile (select to switch)',

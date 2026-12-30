@@ -1,5 +1,43 @@
 # Changelog
 
+## 1.4.0 (2026-12-30)
+
+- **Default behavior change:** tool requests now use `recover` with at most one private regeneration for eligible
+  structural errors. All attempts share one admission and output budget. No tool is executed by the server.
+  `LLM_HTTP_TOOL_RETRIES=2` allows a second retry. Set `LLM_HTTP_TOOL_POLICY=strict` for validation without
+  regeneration or `LLM_HTTP_TOOL_POLICY=compat` to retain the former default. Explicit individual switches are honored.
+- With `recover` or `strict`, validate required arguments and nested schemas, suppress raw tool log probabilities,
+  and report unresolved invalid calls via HTTP 422 or a terminal stream error instead of synthetic assistant text.
+  The request registry includes structural diagnostics and physical attempt costs when recovery is considered.
+- Preserve decoded strings in supported discriminated unions, exact Qwen parameter names and isolated literal Qwen
+  opening tags in automatic mode.
+- In the `qwen` format, a `</tool_call>` alone in a line of an argument no longer cuts the call when the call is properly closed
+  later. A file that shows calls in both the Hermes and the Qwen formats is now written whole, instead of having its example sent
+  to the client as a real call. Ambiguous boundaries reject the held batch. Preserve inline parameter examples in
+  multiline values and diagnose a missing outer opening without promoting prose to a call.
+- Resolve local references in array items and Qwen parameters, including `allOf` field wrappers. In `compat`,
+  nested required fields discriminate union branches without making ordinary missing fields fatal.
+- Check for disconnects in streaming queues and during long tool arguments. Replace isolated Unicode surrogates
+  in prompt text and reject them in structured data.
+- Serialize chat history writes across tabs, preserve conflicting versions and reject incomplete attachment responses.
+  The dashboard distinguishes slots with the same index and shows the selected model's rates and state.
+- Validate sampling defaults before exposing a loaded model, preserve canonical routing IDs, and defer engine
+  cleanup while requests are still active. Do not expose engine exceptions to anonymous health checks with auth enabled.
+- Preserve exact numeric constraints in Anthropic tool additions and reject non-finite values in Responses output fields.
+- Improve blank and scanned PDF page detection, including scans with stamps. The `pdf` extra now includes AES
+  support for files that open without a password. Media limit errors explain how conversation history counts.
+- Several models on one port: `llm_http_server.core.router_engine.MultiEngineRouter` holds one queue per loaded model and sends each
+  request to the engine named in its `model` field. `/v1/models` lists every loaded model. `ServerOptions.auto_load_lru` and
+  `--auto-load-lru` load a model of the catalog on demand and unload idle ones, the least recently used first.
+- A client that leaves a stream of `/v1/chat/completions` or `/v1/responses` while the prompt is being read frees its slot at the
+  next progress event of the engine, and no longer only at the first token.
+- Chat with several models: choosing a model only changes the `model` of the next messages of that tab, and the header, the media and
+  the thinking efforts follow the chosen model. A server with one model still switches it through `POST /api/model/switch`.
+- Dashboard with several models: the model dropdown chooses which loaded model the top bar and the summary show, and no longer asks
+  for a switch that the server refuses.
+- A catalog entry with `largest_context_on_switch` true tells the chat and the dashboard that a switch without a profile loads the
+  largest context that fits in memory. Without the field, they show the default profile, as before.
+
 ## 1.3.1 (2026-12-29)
 
 - Stream each server-sent event immediately and disable Nagle buffering on supported connections.

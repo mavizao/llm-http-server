@@ -270,32 +270,51 @@ class Registry:
                 result.setdefault(name, []).append([b, mean, maximum])
         return result
 
-    def requests(self, limit: int = 50) -> list[dict]:
+    def requests(self, limit: int = 50, model: str | None = None) -> list[dict]:
         """Return the most recent requests, newest first.
 
         @param limit Maximum number of rows.
+        @param model Optional model identifier filter; None returns requests of all models.
         @return Rows with the fields given to `record_request`, extras included.
         @throws ValueError The limit is not a positive integer.
         @llmdoc Joins the pending rows with the database under both locks, so no row is duplicated.
         """
-        if not isinstance(limit, int) or limit <= 0:
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
             raise ValueError(f"limit must be a positive integer, got {limit!r}")
         columns = ", ".join(_REQUEST_FIELDS)
+        if model is None:
+            with self._database_lock:
+                with self._memory_lock:
+                    pending = [dict(r) for r in reversed(self._pending_requests[-limit:])]
+                remaining = limit - len(pending)
+                rows = []
+                if remaining > 0:
+                    rows = self._connection.execute(
+                        f"SELECT {columns}, extras FROM requests ORDER BY id DESC LIMIT ?", (remaining,)
+                    ).fetchall()
+            output = pending
+            for row in rows:
+                record = dict(zip(_REQUEST_FIELDS, row[:-1]))
+                if row[-1]:
+                    record.update(json.loads(row[-1]))
+                output.append(record)
+            return output
+
         with self._database_lock:
             with self._memory_lock:
-                pending = [dict(r) for r in reversed(self._pending_requests[-limit:])]
-            remaining = limit - len(pending)
-            rows = []
+                output = [dict(r) for r in reversed(self._pending_requests) if r.get("model") == model][:limit]
+            remaining = limit - len(output)
             if remaining > 0:
-                rows = self._connection.execute(
-                    f"SELECT {columns}, extras FROM requests ORDER BY id DESC LIMIT ?", (remaining,)
-                ).fetchall()
-        output = pending
-        for row in rows:
-            record = dict(zip(_REQUEST_FIELDS, row[:-1]))
-            if row[-1]:
-                record.update(json.loads(row[-1]))
-            output.append(record)
+                cursor = self._connection.execute(f"SELECT {columns}, extras FROM requests ORDER BY id DESC")
+                for row in cursor:
+                    extras = json.loads(row[-1]) if row[-1] else {}
+                    if extras.get("model") != model:
+                        continue
+                    record = dict(zip(_REQUEST_FIELDS, row[:-1]))
+                    record.update(extras)
+                    output.append(record)
+                    if len(output) >= limit:
+                        break
         return output
 
     def token_ratio(self) -> dict:
@@ -473,6 +492,11 @@ class Registry:
             normal[field] = None if value is None else self._number(field, value)
         if "reingestion" in row and not isinstance(row["reingestion"], bool):
             raise TypeError(f"reingestion must be a bool, got {type(row['reingestion']).__name__}")
+        if "model" in normal:
+            if normal["model"] is None:
+                del normal["model"]
+            elif not isinstance(normal["model"], str):
+                raise TypeError(f"model must be a string, got {type(normal['model']).__name__}")
         json.dumps({k: v for k, v in normal.items() if k not in _REQUEST_FIELDS})
         return normal
 
