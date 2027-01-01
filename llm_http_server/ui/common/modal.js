@@ -11,6 +11,8 @@
  *   progress by the phases of `switch` in `GET /api/models`, with elapsed time, tolerance to the HTTP server going down
  *   while it restarts, and an end that is either "done" or an error with its reason.
  * - Follow a switch that was already running when the page found it (`followSwitch`), with the same progress.
+ * - Load (next to the others or in place of one), resize (`loadModel`) and unload (`unloadModel`) a model in a server with
+ *   several models: the choice, the request with the elapsed time, and its ending or the reason of the server.
  *
  * @package llm_http_server.ui.common
  * @llmdoc Exposed as `window.ModalApp`; needs `session.js`. All server data enters through `textContent`, never through
@@ -40,6 +42,8 @@
   const POLL_INTERVAL_MS = 1000;
   const POLL_REQUEST_DEADLINE_MS = 4000;
   const SWITCH_POST_DEADLINE_MS = 30000;
+  // `POST /api/model/load` only answers after the weights are in memory and the engine session is open.
+  const LOAD_POST_DEADLINE_MS = 15 * 60 * 1000;
   // Longest time the server may answer without this switch in its state (file being rewritten) before it is an error.
   const NO_SWITCH_LIMIT_MS = 15000;
   // Longest wait for the end of a switch: `switch_timeout_s` of `/api/models`; this value holds until it is read.
@@ -420,6 +424,157 @@
   }
 
   /**
+   * Send a load or unload request from an open dialog and show the elapsed time and the ending.
+   * @param {Object} modal Open dialog (`openModal`), whose content and buttons are replaced.
+   * @param {{url: string, body: Object, title: string, doing: string, doneTitle: string, failedTitle: string,
+   *          describe: function(Object): string}} request Route and body, texts, and the message of the success from the
+   *        answer of the server.
+   * @returns {Promise<{result: string, body?: Object, error?: string}>} Resolves when the dialog closes: `done` (with the
+   *          answer) or `error` (with the reason).
+   * @llmdoc The routes have no phases, so the only progress is the elapsed time. The dialog closes only through the Close
+   *         button of the ending: the server does not cancel the work. Without an answer (network or
+   *         LOAD_POST_DEADLINE_MS), the message says that it may still be running.
+   */
+  async function runModelRequest(modal, request) {
+    const start = Date.now();
+    modal.setCancel(null);
+    modal.title.textContent = request.title;
+    modal.content.textContent = '';
+    modal.actions.textContent = '';
+    const header = create('div', 'modal-app-progress-header');
+    const doing = create('span', 'modal-app-detail', request.doing);
+    const time = create('span', 'modal-app-time');
+    header.append(doing, time);
+    modal.content.appendChild(header);
+    modal.actions.appendChild(create('span', 'modal-app-hint', 'This dialog stays open until it ends.'));
+    modal.focus();
+    const updateTime = () => { time.textContent = `Elapsed ${formatDuration(Date.now() - start)}`; };
+    updateTime();
+    const clock = setInterval(updateTime, 500);
+    let feedback;
+    let message;
+    try {
+      const { answer, body } = await fetchJSONWithDeadline(request.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Local-Request': '1' },
+        body: JSON.stringify(request.body),
+      }, LOAD_POST_DEADLINE_MS);
+      if (answer.ok && body) {
+        message = request.describe(body);
+        feedback = { result: 'done', body };
+      } else {
+        message = body && body.error ? body.error : `The server answered HTTP ${answer.status} without a reason.`;
+        feedback = { result: 'error', error: message };
+      }
+    } catch (error) {
+      message = `The server did not confirm the request (${error.message}). It may still be running; the model list shows ` +
+        'which models are in memory.';
+      feedback = { result: 'error', error: message };
+    }
+    clearInterval(clock);
+    updateTime();
+    doing.textContent = '';
+    const done = feedback.result === 'done';
+    modal.title.textContent = done ? request.doneTitle : request.failedTitle;
+    const ending = create('p', `modal-app-result modal-app-result-${done ? 'success' : 'error'}`, message);
+    ending.setAttribute('role', 'status');
+    modal.content.appendChild(ending);
+    return new Promise((resolve) => offerClose(modal, () => resolve(feedback)));
+  }
+
+  /**
+   * Ask how to load a model in a server with several models, and load it: next to the others, in place of one of them, or
+   * again with another profile.
+   * @param {{model: string, loaded: string[], models: Object[], profile?: string, profileLabel?: string}} options ID of the
+   *        model, IDs of the models in memory, catalog of `/api/models` and, to change the profile of a loaded model, the
+   *        ID and the label of the new one.
+   * @returns {Promise<{result: string, model?: string, error?: string}>} Resolves when the dialog closes: `cancelled`,
+   *          `done` (with the ID that the server loaded) or `error` (with the reason).
+   * @throws {Error} When a dialog is already open.
+   * @llmdoc Two modes of one model (same `family` in the catalog) never stay together, so the only choice is to replace.
+   *         Asks the server to open the engine session too, so "done" means ready to answer.
+   */
+  function loadModel(options) {
+    return new Promise((resolve) => {
+      const resizing = options.loaded.includes(options.model);
+      const familyOf = (id) => (options.models.find((m) => m.id === id) || {}).family;
+      const family = familyOf(options.model);
+      const sibling = resizing || !family ? null : options.loaded.find((id) => familyOf(id) === family);
+      const giveUp = () => { modal.close(); resolve({ result: 'cancelled' }); };
+      const modal = openModal({ title: resizing ? 'Change slots and context' : 'Load model', onCancel: giveUp });
+      const lines = resizing ? [['Model', options.model], ['Profile', options.profileLabel || options.profile]]
+        : [['Load', options.model], ['In memory', options.loaded.join(', ') || 'none']];
+      const route = create('dl', 'modal-app-route');
+      lines.forEach(([label, text]) => {
+        const value = create('dd');
+        value.appendChild(create('strong', '', text));
+        route.append(create('dt', '', label), value);
+      });
+      const warning = resizing
+        ? 'The weights stay in memory. The engine starts again and drops the context it keeps for the chats.'
+        : sibling
+          ? `Loading the weights can take a few minutes. ${sibling} uses the same weights in another mode, so it leaves the memory.`
+          : 'Loading the weights can take a few minutes.' + (options.loaded.length
+            ? ' Alongside keeps the other models, and unloads nothing if the new one does not fit. Replace unloads the ' +
+              'one you choose first.' : '');
+      modal.content.append(route, create('p', 'modal-app-warning', warning));
+
+      /**
+       * Load with the choice of the button.
+       * @param {string|null} replace Loaded model to unload first, or null.
+       * @returns {Promise<void>}
+       * @llmdoc The dialog delivers the ID that the server reports, which may differ from an alias.
+       */
+      async function request(replace) {
+        const body = { model: options.model, start_session: true };
+        if (replace) body.replace = replace;
+        if (options.profile) body.profile = options.profile;
+        const feedback = await runModelRequest(modal, {
+          url: '/api/model/load', body,
+          title: resizing ? `Changing ${options.model}` : `Loading ${options.model}`,
+          doing: resizing ? 'Starting the engine again…' : 'Loading the weights and starting the engine…',
+          doneTitle: resizing ? 'Profile changed' : 'Model loaded', failedTitle: resizing ? 'Change failed' : 'Load failed',
+          describe: (answer) => `${answer.model} is loaded and ready.` +
+            (answer.replaced ? ` ${answer.replaced} was unloaded.` : ''),
+        });
+        resolve(feedback.result === 'done' ? { result: 'done', model: feedback.body.model } : feedback);
+      }
+
+      modal.actions.appendChild(createButton('Cancel', 'secondary', giveUp));
+      const replaceable = resizing ? [] : sibling ? [sibling] : options.loaded;
+      replaceable.forEach((id) => modal.actions.appendChild(
+        createButton(`Replace ${id}`, sibling ? 'primary' : 'secondary', () => request(id))));
+      if (!sibling) {
+        modal.actions.appendChild(createButton(resizing ? 'Change' : options.loaded.length ? 'Load alongside' : 'Load',
+          'primary', () => request(null)));
+      }
+      modal.actions.lastChild.focus();
+    });
+  }
+
+  /**
+   * Confirm and unload a model in a server with several models.
+   * @param {string} model ID of the loaded model.
+   * @returns {Promise<{result: string, error?: string}>} Resolves when the dialog closes: `cancelled`, `done` or `error`.
+   * @throws {Error} When a dialog is already open.
+   * @llmdoc The server refuses while the model has requests in progress, and the dialog shows the reason.
+   */
+  function unloadModel(model) {
+    return new Promise((resolve) => {
+      const giveUp = () => { modal.close(); resolve({ result: 'cancelled' }); };
+      const modal = openModal({ title: 'Unload model', onCancel: giveUp });
+      modal.content.appendChild(create('p', 'modal-app-message', `Unload ${model} from memory? Requests for it are refused ` +
+        'until it is loaded again.'));
+      const unload = createButton('Unload', 'primary', async () => resolve(await runModelRequest(modal, {
+        url: '/api/model/unload', body: { model }, title: `Unloading ${model}`, doing: 'Freeing the memory…',
+        doneTitle: 'Model unloaded', failedTitle: 'Unload failed', describe: () => `${model} is no longer in memory.`,
+      })));
+      modal.actions.append(createButton('Cancel', 'secondary', giveUp), unload);
+      unload.focus();
+    });
+  }
+
+  /**
    * Open the progress of a switch the page found running (started in another tab, or before a reload).
    * @param {Object} modelSwitch `model_switch` of `/api/state` or `switch` of `/api/models`.
    * @returns {Promise<{result: string, error?: string}>|null} Resolves when it closes; null when it does not open (switch
@@ -708,5 +863,5 @@
     return progressSince;
   }
 
-  window.ModalApp = { confirm, switchModel, followSwitch, isOpen, switchInProgressSince, setDeadline };
+  window.ModalApp = { confirm, switchModel, loadModel, unloadModel, followSwitch, isOpen, switchInProgressSince, setDeadline };
 })();

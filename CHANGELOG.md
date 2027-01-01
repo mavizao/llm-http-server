@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.5.0 (2027-01-01)
+
+- Decouple reasoning history from optional HTTP features. An engine declaring only `thinking_history` must
+  explicitly opt into unrelated extensions with `http_features`. Chat and Responses log probabilities now
+  require chat support, not just a raw tokenizer. Expose history support per model and let chat users opt in.
+- Honor current-turn reasoning before template adaptation unless the engine handles scope. Report ignored
+  fields in Messages token counts too. Match complete, consecutive tool-result batches to call order by default.
+
+- **Several models without an option.** `--auto-load-lru` was removed, with `ServerOptions.auto_load_lru` and the
+  parameters of the same name in `create_server` and `MultiEngineRouter`. A request never loads or unloads a model: a
+  cataloged model that is not loaded gets 404, and 503 while it is being loaded or replaced.
+- The model dropdowns of the dashboard and of the chat load a model next to the others or in place of one of them, with a
+  confirmation and the elapsed time. The dashboard also unloads a model and changes its slots and context.
+- `POST /api/model/load` accepts `replace` (the loaded model to unload first) and `profile` (slots and context, also for a
+  model that is already loaded) in place of `evict_lru`, and answers `replaced` in place of `evicted`. Nothing is
+  unloaded before the checks pass. When the load fails, or the session of the new model does not open, the replaced model
+  comes back with the slots and context it had, or with what fits, and the answer says which.
+- A loader can call `MultiEngineRouter.wait_for_change()` before it opens a session, and `stop_loads()` refuses new loads
+  before a stop. `memory_fits` gets the requested profile as a third argument when it takes one.
+- An engine can implement `pending_work()` to report a session that is still opening or a cancelled request that is still
+  finishing. A model is not unloaded, replaced or resized while its session opens: the answer is 409.
+- `MultiEngineRouter` accepts `conflicts(target, loaded)` for models that cannot be loaded together, such as two modes of
+  the same weights. `/api/state` reports `loading_models`, and no longer `auto_load_lru`, `lru_order` and `last_used_at`.
+- With an explicit catalog and one model loaded, a request with a name outside the catalog goes to that model.
+- The model dropdowns no longer show the number of layers and experts under each model.
+
 ## 1.4.0 (2026-12-30)
 
 - **Default behavior change:** tool requests now use `recover` with at most one private regeneration for eligible

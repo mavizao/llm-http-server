@@ -34,17 +34,44 @@ treat them as part of the public API.
 | `max_media_tokens` | Media tokens per request, or None |
 | `raw_prompt` | The engine takes the `prompt` of `/v1/completions` without the chat template |
 | `max_logprobs` | Largest `logprobs` of a request, in a chat or in `/v1/completions`; 0 when the engine does not report them |
-| `thinking_history` | The engine puts the `thinking` of the previous answers in the prompt, and takes `preserve_thinking` |
+| `thinking_history` | The engine consumes `thinking` on assistant messages. This alone enables no other feature. |
+| `http_features` | Optional `frozenset` of independent extensions. An explicit empty set disables the extensions below. |
+| `positional_tool_results` | Default `True`: order complete consecutive result batches by call ID before rendering. Set `False` for an engine that needs arrival order. |
 | `structured_output` | Types of `response_format` it obeys: `json_object`, `json_schema` |
 | `fill_in_middle` | It takes `suffix` in a raw completion; needs `raw_prompt` |
 
 A parameter outside `parameters` is ignored, and the answer names it in the `x-ignored-parameters` header. The chat page
 enables attachments from `media`.
 
-An engine that declares `thinking_history`, `structured_output`, `fill_in_middle`, `frequency_penalty`, `repetition_penalty` or
-`logit_bias` is `extended`: it was written for version 1.3.0. Only such an engine gets `thinking_budget` from the Anthropic API,
-`logprobs` in a chat, `template_variables` other than `enable_thinking` and `reasoning_effort`, media options, and requests with
-`n` above 1. For the others everything works as in 1.2.0.
+`http_features` accepts these entries independently:
+
+- `chat_logprobs` (needs positive `max_logprobs`) covers Chat Completions and Responses. Raw completions
+  still use `max_logprobs` directly. Do not enable this unless the chat tokenizer handles individual tokens.
+- `multiple_choices` enables `n` above one and legacy `best_of`.
+- `media_options` and `add_vision_id` each need media. The former enables processor options; the latter
+  lets templates number visual items. Supporting images alone does not imply either in an explicit set.
+- `anthropic_effort` maps Messages `output_config.effort` to the nearest supported level.
+- `thinking_budget` needs the same entry in `parameters`. It enables Messages `thinking.budget_tokens` and
+  the direct budget, including zero. Enable only if exhaustion closes thinking and continues the answer.
+  Raw completions have no template-managed reasoning channel and report this parameter as ignored with explicit features.
+  Report `metrics.reasoning_tokens` on the terminal event to debit private retries against the same budget and provide
+  exact counts in Chat and Responses. Count only private body tokens, not delimiters. All generated tokens, including
+  forced delimiters, still consume the overall output limit. Do not report a discarded prediction's logprob for a forced token.
+- `template_history_scope` requires `thinking_history` and delegates `preserve_thinking` to the template.
+  Otherwise the server handles scope before template adaptation: false removes thinking only before the last
+  user message, retaining intermediate calls and ignoring late system messages when determining the boundary.
+  The flag is then consumed, so the adapter must render all remaining thinking. Never recover missing text.
+
+Compatibility: with `http_features=None`, engines declaring `structured_output`, `fill_in_middle`,
+`frequency_penalty`, `repetition_penalty` or `logit_bias` keep the extended defaults subject to the native
+limits above, except that `template_history_scope` always requires explicit opt-in. Other engines retain
+legacy support for a positive direct `thinking_budget` on the OpenAI routes if declared in `parameters`.
+Messages (including token counting) requires the budget extension for either spelling and rejects conflicting
+budgets before applying capability filters. Explicitly disabled budgets do not appear in public `parameters`.
+Completions with a chat template require `chat_logprobs` for log probabilities and for ranking `best_of`.
+History-only adapters that relied on other implicit extensions must now list them explicitly.
+The server reports effective `http_features`, `thinking_history` and scope support (`preserve_thinking`) in
+public capabilities. Incomplete result batches and runs separated by other messages are never rearranged.
 
 `max_output_tokens` may be as large as the model allows. `output_budget` only refuses a request when the prompt and the output
 it asks for, counted up to 32,000 tokens, do not fit the context; above that the limit is cut to the free context.
@@ -91,6 +118,7 @@ computed from the start.
 | `sampling_defaults(thinking)` | Values for the sampling fields the client omits |
 | `prepare_media(media_item, budget)` | Each media item, while the body is read |
 | `start_engine()` | Once, before the server accepts requests. A `phase` other than `ready`, `not_applicable` or `deferred` stops the server |
+| `pending_work()` | Before a model is unloaded, replaced or resized, with none of its requests running. `"starting"` refuses the change with 409, and `"finishing"` refuses only the resize |
 | `shut_down()` | Once, when the server stops |
 
 `output_budget` and `thinking_active` are the shared rules for the output limit and for thinking. `llm_http_server.tools` and
@@ -229,10 +257,30 @@ Each route must own a distinct engine instance. Use aliases for multiple names o
 queues sharing it. Public sampling defaults are captured when the engine is registered. The dashboard and chat
 use route IDs even when two adapters report the same internal model name.
 
-A router with a loader supports on-demand loading. Enable it with `ServerOptions.auto_load_lru=True` or
-`--auto-load-lru` in a router-enabled integration. When necessary, the router can evict idle models in
-least-recently-used order. This option is not supported by a single engine. The local management routes are
-`POST /api/model/load` and `POST /api/model/unload`; these are distinct from a single-engine model switch.
+A request never loads a model: a cataloged `model` that is not loaded gets 404, and 503 while it is being loaded or
+replaced. With an explicit catalog and one model loaded, a name outside the catalog goes to that model, as in a server
+of a single engine; it also gets 503 while a loaded model is being replaced or resized.
+
+A router with a loader changes the loaded models through two local management routes, which the dashboard and the chat
+use:
+
+- `POST /api/model/load` with `model`, and optionally `replace` (the loaded model to unload first), `profile`
+  (`"<slots>x<context>"`) and `start_session`. Without `replace`, every loaded model stays, and the load is refused when
+  the new one does not fit. The checks (`preflight_check`, `conflicts`, `memory_fits`) run before anything is unloaded, and
+  `preflight_check` also gets the profile when the load names one.
+  `memory_fits` gets it too, as a third argument, when it takes one. With `profile` and a model that is already loaded,
+  the loader is called again for it and the weights stay in memory; `unloader` is only called if its engine fails to stop.
+  When the load fails after the checks, the model that was taken out is loaded again with the slots and context it had, or
+  with the choice of the loader when they no longer fit. With `start_session`, a session that does not open counts as a
+  failed load when it would take the place of another one.
+- `POST /api/model/unload` with `model`.
+
+Only an idle model is replaced or unloaded. `conflicts(target, loaded) -> bool` marks models that cannot be loaded
+together whatever the memory, such as two modes of the same weights. `loader` receives the model ID, and the profile as
+a second argument when the load names one. A loader that sizes sessions by the free memory calls
+`router.wait_for_change(model_id)` before opening one, because the memory is not settled while another model enters or
+leaves. `router.stop_loads()` refuses new loads before a stop, and returns False while one is running. These routes are
+distinct from a single-engine model switch.
 
 ## Model switch
 

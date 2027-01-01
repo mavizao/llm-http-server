@@ -184,14 +184,14 @@ class MultiplexedQueue(Engine):
 
     @property
     def active_leases(self) -> int:
-        """Return the number of active engine leases/pins protecting this queue from eviction or shutdown."""
+        """Return the number of active engine leases/pins protecting this queue from an unload or shutdown."""
         with self._condition:
             return self._active_leases
 
     def try_acquire_lease(self) -> bool:
         """Try to atomically acquire a non-slot usage lease on this queue.
 
-        @return True when acquired; False when the queue is closed, disposed, or reserved for a switch/eviction.
+        @return True when acquired; False when the queue is closed, disposed, or reserved for a switch or unload.
         """
         with self._condition:
             if self._closed or self._disposed or self._reserved:
@@ -203,7 +203,7 @@ class MultiplexedQueue(Engine):
         """Atomically acquire a usage lease on this queue, refusing if closed or reserved.
 
         @throws ServerStopping The queue is closed or disposed.
-        @throws ModelSwitchInProgress The queue is reserved for a model switch or eviction.
+        @throws ModelSwitchInProgress The queue is reserved for a model switch or unload.
         """
         with self._condition:
             if self._disposed:

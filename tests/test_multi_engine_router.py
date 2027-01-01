@@ -1,4 +1,4 @@
-"""Tests for co-resident multi-model routing, fair GPU execution arbitration and LRU hot-loading.
+"""Tests for co-resident multi-model routing, fair GPU execution arbitration and manual model loading.
 
 @package tests.test_multi_engine_router
 """
@@ -183,7 +183,6 @@ def test_simultaneous_routing_across_openai_responses_and_anthropic(tmp_path) ->
         engines={"Qwen4-35B-A3B-fast": eng_qwen, "Mistral-5-Nano-fast": eng_mistral},
         catalog_models=("Qwen4-35B-A3B-fast", "Mistral-5-Nano-fast", "Qwen3.8-Flash-Next-fast"),
         aliases={"qwen4-fast": "Qwen4-35B-A3B-fast", "nemochonk-fast": "Mistral-5-Nano-fast"},
-        auto_load_lru=False,
     )
     registry = Registry(str(tmp_path / "metrics.sqlite"), automatic_writes=False)
     try:
@@ -338,14 +337,13 @@ def test_simultaneous_routing_across_openai_responses_and_anthropic(tmp_path) ->
         registry.close()
 
 
-def test_health_aggregates_per_model_and_404_when_auto_load_off(tmp_path) -> None:
-    """`/health` reports per-model health and unloaded cataloged models return 404 when `--auto-load-lru` is off."""
+def test_health_aggregates_per_model_and_404_when_not_loaded(tmp_path) -> None:
+    """`/health` reports per-model health and unloaded cataloged models return 404."""
     eng_a = CoResidentStubEngine("Model-A")
     eng_b = CoResidentStubEngine("Model-B")
     router = MultiEngineRouter(
         engines={"Model-A": eng_a, "Model-B": eng_b},
         catalog_models=("Model-A", "Model-B", "Model-C"),
-        auto_load_lru=False,
     )
     registry = Registry(str(tmp_path / "metrics.sqlite"), automatic_writes=False)
     try:
@@ -367,7 +365,7 @@ def test_health_aggregates_per_model_and_404_when_auto_load_off(tmp_path) -> Non
             assert "Model-B" in body_err["error"]["message"]
             eng_b.engine_state = "idle"
 
-            # Requesting cataloged unloaded Model-C returns clear 404 across all APIs when auto_load_lru=False.
+            # Requesting cataloged unloaded Model-C returns clear 404 across all APIs.
             for path, payload in (
                 ("/v1/chat/completions", {"model": "Model-C", "messages": [{"role": "user", "content": "hi"}]}),
                 ("/v1/completions", {"model": "Model-C", "prompt": "hi"}),
@@ -384,47 +382,27 @@ def test_health_aggregates_per_model_and_404_when_auto_load_off(tmp_path) -> Non
         registry.close()
 
 
-def test_auto_load_lru_eviction_protects_in_flight_models_and_api_load_unload(tmp_path) -> None:
-    """`--auto-load-lru` evicts only idle LRU models (`in_flight == 0`) and never evicts busy (`in_flight > 0`) ones."""
-    instances: dict[str, CoResidentStubEngine] = {
-        "Model-A": CoResidentStubEngine("Model-A", answer="from-A"),
-        "Model-B": CoResidentStubEngine("Model-B", answer="from-B"),
-        "Model-C": CoResidentStubEngine("Model-C", answer="from-C"),
-        "Model-D": CoResidentStubEngine("Model-D", answer="from-D"),
-    }
-    evicted_log: list[str] = []
-
-    def load_cb(model_id: str) -> Engine:
-        return instances[model_id]
-
-    def unload_cb(model_id: str, _raw: Engine) -> None:
-        evicted_log.append(model_id)
-
+def test_manual_load_replace_and_unload_protect_in_flight_models(tmp_path) -> None:
+    """Only `/api/model/load` and `/api/model/unload` change the loaded models, and never one with `in_flight > 0`."""
+    instances = {f"Model-{x}": CoResidentStubEngine(f"Model-{x}", answer=f"from-{x}") for x in "ABCD"}
+    unloaded_log: list[str] = []
     router = MultiEngineRouter(
         engines={"Model-A": instances["Model-A"], "Model-B": instances["Model-B"]},
-        catalog_models=("Model-A", "Model-B", "Model-C", "Model-D"),
-        auto_load_lru=True,
+        catalog_models=tuple(instances),
         max_loaded_models=2,
-        loader=load_cb,
-        unloader=unload_cb,
+        loader=instances.__getitem__,
+        unloader=lambda model_id, _raw: unloaded_log.append(model_id),
     )
     registry = Registry(str(tmp_path / "metrics.sqlite"), automatic_writes=False)
     local_headers = {"X-Local-Request": "1"}
     try:
         with running_server(router, registry) as server:
-            # Touch Model-B so Model-A becomes the oldest in LRU order.
-            st_b, _, _ = http_request(
-                server,
-                "POST",
-                "/v1/chat/completions",
-                body={"model": "Model-B", "messages": [{"role": "user", "content": "touch B"}]},
-            )
-            assert st_b == 200
+            def load(**body: Any) -> tuple[int, dict[str, Any]]:
+                status, _, raw = http_request(server, "POST", "/api/model/load", body=body, headers=local_headers)
+                return status, json.loads(raw)
 
-            # Hold an active in-flight generation on Model-A (the oldest LRU model: in_flight == 1!).
             gate_a = threading.Event()
             instances["Model-A"].release_decode_event = gate_a
-            instances["Model-A"].in_decode_event.clear()
             result_a: dict[str, Any] = {}
 
             def run_long_a() -> None:
@@ -441,81 +419,38 @@ def test_auto_load_lru_eviction_protects_in_flight_models_and_api_load_unload(tm
             thread_a.start()
             assert instances["Model-A"].in_decode_event.wait(timeout=5.0)
 
-            # POST /api/model/unload on busy Model-A MUST be refused with 409!
             st_un_busy, _, raw_un_busy = http_request(
                 server, "POST", "/api/model/unload", body={"model": "Model-A"}, headers=local_headers
             )
             assert st_un_busy == 409
             assert "in flight" in json.loads(raw_un_busy)["error"]
 
-            # Now request unloaded Model-C! Model-A is oldest LRU, BUT has in_flight == 1 (PROTECTED!).
-            # Router MUST evict idle Model-B instead, hot-load Model-C, and keep Model-A streaming undisturbed!
-            st_c, _, raw_c = http_request(
-                server,
-                "POST",
-                "/v1/chat/completions",
-                body={"model": "Model-C", "messages": [{"role": "user", "content": "auto load C"}]},
-            )
-            assert st_c == 200
-            assert "[Model-C] from-C" in json.loads(raw_c)["choices"][0]["message"]["content"]
-            assert evicted_log == ["Model-B"]
+            # A request never loads a model, and a load never picks by itself which model leaves.
+            for path, extra in (("/v1/chat/completions", {}), ("/v1/messages", {"max_tokens": 16})):
+                st_c, _, _ = http_request(
+                    server, "POST", path, body={"model": "Model-C", "messages": [{"role": "user", "content": "hi"}], **extra}
+                )
+                assert st_c == 404
+            assert load(model="Model-C")[0] == 409
+            st_busy, busy = load(model="Model-C", replace="Model-A")
+            assert st_busy == 409 and "in flight" in busy["error"]
+            assert load(model="Model-C", replace="Model-D")[0] == 404
+            assert load(model="Model-B", replace="Model-A")[0] == 400
+            assert router.loaded_models == ["Model-A", "Model-B"] and unloaded_log == []
+
+            st_c, body_c = load(model="Model-C", replace="Model-B")
+            assert st_c == 200 and body_c["replaced"] == "Model-B"
+            assert unloaded_log == ["Model-B"]
             assert instances["Model-B"].shut_down_called == 1
             assert instances["Model-A"].shut_down_called == 0
             assert router.loaded_models == ["Model-A", "Model-C"]
 
-            # Now hold Model-C in-flight too so BOTH loaded models (Model-A and Model-C) have in_flight == 1!
-            gate_c = threading.Event()
-            instances["Model-C"].release_decode_event = gate_c
-            instances["Model-C"].in_decode_event.clear()
-            result_c2: dict[str, Any] = {}
-
-            def run_long_c() -> None:
-                st, _, data = http_request(
-                    server,
-                    "POST",
-                    "/v1/messages",
-                    body={"model": "Model-C", "max_tokens": 32, "messages": [{"role": "user", "content": "keep C busy"}]},
-                )
-                result_c2["status"] = st
-                result_c2["body"] = json.loads(data)
-
-            thread_c = threading.Thread(target=run_long_c)
-            thread_c.start()
-            assert instances["Model-C"].in_decode_event.wait(timeout=5.0)
-
-            # Requesting Model-D when ALL co-resident models have in_flight > 0 MUST protect all of them (503 / 529)!
-            st_d_oai, _, raw_d_oai = http_request(
-                server,
-                "POST",
-                "/v1/chat/completions",
-                body={"model": "Model-D", "messages": [{"role": "user", "content": "try D"}]},
-            )
-            assert st_d_oai == 503
-            assert "protected from LRU eviction" in json.loads(raw_d_oai)["error"]["message"]
-
-            st_d_ant, _, raw_d_ant = http_request(
-                server,
-                "POST",
-                "/v1/messages",
-                body={"model": "Model-D", "max_tokens": 16, "messages": [{"role": "user", "content": "try D"}]},
-            )
-            assert st_d_ant == 529
-            assert json.loads(raw_d_ant)["error"]["type"] == "overloaded_error"
-            assert router.loaded_models == ["Model-A", "Model-C"]
-
-            # Release both active requests and confirm both finish 200 without loss!
             gate_a.set()
-            gate_c.set()
             thread_a.join(timeout=5.0)
-            thread_c.join(timeout=5.0)
             instances["Model-A"].release_decode_event = None
-            instances["Model-C"].release_decode_event = None
             assert result_a["status"] == 200
             assert "[Model-A] from-A" in result_a["body"]["choices"][0]["message"]["content"]
-            assert result_c2["status"] == 200
-            assert "[Model-C] from-C" in result_c2["body"]["content"][0]["text"]
 
-            # Test explicit POST /api/model/unload and POST /api/model/load (including CSRF guard).
             assert http_request(server, "POST", "/api/model/unload", body={"model": "Model-A"})[0] == 403
             st_un_a, _, raw_un_a = http_request(
                 server, "POST", "/api/model/unload", body={"model": "Model-A"}, headers=local_headers
@@ -523,12 +458,9 @@ def test_auto_load_lru_eviction_protects_in_flight_models_and_api_load_unload(tm
             assert st_un_a == 200
             assert json.loads(raw_un_a) == {"unloaded": True, "model": "Model-A", "loaded_models": ["Model-C"]}
 
-            st_ld_d, _, raw_ld_d = http_request(
-                server, "POST", "/api/model/load", body={"model": "Model-D"}, headers=local_headers
-            )
+            st_ld_d, ld_body = load(model="Model-D")
             assert st_ld_d == 200
-            ld_body = json.loads(raw_ld_d)
-            assert ld_body["loaded"] is True
+            assert ld_body["loaded"] is True and ld_body["replaced"] is None
             assert ld_body["loaded_models"] == ["Model-C", "Model-D"]
             assert "capabilities" in ld_body
     finally:
@@ -608,7 +540,7 @@ def test_router_direct_error_contracts() -> None:
 
 
 def test_a1_leases_protect_count_tokens_check_request_prepare_media_and_state(tmp_path) -> None:
-    """Active leases protect `count_tokens`, `check_request` and `prepare_media` from eviction, and `state()` is safe."""
+    """Active leases protect `count_tokens`, `check_request` and `prepare_media` from unloading, and `state()` is safe."""
     in_count = threading.Event()
     release_count = threading.Event()
 
@@ -626,7 +558,6 @@ def test_a1_leases_protect_count_tokens_check_request_prepare_media_and_state(tm
     router = MultiEngineRouter(
         engines={"Model-A": eng_a},
         catalog_models=("Model-A", "Model-C"),
-        auto_load_lru=True,
         max_loaded_models=1,
         loader=lambda mid: eng_c if mid == "Model-C" else eng_a,
     )
@@ -658,14 +589,15 @@ def test_a1_leases_protect_count_tokens_check_request_prepare_media_and_state(tm
             assert queue_a.in_flight == 0
             assert queue_a.active_leases >= 1
 
-            # Eviction via auto-load of Model-C and explicit unload of Model-A must both be blocked while counting!
-            st_c, _, raw_c = http_request(
+            # Replacing and unloading Model-A must both be blocked while counting!
+            st_c, _, _ = http_request(
                 server,
                 "POST",
-                "/v1/chat/completions",
-                body={"model": "Model-C", "messages": [{"role": "user", "content": "hi"}]},
+                "/api/model/load",
+                body={"model": "Model-C", "replace": "Model-A"},
+                headers={"X-Local-Request": "1"},
             )
-            assert st_c == 503
+            assert st_c == 409
             assert eng_a.shut_down_called == 0
 
             st_un, _, _ = http_request(
@@ -698,8 +630,8 @@ def test_a1_leases_protect_count_tokens_check_request_prepare_media_and_state(tm
         registry.close()
 
 
-def test_a2_and_a3_resolution_lease_prevents_pre_admit_and_post_load_eviction(tmp_path) -> None:
-    """`LeasedQueueProxy` holds a lease from `resolve_engine` (and inside `load_model`) until `admit()`."""
+def test_a2_and_a3_resolution_lease_and_requests_during_a_replacement(tmp_path) -> None:
+    """`LeasedQueueProxy` holds a lease from `resolve_engine` until `admit()`; a model on its way answers 503, not 404."""
     in_check = threading.Event()
     release_check = threading.Event()
 
@@ -712,97 +644,45 @@ def test_a2_and_a3_resolution_lease_prevents_pre_admit_and_post_load_eviction(tm
             release_check.wait(timeout=5.0)
 
     eng_a = SlowCheckEngine("Model-A", answer="A-ok")
-    eng_b = CoResidentStubEngine("Model-B", answer="B-ok")
     eng_c = CoResidentStubEngine("Model-C", answer="C-ok")
-    eng_d = CoResidentStubEngine("Model-D", answer="D-ok")
     c_loaded = threading.Event()
     allow_c_return = threading.Event()
 
     def loader(mid: str) -> Engine:
-        if mid == "Model-C":
-            c_loaded.set()
-            allow_c_return.wait(timeout=5.0)
-            return eng_c
-        return {"Model-A": eng_a, "Model-B": eng_b, "Model-D": eng_d}[mid]
+        assert mid == "Model-C"
+        c_loaded.set()
+        allow_c_return.wait(timeout=5.0)
+        return eng_c
 
-    router = MultiEngineRouter(
-        engines={"Model-A": eng_a},
-        catalog_models=("Model-A", "Model-B", "Model-C", "Model-D"),
-        auto_load_lru=True,
-        max_loaded_models=1,
-        loader=loader,
-    )
+    router = MultiEngineRouter(engines={"Model-A": eng_a}, catalog_models=("Model-A", "Model-C"), loader=loader)
     registry = Registry(str(tmp_path / "a2_a3.sqlite"), automatic_writes=False)
+
+    def chat(server: Any, model: str) -> tuple[int, dict[str, Any]]:
+        st, _, raw = http_request(
+            server, "POST", "/v1/chat/completions", body={"model": model, "messages": [{"role": "user", "content": "hi"}]}
+        )
+        return st, json.loads(raw)
+
     try:
-        with running_server(router, registry) as server:
-            # A2: R1 resolves Model-A and pauses in check_request (before admit); R2 asks for Model-B and cannot evict A!
-            res_a: dict[str, Any] = {}
-
-            def run_r1() -> None:
-                st, _, raw = http_request(
-                    server,
-                    "POST",
-                    "/v1/chat/completions",
-                    body={"model": "Model-A", "messages": [{"role": "user", "content": "r1"}]},
-                )
-                res_a["status"] = st
-                res_a["body"] = json.loads(raw)
-
-            t1 = threading.Thread(target=run_r1)
-            t1.start()
+        with running_server(router, registry) as server, ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(chat, server, "Model-A")
             assert in_check.wait(timeout=5.0)
-
-            st_b, _, _ = http_request(
-                server,
-                "POST",
-                "/v1/chat/completions",
-                body={"model": "Model-B", "messages": [{"role": "user", "content": "r2"}]},
-            )
-            assert st_b == 503
+            with pytest.raises(ModelLoadError) as busy:
+                router.load_model("Model-C", replace="Model-A")
+            assert busy.value.status == 409
             release_check.set()
-            t1.join(timeout=5.0)
-            assert res_a["status"] == 200
-            assert "[Model-A] A-ok" in res_a["body"]["choices"][0]["message"]["content"]
+            st_a, body_a = first.result(timeout=5.0)
+            assert st_a == 200 and "[Model-A] A-ok" in body_a["choices"][0]["message"]["content"]
 
-            # A3: Concurrent auto-load of Model-C and Model-D with max_loaded_models=1 acquires lease before releasing
-            # _lifecycle_lock, so T_C never gets a false 500 "Loader completed without registering a queue"!
-            res_c: dict[str, Any] = {}
-            res_d: dict[str, Any] = {}
-
-            def req_c() -> None:
-                st, _, raw = http_request(
-                    server,
-                    "POST",
-                    "/v1/chat/completions",
-                    body={"model": "Model-C", "messages": [{"role": "user", "content": "c"}]},
-                )
-                res_c["status"] = st
-                res_c["body"] = json.loads(raw)
-
-            def req_d() -> None:
-                assert c_loaded.wait(timeout=5.0)
-                st, _, raw = http_request(
-                    server,
-                    "POST",
-                    "/v1/chat/completions",
-                    body={"model": "Model-D", "messages": [{"role": "user", "content": "d"}]},
-                )
-                res_d["status"] = st
-                res_d["body"] = json.loads(raw)
-
-            tc = threading.Thread(target=req_c)
-            td = threading.Thread(target=req_d)
-            tc.start()
-            td.start()
+            replacing = executor.submit(router.load_model, "Model-C", replace="Model-A")
             assert c_loaded.wait(timeout=5.0)
-            time.sleep(0.03)
+            assert router.state()["loading_models"] == ["Model-A", "Model-C"]
+            assert chat(server, "Model-C")[0] == 503 and chat(server, "Model-A")[0] == 503
             allow_c_return.set()
-            tc.join(timeout=5.0)
-            td.join(timeout=5.0)
-
-            assert res_c["status"] == 200
-            assert res_d["status"] in (200, 503)
-            assert res_c["status"] != 500 and res_d["status"] != 500
+            assert replacing.result(timeout=5.0)["replaced"] == "Model-A"
+            st_c, body_c = chat(server, "Model-C")
+            assert st_c == 200 and "[Model-C] C-ok" in body_c["choices"][0]["message"]["content"]
+            assert chat(server, "Model-A")[0] == 404
     finally:
         registry.close()
 
@@ -819,10 +699,9 @@ def test_a4_and_a5_shutdown_during_load_and_router_reserve_switch() -> None:
         finish_loader.wait(timeout=5.0)
         return eng_late
 
-    # A5 first: reserve_switch on an empty router blocks subsequent auto-loads until release_switch().
+    # A5 first: reserve_switch on an empty router blocks loads until release_switch().
     router_switch = MultiEngineRouter(
         catalog_models=("Model-Late",),
-        auto_load_lru=True,
         loader=lambda _mid: CoResidentStubEngine("Model-Late"),
     )
     assert router_switch.reserve_switch() is True
@@ -833,13 +712,13 @@ def test_a4_and_a5_shutdown_during_load_and_router_reserve_switch() -> None:
         router_switch.load_model("Model-Late")
     assert exc_sw.value.status == 503
     router_switch.release_switch()
+    router_switch.load_model("Model-Late")
     resolved = router_switch.resolve_engine("Model-Late")
     assert resolved.model_metadata()["model"] == "Model-Late"
 
     # A4: close_entry() while loader is running disposes the newly created engine and raises ServerStopping!
     router_stop = MultiEngineRouter(
         catalog_models=("Model-Late",),
-        auto_load_lru=True,
         loader=slow_loader,
         unloader=lambda mid, _raw: unloaded.append(mid),
     )
@@ -882,10 +761,10 @@ def test_nao_inicia_carga_se_entrada_fecha_durante_descarga() -> None:
         return CoResidentStubEngine(modelo)
 
     roteador = MultiEngineRouter(
-        engines={"Resident": residente}, max_loaded_models=1, loader=carregar, unloader=descarregar,
+        engines={"Resident": residente}, loader=carregar, unloader=descarregar,
     )
     with ThreadPoolExecutor(max_workers=1) as executor:
-        futuro = executor.submit(roteador.load_model, "Incoming")
+        futuro = executor.submit(roteador.load_model, "Incoming", replace="Resident")
         try:
             assert liberado.wait(timeout=5)
             roteador.close_entry()
@@ -899,24 +778,20 @@ def test_nao_inicia_carga_se_entrada_fecha_durante_descarga() -> None:
     assert residente.shut_down_called == 1
 
 
-def test_carga_automatica_nao_reaplica_apelido_ao_destino() -> None:
+def test_carga_nao_reaplica_apelido_ao_destino() -> None:
     roteador = MultiEngineRouter(
         engines={"Family": CoResidentStubEngine("Family")},
         catalog_models=("Family", "Family-Fast", "Other"),
         aliases={"family": "Family-Fast", "family-fast": "Other"},
-        auto_load_lru=True,
         loader=CoResidentStubEngine,
     )
     assert roteador.resolve_engine(" FAMILY ").model_metadata()["model"] == "Family"
     roteador.unload_model("Family")
-    assert roteador.resolve_engine("family").model_metadata()["model"] == "Family-Fast"
-    assert roteador.loaded_models == ["Family-Fast"]
-    roteador.unload_model("family")
     assert roteador.load_model("family")["model"] == "Family-Fast"
     assert roteador.resolve_engine("family").model_metadata()["model"] == "Family-Fast"
 
 
-def test_consulta_de_memoria_libera_roteamento_e_revalida_vitima() -> None:
+def test_consulta_de_memoria_libera_roteamento_e_revalida_a_troca() -> None:
     primeiro = CoResidentStubEngine("First")
     segundo = CoResidentStubEngine("Second")
     consultando = threading.Event()
@@ -926,31 +801,32 @@ def test_consulta_de_memoria_libera_roteamento_e_revalida_vitima() -> None:
     def cabe(modelo: str, residentes: list[str]) -> bool:
         assert modelo == "Incoming"
         consultas.append(tuple(residentes))
-        if residentes == ["Second"]:
-            consultando.set()
-            assert concluir_consulta.wait(timeout=5)
+        consultando.set()
+        assert concluir_consulta.wait(timeout=5)
         return len(residentes) < 2
 
     roteador = MultiEngineRouter(
-        engines={"First": primeiro, "Second": segundo},
-        loader=CoResidentStubEngine,
-        memory_fits=cabe,
+        engines={"First": primeiro, "Second": segundo}, loader=CoResidentStubEngine, memory_fits=cabe,
     )
     with ThreadPoolExecutor(max_workers=1) as executor:
-        futuro = executor.submit(roteador.load_model, "Incoming")
+        futuro = executor.submit(roteador.load_model, "Incoming", replace="First")
         try:
             assert consultando.wait(timeout=5)
-            assert roteador.state()["loaded_models"] == ["First", "Second"]
             with roteador.resolve_leased_engine("First"):
                 concluir_consulta.set()
-                assert futuro.result(timeout=5)["evicted"] == ["Second"]
+                with pytest.raises(ModelLoadError) as ocupado:
+                    futuro.result(timeout=5)
         finally:
             concluir_consulta.set()
-
-    assert consultas == [(), ("First", "Second"), ("Second",), ("First",)]
+    assert ocupado.value.status == 409
+    with pytest.raises(ModelLoadError) as cheio:
+        roteador.load_model("Incoming")
+    assert cheio.value.status == 507 and "Nothing was unloaded" in cheio.value.message
+    assert roteador.loaded_models == ["First", "Second"]
+    assert primeiro.shut_down_called == segundo.shut_down_called == 0
+    assert roteador.load_model("Incoming", replace="Second")["replaced"] == "Second"
+    assert consultas == [("Second",), ("First", "Second"), ("First",)]
     assert roteador.loaded_models == ["First", "Incoming"]
-    assert primeiro.shut_down_called == 0
-    assert segundo.shut_down_called == 1
 
 
 def test_padrao_canonico_nao_vira_apelido_apos_descarga() -> None:
@@ -967,7 +843,7 @@ def test_padrao_canonico_nao_vira_apelido_apos_descarga() -> None:
         roteador.resolve_engine()
     assert roteador.resolve_engine("family").model_metadata()["model"] == "Family-Fast"
     assert roteador.state()["catalog_models"] == ["Family", "Family-Fast"]
-    roteador.set_auto_load_lru(True)
+    roteador.load_model("Family")
     assert roteador.resolve_engine().model_metadata()["model"] == "Family"
     assert roteador.state()["catalog_models"] == ["Family", "Family-Fast"]
 
@@ -1059,7 +935,7 @@ def test_apelido_explicito_nao_cai_nos_metadados_de_outro_motor() -> None:
     assert erro.value.status == 404
     assert roteador.loaded_models == ["A"]
     assert motor.shut_down_called == 0
-    roteador.set_auto_load_lru(True)
+    roteador.load_model("shared")
     assert roteador.resolve_engine("shared").model_metadata()["model"] == "B"
     assert roteador.loaded_models == ["A", "B"]
 
@@ -1083,9 +959,8 @@ def test_motor_compartilhado_nao_ganha_outra_rota_nem_e_descartado() -> None:
     assert motor.shut_down_called == 0
     assert descarregados == []
 
-    roteador.max_loaded_models = 1
-    with pytest.raises(ModelLoadError, match="returned the disposed engine of 'A'"):
-        roteador.load_model("B")
+    with pytest.raises(ModelLoadError, match="already shut down.*'A' could not be loaded again"):
+        roteador.load_model("B", replace="A")
     assert roteador.loaded_models == []
     assert motor.shut_down_called == 1
     assert descarregados == ["A"]
@@ -1160,7 +1035,7 @@ def test_estado_publico_nao_mistura_instancias_apos_recarga() -> None:
 
 
 def test_a6_configured_default_model_never_silently_reassigned(tmp_path) -> None:
-    """An explicit `default_model` is never overwritten on eviction and never falls back to another loaded model."""
+    """An explicit `default_model` is only changes when it is replaced and never falls back to another loaded model."""
     instances = {
         "Model-A": CoResidentStubEngine("Model-A", answer="ans-A"),
         "Model-B": CoResidentStubEngine("Model-B", answer="ans-B"),
@@ -1170,18 +1045,15 @@ def test_a6_configured_default_model_never_silently_reassigned(tmp_path) -> None
         engines={"Model-A": instances["Model-A"], "Model-B": instances["Model-B"]},
         default_model="Model-A",
         catalog_models=("Model-A", "Model-B", "Model-C"),
-        auto_load_lru=False,
-        max_loaded_models=2,
         loader=lambda mid: instances[mid],
     )
-    # Touch Model-B so Model-A is LRU and gets evicted when loading Model-C.
-    router.resolve_engine("Model-B")
-    router.load_model("Model-C", evict_lru=True)
+    router.unload_model("Model-A")
+    router.load_model("Model-C")
     assert router.loaded_models == ["Model-B", "Model-C"]
     assert router.configured_default_model == "Model-A"
     assert router.primary_queue() is None
 
-    # With auto_load_lru=False, omitting `model` fails loud with 404 naming Model-A instead of serving Model-B!
+    # Omitting `model` fails loud with 404 naming Model-A instead of serving Model-B!
     with pytest.raises(ModelNotLoadedError) as exc_info:
         router.resolve_engine(None)
     assert "Model-A" in str(exc_info.value)
@@ -1198,18 +1070,10 @@ def test_a6_configured_default_model_never_silently_reassigned(tmp_path) -> None
             assert st_404 == 404
             assert "Model-A" in json.loads(raw_404)["error"]["message"]
 
-            # Enable auto_load_lru=True: omitting `model` automatically reloads Model-A!
-            router.set_auto_load_lru(True)
-            st_200, _, raw_200 = http_request(
-                server,
-                "POST",
-                "/v1/chat/completions",
-                body={"messages": [{"role": "user", "content": "reload default"}]},
-            )
-            assert st_200 == 200
-            payload = json.loads(raw_200)
-            assert payload["model"] == "Model-A"
-            assert "[Model-A] ans-A" in payload["choices"][0]["message"]["content"]
+            router.load_model("Model-A", replace="Model-B")
+            router.load_model("Model-B", replace="Model-A")
+            assert router.configured_default_model == "Model-B"
+            assert router.resolve_engine(None).model_metadata()["model"] == "Model-B"
     finally:
         registry.close()
 
@@ -1309,19 +1173,17 @@ def test_a7_and_a8_arbiter_same_model_batching_and_instant_cancellation() -> Non
     assert len(waiter_err) == 1 and isinstance(waiter_err[0], ServerStopping)
 
 
-def test_a9_preflight_and_memory_fits_never_evict_residents_before_validation(tmp_path) -> None:
-    """Oversized or preflight-invalid models are refused BEFORE evicting any co-resident active/idle models."""
+def test_a9_preflight_and_memory_fits_never_unload_before_validation(tmp_path) -> None:
+    """Oversized or preflight-invalid models are refused BEFORE unloading the model they would replace."""
     eng_a = CoResidentStubEngine("Model-A")
     eng_b = CoResidentStubEngine("Model-B")
     sizes = {"Model-A": 40, "Model-B": 40, "Model-Huge": 120, "Model-Medium": 70}
-    total_vram = 100
     loader_calls: list[str] = []
 
     router = MultiEngineRouter(
         engines={"Model-A": eng_a, "Model-B": eng_b},
         catalog_models=("Model-A", "Model-B", "Model-Huge", "Model-Medium", "Model-BadWeights"),
-        auto_load_lru=True,
-        memory_fits=lambda target, residents: sizes.get(target, 50) + sum(sizes[r] for r in residents) <= total_vram,
+        memory_fits=lambda target, residents: sizes.get(target, 50) + sum(sizes[r] for r in residents) <= 100,
         preflight_check=lambda target: (
             (_ for _ in ()).throw(FileNotFoundError("missing weights.safetensors"))
             if target == "Model-BadWeights"
@@ -1332,93 +1194,22 @@ def test_a9_preflight_and_memory_fits_never_evict_residents_before_validation(tm
     registry = Registry(str(tmp_path / "a9.sqlite"), automatic_writes=False)
     try:
         with running_server(router, registry) as server:
-            # 1) Model-Huge (120 > 100 total_vram) cannot fit even with [] residents -> 507, ZERO evictions!
-            st_huge, _, raw_huge = http_request(
-                server,
-                "POST",
-                "/v1/chat/completions",
-                body={"model": "Model-Huge", "messages": [{"role": "user", "content": "hi"}]},
-            )
-            assert st_huge == 507
+            for model, status, text in (
+                ("Model-Huge", 507, "Not enough memory"),
+                ("Model-Medium", 507, "Not enough memory"),
+                ("Model-BadWeights", 500, "missing weights.safetensors"),
+            ):
+                st, _, raw = http_request(
+                    server,
+                    "POST",
+                    "/api/model/load",
+                    body={"model": model, "replace": "Model-B"},
+                    headers={"X-Local-Request": "1"},
+                )
+                assert st == status and text in json.loads(raw)["error"]
             assert router.loaded_models == ["Model-A", "Model-B"]
             assert eng_a.shut_down_called == 0 and eng_b.shut_down_called == 0
             assert loader_calls == []
-
-            # 2) Model-BadWeights fails preflight_check -> 500 with real message, ZERO evictions!
-            st_bad, _, raw_bad = http_request(
-                server,
-                "POST",
-                "/v1/chat/completions",
-                body={"model": "Model-BadWeights", "messages": [{"role": "user", "content": "hi"}]},
-            )
-            assert st_bad == 500
-            assert "missing weights.safetensors" in json.loads(raw_bad)["error"]["message"]
-            assert router.loaded_models == ["Model-A", "Model-B"]
-
-            # 3) Partial-busy rollback: Model-A is busy (40), Model-B is idle (40); Model-Medium needs 70 (40+70=110>100).
-            # Evicting idle Model-B alone would NOT fit Model-Medium, so Model-B MUST NOT be evicted!
-            gate_a = threading.Event()
-            eng_a.release_decode_event = gate_a
-            eng_a.in_decode_event.clear()
-            t_busy = threading.Thread(
-                target=lambda: http_request(
-                    server,
-                    "POST",
-                    "/v1/chat/completions",
-                    body={"model": "Model-A", "messages": [{"role": "user", "content": "hold A"}]},
-                )
-            )
-            t_busy.start()
-            assert eng_a.in_decode_event.wait(timeout=5.0)
-
-            st_med, _, _ = http_request(
-                server,
-                "POST",
-                "/v1/chat/completions",
-                body={"model": "Model-Medium", "messages": [{"role": "user", "content": "try medium"}]},
-            )
-            assert st_med == 503
-            assert router.loaded_models == ["Model-A", "Model-B"]
-            assert eng_b.shut_down_called == 0
-
-            gate_a.set()
-            t_busy.join(timeout=5.0)
-            eng_a.release_decode_event = None
-    finally:
-        registry.close()
-
-
-def test_a10_translators_preserve_model_load_error_status_and_message(tmp_path) -> None:
-    """OpenAI, Responses and Anthropic routes surface `ModelLoadError` status and descriptive message cleanly."""
-
-    def failing_loader(mid: str) -> Engine:
-        if mid == "Model-NoVRAM":
-            raise ModelLoadError(507, "insufficient GPU memory for Model-NoVRAM")
-        raise RuntimeError("weights file missing on disk")
-
-    router = MultiEngineRouter(
-        engines={"Model-A": CoResidentStubEngine("Model-A")},
-        catalog_models=("Model-A", "Model-Broken", "Model-NoVRAM"),
-        auto_load_lru=True,
-        loader=failing_loader,
-    )
-    registry = Registry(str(tmp_path / "a10.sqlite"), automatic_writes=False)
-    try:
-        with running_server(router, registry) as server:
-            for path, payload_fn in (
-                ("/v1/chat/completions", lambda m: {"model": m, "messages": [{"role": "user", "content": "hi"}]}),
-                ("/v1/completions", lambda m: {"model": m, "prompt": "hi"}),
-                ("/v1/responses", lambda m: {"model": m, "input": "hi"}),
-                ("/v1/messages", lambda m: {"model": m, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}),
-                ("/v1/messages/count_tokens", lambda m: {"model": m, "messages": [{"role": "user", "content": "hi"}]}),
-            ):
-                st_500, _, raw_500 = http_request(server, "POST", path, body=payload_fn("Model-Broken"))
-                assert st_500 == 500, (path, raw_500)
-                assert "weights file missing on disk" in raw_500.decode()
-
-                st_507, _, raw_507 = http_request(server, "POST", path, body=payload_fn("Model-NoVRAM"))
-                assert st_507 == 507, (path, raw_507)
-                assert "insufficient GPU memory for Model-NoVRAM" in raw_507.decode()
     finally:
         registry.close()
 
@@ -1469,26 +1260,8 @@ def test_a11_isolated_shutdown_and_dispose_victim_errors(tmp_path) -> None:
         registry.close()
 
 
-def test_a12_a13_a14_a16_a19_server_api_contracts(tmp_path) -> None:
-    """Verify `/api/engine/start` statuses (A12), `/api/model/load` `start_session` (A13/A14), `/api/state?model=` (A16), and `auto_load_lru` fail-loud validation (A19)."""
-    # A19: fail-loud when auto_load_lru=True without MultiEngineRouter or without loader.
-    with pytest.raises(ValueError, match="loader"):
-        MultiEngineRouter(auto_load_lru=True)
-    router_no_loader = MultiEngineRouter(engines={"Model-A": CoResidentStubEngine("Model-A")})
-    with pytest.raises(ValueError, match="loader"):
-        router_no_loader.set_auto_load_lru(True)
-    with pytest.raises(ValueError, match="MultiEngineRouter"):
-        create_server(
-            "127.0.0.1",
-            0,
-            engine=FakeEngine(),
-            registry=FakeRegistry(),
-            switch=NoSwitch(),
-            brand=BRAND,
-            policy=Policy.create("127.0.0.1"),
-            auto_load_lru=True,
-        )
-
+def test_a12_a13_a14_a16_server_api_contracts(tmp_path) -> None:
+    """Verify `/api/engine/start` statuses (A12), `/api/model/load` `start_session` (A13/A14) and `/api/state?model=` (A16)."""
     class FailingStartEngine(CoResidentStubEngine):
         """Engine whose `start_engine()` returns a failed phase."""
 
@@ -1502,15 +1275,12 @@ def test_a12_a13_a14_a16_a19_server_api_contracts(tmp_path) -> None:
     def loader(mid: str) -> Engine:
         if mid == "Model-BadStart":
             return eng_bad_start
-        if mid == "Model-Load507":
-            raise ModelLoadError(507, "out of VRAM during engine/start")
         return eng_b
 
     router = MultiEngineRouter(
         engines={"Model-A": eng_a, "Model-B": eng_b},
-        catalog_models=("Model-A", "Model-B", "Model-BadStart", "Model-Load507", "Model-Unloaded"),
+        catalog_models=("Model-A", "Model-B", "Model-BadStart", "Model-Unloaded"),
         aliases={"alias-b": "Model-B"},
-        auto_load_lru=False,
         loader=loader,
     )
     registry = Registry(str(tmp_path / "a12_19.sqlite"), automatic_writes=False)
@@ -1526,18 +1296,11 @@ def test_a12_a13_a14_a16_a19_server_api_contracts(tmp_path) -> None:
             assert st_missing == 404
             assert "Model-Unloaded" in json.loads(raw_missing)["error"]
 
-            # A12: POST /api/engine/start maps 404 (not loaded), 503 (reserved/busy), and 507 (ModelLoadError).
+            # A12: POST /api/engine/start maps 404 (not loaded) and 503 (reserved/busy).
             st_s404, _, _ = http_request(
                 server, "POST", "/api/engine/start", body={"model": "Model-Unloaded"}, headers=local_headers
             )
             assert st_s404 == 404
-
-            router.set_auto_load_lru(True)
-            st_s507, _, raw_s507 = http_request(
-                server, "POST", "/api/engine/start", body={"model": "Model-Load507"}, headers=local_headers
-            )
-            assert st_s507 == 507
-            assert "out of VRAM" in json.loads(raw_s507)["error"]
 
             assert router.reserve_switch() is True
             st_s503, _, _ = http_request(
@@ -1718,11 +1481,10 @@ def test_a15_a17_a18_a20_metrics_state_throughput_and_authenticated_health(tmp_p
 
 def test_a9_memory_fits_contract_and_a21_a22_a23_concurrency_invariants() -> None:
     """Verify 2-arg `memory_fits` contract (`A9`/`A25`), multi-slot drain fairness (`A21`), cancel wakeup (`A22`), and lock-free `start_engine` (`A23`)."""
-    # 1) A9 & A25: 1-arg `memory_fits` is rejected fail-loud with ValueError; 2-arg `memory_fits` never evicts idle co-residents before validation!
+    # 1) A9 & A25: 1-arg `memory_fits` is rejected fail-loud with ValueError; nothing is unloaded before it answers!
     with pytest.raises(ValueError, match="two arguments"):
         MultiEngineRouter(
             catalog_models=("Model-A",),
-            auto_load_lru=True,
             memory_fits=lambda target: True,  # type: ignore[arg-type]
             loader=lambda mid: CoResidentStubEngine(mid),
         )
@@ -1734,7 +1496,6 @@ def test_a9_memory_fits_contract_and_a21_a22_a23_concurrency_invariants() -> Non
     router_2arg = MultiEngineRouter(
         engines={"Model-A": eng_a, "Model-B": eng_b},
         catalog_models=tuple(sizes.keys()),
-        auto_load_lru=True,
         memory_fits=lambda target, residents: sum(sizes[m] for m in residents) + sizes[target] <= 100,
         loader=lambda mid: CoResidentStubEngine(mid),
     )
@@ -1744,17 +1505,12 @@ def test_a9_memory_fits_contract_and_a21_a22_a23_concurrency_invariants() -> Non
     assert router_2arg.loaded_models == ["Model-A", "Model-B"]
     assert eng_a.shut_down_called == 0 and eng_b.shut_down_called == 0
 
-    # Hold a lease on Model-A so Model-Large (needs both A and B evicted: 80 + 45 > 100) cannot fit -> 503 WITHOUT evicting idle Model-B!
-    queue_a = router_2arg.loaded_queues()["Model-A"]
-    queue_a.acquire_lease()
-    try:
-        with pytest.raises(ModelLoadError) as exc_503:
-            router_2arg.load_model("Model-Large")
-        assert exc_503.value.status == 503
-        assert router_2arg.loaded_models == ["Model-A", "Model-B"]
-        assert eng_b.shut_down_called == 0
-    finally:
-        queue_a.release_lease()
+    # Replacing idle Model-B is not enough for Model-Large (80 + 45 > 100) -> 507 WITHOUT unloading Model-B!
+    with pytest.raises(ModelLoadError) as exc_large:
+        router_2arg.load_model("Model-Large", replace="Model-B")
+    assert exc_large.value.status == 507
+    assert router_2arg.loaded_models == ["Model-A", "Model-B"]
+    assert eng_b.shut_down_called == 0
 
     # 2) A21: 3 concurrent prefills on Model-A MUST drain to 0 at their slice boundary and grant waiting Model-B (zero starvation).
     arb = GPUExecutionArbiter(max_concurrent_prefills=1)
@@ -1849,7 +1605,6 @@ def test_a9_memory_fits_contract_and_a21_a22_a23_concurrency_invariants() -> Non
     router_lock = MultiEngineRouter(
         engines={"Model-A": slow_a, "Model-B": idle_b},
         catalog_models=("Model-A", "Model-B", "Model-D"),
-        auto_load_lru=True,
         loader=lambda mid: CoResidentStubEngine(mid),
     )
     start_done = threading.Event()

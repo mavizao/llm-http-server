@@ -2,12 +2,12 @@
 
 Responsibilities:
 - Orchestrate `dict[str, MultiplexedQueue]` on a single HTTP port (`MultiEngineRouter`), routing requests by `"model"`
-  while tracking per-model LRU usage timestamps and active pre-admission usage leases (`LeasedQueueProxy`).
+  while tracking active pre-admission usage leases (`LeasedQueueProxy`).
 - Enforce fair GPU prefill/decode slice scheduling across co-resident models (`GPUExecutionArbiter` /
   `ArbitroExecucaoGPU`) so concurrent decode streams are not starved by heavy prefill bursts on sibling models while
   allowing same-model slots to batch prefills together.
-- Support in-process hot-loading and unloading (`load_model`, `unload_model`) and optional `--auto-load-lru`
-  on-demand loading with strict protection of any model that has `in_flight > 0`, waiting requests, or active leases.
+- Load, replace, resize and unload models in-process (`load_model`, `unload_model`) only when a person asks: a request never
+  loads or unloads a model, and a model with `in_flight > 0`, waiting requests or active leases is never unloaded.
 
 @package llm_http_server.core.router_engine
 """
@@ -20,7 +20,6 @@ from copy import deepcopy
 import inspect
 import sys
 import threading
-import time
 import traceback
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
@@ -41,8 +40,11 @@ def format_public_capabilities(engine: Engine) -> dict[str, Any]:
     capabilities = engine.capabilities
     return {
         "media": ["images" if kind == "image" else kind for kind in MEDIA_TYPES if kind in capabilities.media],
-        "parameters": sorted(capabilities.parameters),
+        "parameters": sorted(capabilities.parametros_http),
         "default_thinking": capabilities.default_thinking,
+        "thinking_history": capabilities.thinking_history,
+        "preserve_thinking": capabilities.thinking_history,
+        "http_features": sorted(capabilities.recursos_http),
         "thinking_efforts": list(capabilities.thinking_efforts),
         "thinking_effort_labels": dict(capabilities.thinking_effort_labels),
         "default_max_tokens": capabilities.default_max_tokens,
@@ -59,14 +61,12 @@ class ModelNotLoadedError(LookupError):
 
     status = 404
 
-    def __init__(self, model: str, loaded_models: Iterable[str], *, cataloged: bool = False,
-                 auto_load_enabled: bool = False) -> None:
+    def __init__(self, model: str, loaded_models: Iterable[str], *, cataloged: bool = False) -> None:
         """Build a descriptive 404 refusal naming the requested model and the loaded ones.
 
         @param model Requested model identifier.
         @param loaded_models Currently loaded co-resident model identifiers.
         @param cataloged True when the model exists in the server catalog.
-        @param auto_load_enabled True when `--auto-load-lru` is enabled.
         """
         self.model = model
         self.loaded_models = tuple(loaded_models)
@@ -74,9 +74,9 @@ class ModelNotLoadedError(LookupError):
         loaded_list = ", ".join(self.loaded_models) if self.loaded_models else "none"
         if not model:
             message = f"model: no model is currently loaded on this server (loaded models: {loaded_list})."
-        elif cataloged and not auto_load_enabled:
+        elif cataloged:
             message = (f"model: '{model}' is cataloged on this server but is not currently loaded "
-                       f"(loaded models: {loaded_list}). Load it via POST /api/model/load or enable --auto-load-lru.")
+                       f"(loaded models: {loaded_list}). Load it on the dashboard or via POST /api/model/load.")
         else:
             message = (f"model: '{model}' is not loaded on this server "
                        f"(loaded models: {loaded_list}; see GET /v1/models).")
@@ -654,7 +654,7 @@ class _ArbitratedEngine(Engine):
 class LeasedQueueProxy(Engine):
     """Lightweight `Engine` proxy holding one active usage lease on a resolved `MultiplexedQueue`.
 
-    @llmdoc Prevents LRU eviction or `unload_model` from shutting down the resolved queue between `resolve_engine` and
+    @llmdoc Prevents a replacement or `unload_model` from shutting down the resolved queue between `resolve_engine` and
             `admit()` / `generate()` (or `count_tokens`, media preparation, and `check_request`). Once `admit()` or
             `generate()` atomically claims a `_Place` in the queue (`_running` or `_waiting`), the temporary pre-admit
             lease is transferred/released seamlessly without leaving any unprotected gap.
@@ -785,29 +785,24 @@ class LeasedQueueProxy(Engine):
         self._queue.shut_down()
 
 
-def _memory_fits_arity(callback: Callable[..., bool]) -> int:
-    """Determine whether `memory_fits` accepts `(model_id, resident_models)` (2) or `(model_id,)` (1)."""
+def _positional_arity(callback: Callable[..., Any]) -> int:
+    """Count the positional arguments a hook accepts, so optional ones are only passed to the hooks that take them."""
     try:
-        sig = inspect.signature(callback)
+        parameters = inspect.signature(callback).parameters.values()
     except (TypeError, ValueError):
         return 1
-    positional = 0
-    for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_POSITIONAL:
-            return 2
-        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-            positional += 1
-    return 2 if positional >= 2 else 1
+    if any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in parameters):
+        return sys.maxsize
+    return sum(param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+               for param in parameters)
 
 
 class MultiEngineRouter(Engine):
     """Co-resident multi-model router managing `dict[str, MultiplexedQueue]` on a single HTTP port.
 
     @llmdoc Each loaded model owns an isolated `MultiplexedQueue` with its own slots and `Capabilities`, while sharing
-            a fair `GPUExecutionArbiter` and a single metrics `Registry`. Supports hot-load/unload via `/api/model/load`
-            and `/api/model/unload`, as well as optional `--auto-load-lru` on-demand loading that evicts only idle LRU
-            models (`in_flight == 0`, `queue == 0`, and `active_leases == 0`, atomically verified with
-            `MultiplexedQueue.reserve_switch()`).
+            a fair `GPUExecutionArbiter` and a single metrics `Registry`. `/api/model/load` and `/api/model/unload` change
+            the loaded models; only an idle one (`MultiplexedQueue.reserve_switch()`) can be replaced or unloaded.
     """
 
     def __init__(
@@ -816,49 +811,49 @@ class MultiEngineRouter(Engine):
         registry: Any = None,
         *,
         default_model: str | None = None,
-        auto_load_lru: bool = False,
         max_loaded_models: int | None = None,
-        loader: Callable[[str], Engine] | None = None,
+        loader: Callable[..., Engine] | None = None,
         unloader: Callable[[str, Engine], None] | None = None,
         catalog_models: Iterable[str] | Callable[[], Iterable[str]] | None = None,
         aliases: Mapping[str, str] | None = None,
-        memory_fits: Callable[[str, list[str]], bool] | None = None,
-        preflight_check: Callable[[str], None] | None = None,
+        memory_fits: Callable[..., bool] | None = None,
+        preflight_check: Callable[..., None] | None = None,
+        conflicts: Callable[[str, str], bool] | None = None,
         arbiter: GPUExecutionArbiter | None = None,
     ) -> None:
-        """Initialize the router with co-resident engines and optional LRU hot-loader hooks.
+        """Initialize the router with co-resident engines and the optional hooks that load and unload models.
 
         @param engines Initial mapping of `model_id -> Engine | MultiplexedQueue`.
         @param registry Metrics registry (may be bound later via `bind_registry`).
         @param default_model Explicit default model ID used when a request omits `"model"`. Never silently overwritten.
-        @param auto_load_lru True to automatically hot-load cataloged unloaded models on demand (requires `loader`).
-        @param max_loaded_models Optional cap on co-resident models before LRU eviction triggers.
-        @param loader Callback `loader(canonical_model_id) -> Engine | MultiplexedQueue` for hot-loading.
-        @param unloader Optional callback `unloader(canonical_model_id, raw_engine) -> None` invoked on eviction/unload.
+        @param max_loaded_models Optional cap on co-resident models.
+        @param loader Callback `loader(canonical_model_id) -> Engine | MultiplexedQueue`, called as
+               `loader(canonical_model_id, profile)` when the load names a profile (`"<slots>x<context>"`), or to bring a
+               model back with the profile it had, if it takes two arguments.
+        @param unloader Optional callback `unloader(canonical_model_id, raw_engine) -> None` that frees the weights.
         @param catalog_models Known cataloged model IDs (iterable or callable returning iterable).
         @param aliases Optional mapping of case-insensitive alias -> canonical model ID.
-        @param memory_fits Optional 2-argument predicate `memory_fits(canonical_model_id, simulated_resident_ids) -> bool`
-               evaluating predictive fit against any candidate resident subset (validated with `[]` before evicting any
-               resident model; 1-argument live probes are rejected with `ValueError`).
-        @param preflight_check Optional validation callback `preflight_check(canonical_model_id) -> None` invoked
-               before evicting any resident model.
+        @param memory_fits Optional predicate `memory_fits(canonical_model_id, kept_model_ids) -> bool` that tells, before
+               anything is unloaded, whether the model fits next to the ones that stay loaded. When it takes a third
+               argument, it also gets the profile that the load names, or None.
+        @param preflight_check Optional validation callback `preflight_check(canonical_model_id) -> None`, called as
+               `preflight_check(canonical_model_id, profile)` when the load names a profile, also before anything is unloaded.
+        @param conflicts Optional predicate `conflicts(canonical_model_id, loaded_model_id) -> bool` for models that
+               cannot be loaded together whatever the memory (two modes of the same weights).
         @param arbiter Optional `GPUExecutionArbiter` instance (created automatically when None).
-        @throws ValueError Invalid `max_loaded_models`, `auto_load_lru=True` without `loader`, or 1-arg `memory_fits`.
+        @throws ValueError Invalid `max_loaded_models` or 1-arg `memory_fits`.
         """
         if max_loaded_models is not None and (
             isinstance(max_loaded_models, bool) or not isinstance(max_loaded_models, int) or max_loaded_models < 1
         ):
             raise ValueError(f"max_loaded_models must be None or an integer >= 1, got {max_loaded_models!r}")
-        if auto_load_lru and loader is None:
-            raise ValueError("auto_load_lru=True requires a `loader` callback to be configured on MultiEngineRouter.")
-        if memory_fits is not None and (not callable(memory_fits) or _memory_fits_arity(memory_fits) < 2):
+        if memory_fits is not None and (not callable(memory_fits) or _positional_arity(memory_fits) < 2):
             raise ValueError(
-                "memory_fits must accept two arguments (canonical_model_id, simulated_resident_ids) so dry-run "
-                "eviction planning can validate fit before unloading any resident model."
+                "memory_fits must accept two arguments (canonical_model_id, kept_model_ids), so the fit is known "
+                "before any loaded model is unloaded."
             )
         self._registry = registry if registry is not None else _NoOpRegistry()
         self.arbiter = arbiter if arbiter is not None else GPUExecutionArbiter()
-        self.auto_load_lru = bool(auto_load_lru)
         self.max_loaded_models = max_loaded_models
         self._loader = loader
         self._unloader = unloader
@@ -866,6 +861,7 @@ class MultiEngineRouter(Engine):
         self._memory_fits = memory_fits
         self._has_real_registry = registry is not None
         self._preflight_check = preflight_check
+        self._conflicts = conflicts
         self._aliases: dict[str, str] = {
             str(alias).strip().lower(): str(target).strip()
             for alias, target in (aliases or {}).items()
@@ -876,14 +872,15 @@ class MultiEngineRouter(Engine):
         self._queues: collections.OrderedDict[str, MultiplexedQueue] = collections.OrderedDict()
         self._raw_engines: dict[str, Engine] = {}
         self._capacidades_publicas: dict[str, dict[str, Any]] = {}
-        self._lru_seq = 0
-        self._last_used_seq: dict[str, int] = {}
-        self._last_used_at: dict[str, float] = {}
+        self._loading: frozenset[str] = frozenset()
+        self._taken_out: str | None = None
+        self._changing: str | None = None
+        self._change_ended = threading.Condition(self._lock)
+        self._loads_stopped = False
         self._context_hint: Callable[[State, int], str] | None = None
         self._on_finish: Callable[..., None] | None = None
         self._closed = False
         self._switch_reserved = False
-        self._active_loads = 0
         self._configured_default_model: str | None = None
 
         iniciais = [(str(model_id).strip(), engine) for model_id, engine in (engines or {}).items()]
@@ -910,19 +907,6 @@ class MultiEngineRouter(Engine):
         return self._configured_default_model
 
     # ------------------------------------------------------------------ wiring & configuration
-
-    def set_auto_load_lru(self, enabled: bool) -> None:
-        """Enable or disable `--auto-load-lru` on-demand hot-loading.
-
-        @param enabled Boolean flag.
-        @throws ValueError When enabling `auto_load_lru` without a configured `loader`.
-        """
-        with self._lock:
-            if enabled and self._loader is None:
-                raise ValueError(
-                    "Cannot enable auto_load_lru without a `loader` callback configured on MultiEngineRouter."
-                )
-            self.auto_load_lru = bool(enabled)
 
     def register_aliases(self, aliases: Mapping[str, str]) -> None:
         """Add or update case-insensitive model aliases.
@@ -985,20 +969,6 @@ class MultiEngineRouter(Engine):
             engine = engine.raw_engine if isinstance(engine, _ArbitratedEngine) else engine.underlying_engine
         return engine
 
-    def _verificar_motor_novo_locked(
-        self, modelo: str, engine: Engine, vitimas: list[tuple[str, MultiplexedQueue, Engine]],
-    ) -> None:
-        """Reject a loader result whose engine is resident or was already disposed in this load."""
-        motor = self._motor_real(engine)
-        for residente, instalado in self._raw_engines.items():
-            if self._motor_real(instalado) is motor:
-                raise ModelLoadError(
-                    500, f"Loader for model '{modelo}' returned the engine already used by '{residente}'.",
-                )
-        for removido, _, descartado in vitimas:
-            if self._motor_real(descartado) is motor:
-                raise ModelLoadError(500, f"Loader for model '{modelo}' returned the disposed engine of '{removido}'.")
-
     def _wrap_queue(self, model_id: str, engine: Engine) -> tuple[MultiplexedQueue, Engine]:
         """Wrap `engine` with `GPUExecutionArbiter` and `MultiplexedQueue`."""
         if isinstance(engine, MultiplexedQueue):
@@ -1021,21 +991,14 @@ class MultiEngineRouter(Engine):
         self._bind_queue_on_finish(model_id, queue)
         return queue, raw
 
-    def _touch_locked(self, model_id: str) -> None:
-        """Mark `model_id` as most-recently-used (caller holds `_lock`)."""
-        self._lru_seq += 1
-        self._last_used_seq[model_id] = self._lru_seq
-        self._last_used_at[model_id] = time.time()
-
     def _install_locked(self, model_id: str, engine: Engine, capacidades: dict[str, Any]) -> MultiplexedQueue:
-        """Insert a wrapped queue into `_queues` and touch its LRU clock (caller holds `_lock`)."""
+        """Insert a wrapped queue into `_queues` (caller holds `_lock`)."""
         if not model_id:
             raise ValueError("model_id must be a non-empty string")
         queue, raw = self._wrap_queue(model_id, engine)
         self._queues[model_id] = queue
         self._raw_engines[model_id] = raw
         self._capacidades_publicas[model_id] = deepcopy(capacidades)
-        self._touch_locked(model_id)
         return queue
 
     # ------------------------------------------------------------------ catalog & lookup
@@ -1078,6 +1041,13 @@ class MultiEngineRouter(Engine):
             return alias_target, True
         return cleaned, False
 
+    def _is_exact_catalog_id(self, requested: str) -> bool:
+        """Tell whether `requested` is spelled exactly like a cataloged ID, so no alias applies to its load.
+
+        An alias may point a family name to the mode that is loaded and differ from the ID of another mode only in case.
+        """
+        return requested.strip() in self._catalog_list()
+
     def _match_loaded_locked(self, requested: str, *, somente_id: bool = False) -> str | None:
         """Find a loaded model matching `requested` by exact case-insensitive ID or alias (caller holds `_lock`)."""
         key = requested.strip().lower()
@@ -1106,7 +1076,7 @@ class MultiEngineRouter(Engine):
         return None
 
     def match_loaded_model(self, requested: str) -> str | None:
-        """Resolve `requested` (by ID, alias, or metadata ID) against currently loaded models without auto-loading.
+        """Resolve `requested` (by ID, alias, or metadata ID) against currently loaded models.
 
         @param requested Requested model name or alias.
         @return Canonical loaded model ID, or None if not currently loaded.
@@ -1135,178 +1105,114 @@ class MultiEngineRouter(Engine):
                 return self._queues[matched] if matched is not None else None
             return next(iter(self._queues.values()), None)
 
-    # ------------------------------------------------------------------ resolution, hot-load & LRU eviction
+    # ------------------------------------------------------------------ resolution, load, replacement & unload
 
-    def resolve_leased_engine(self, model: str | None = None, *, auto_load: bool = True) -> LeasedQueueProxy:
+    def resolve_leased_engine(self, model: str | None = None) -> LeasedQueueProxy:
         """Resolve the target model's queue and atomically return a `LeasedQueueProxy` holding one active lease.
 
         @param model Requested model ID or None for the default model.
-        @param auto_load True to allow `--auto-load-lru` on-demand loading when enabled.
-        @return `LeasedQueueProxy` protecting the queue from LRU eviction until `admit()` or `release_lease()`.
+        @return `LeasedQueueProxy` that keeps the model loaded until `admit()` or `release_lease()`.
         """
-        resolved = self.resolve_engine(model, acquire_lease=True, auto_load=auto_load)
+        resolved = self.resolve_engine(model, acquire_lease=True)
         assert isinstance(resolved, LeasedQueueProxy)
         return resolved
 
     def resolve_engine(
-        self,
-        model: str | None = None,
-        *,
-        acquire_lease: bool = False,
-        auto_load: bool = True,
+        self, model: str | None = None, *, acquire_lease: bool = False,
     ) -> MultiplexedQueue | LeasedQueueProxy:
-        """Resolve the per-model queue for `model`, updating LRU order or hot-loading when configured.
+        """Resolve the per-model queue for `model` among the loaded ones. Never loads nor unloads a model.
 
         @param model Requested model ID from the request body, or None for the default model.
         @param acquire_lease True to atomically acquire a usage lease and return a `LeasedQueueProxy`.
-        @param auto_load True to allow `--auto-load-lru` hot-loading when the target model is not currently loaded.
         @return Resolved `MultiplexedQueue` (or `LeasedQueueProxy` when `acquire_lease=True`).
         @throws ServerStopping 503 when the server is shutting down.
-        @throws ModelSwitchInProgress 503/529 when a model switch is active or all co-resident models are busy.
-        @throws ModelNotLoadedError 404 when no model is loaded or the model is not loaded and auto-load is off.
+        @throws ModelSwitchInProgress 503/529 when a switch is active or the model is being loaded or replaced.
+        @throws ModelNotLoadedError 404 when the model is not loaded.
+        @llmdoc With an explicit catalog and only one model loaded, a name outside the catalog goes to that model, as in a
+                server of a single engine: clients send names of their own. A cataloged name never goes to another model.
         """
         with self._lock:
             if self._closed:
                 raise ServerStopping(STOPPING_MESSAGE)
             if self._switch_reserved:
                 raise ModelSwitchInProgress(SWITCH_MESSAGE)
-            effective_model = model.strip() if isinstance(model, str) and model.strip() else None
-            padrao_canonico = effective_model is None and self._configured_default_model is not None
-            if effective_model is None:
-                if self._configured_default_model is not None:
-                    effective_model = self._configured_default_model
-                else:
-                    if not self._queues:
-                        raise ModelNotLoadedError("", (), cataloged=False, auto_load_enabled=self.auto_load_lru)
-                    first_id = next(iter(self._queues))
-                    queue = self._queues[first_id]
-                    if acquire_lease:
-                        queue.acquire_lease()
-                        self._touch_locked(first_id)
-                        return LeasedQueueProxy(queue)
-                    self._touch_locked(first_id)
-                    return queue
-            matched = self._match_loaded_locked(effective_model, somente_id=padrao_canonico)
-            if matched is not None:
-                queue = self._queues[matched]
-                if acquire_lease:
-                    queue.acquire_lease()
-                    self._touch_locked(matched)
-                    return LeasedQueueProxy(queue)
-                self._touch_locked(matched)
-                return queue
-            should_auto_load = bool(auto_load and self.auto_load_lru)
-            has_loader = self._loader is not None
-            has_explicit_catalog = self._catalog_source is not None
-            loaded_snapshot = tuple(self._queues.keys())
+            requested = model.strip() if isinstance(model, str) and model.strip() else None
+            name = requested or self._configured_default_model
+            if name is None:
+                if not self._queues:
+                    raise ModelNotLoadedError("", ())
+                matched: str | None = next(iter(self._queues))
+            else:
+                matched = self._match_loaded_locked(name, somente_id=requested is None)
+            if matched is None:
+                assert name is not None
+                canonical_id, is_cataloged = self._canonical_catalog_id(name, usar_apelido=requested is not None)
+                legacy = canonical_id.lower() == "mk395"
+                foreign = self._catalog_source is not None and not is_cataloged and not legacy
+                if canonical_id in self._loading or (foreign and self._taken_out is not None):
+                    raise ModelSwitchInProgress(f"Model '{self._taken_out if foreign else canonical_id}' is being loaded or "
+                                                "replaced; retry the request.")
+                if not foreign or len(self._queues) != 1:
+                    raise ModelNotLoadedError(name if legacy else canonical_id, self._queues,
+                                              cataloged=is_cataloged and not legacy)
+                matched = next(iter(self._queues))
+            queue = self._queues[matched]
+            if acquire_lease:
+                queue.acquire_lease()
+                return LeasedQueueProxy(queue)
+            return queue
 
-        assert effective_model is not None
-        canonical_id, is_cataloged = self._canonical_catalog_id(effective_model, usar_apelido=not padrao_canonico)
-        if canonical_id.strip().lower() == "mk395":
-            raise ModelNotLoadedError(effective_model, loaded_snapshot, cataloged=False,
-                                      auto_load_enabled=self.auto_load_lru)
-        can_auto_load = should_auto_load and has_loader and (is_cataloged or not has_explicit_catalog)
-        if not can_auto_load:
-            raise ModelNotLoadedError(canonical_id, loaded_snapshot, cataloged=is_cataloged,
-                                      auto_load_enabled=self.auto_load_lru)
-        try:
-            # Resolve the original name again under the lifecycle lock, never an alias's canonical target.
-            _, queue, leased_proxy = self._load_model_internal(
-                effective_model,
-                evict_lru=True,
-                start_session=False,
-                acquire_lease=acquire_lease,
-                somente_id=padrao_canonico,
+    def _take_out_locked(self, model_id: str, action: str) -> tuple[MultiplexedQueue, Engine]:
+        """Take an idle model out of routing (caller holds `_lock`).
+
+        @param model_id Loaded model ID.
+        @param action Verb of the refusal (`unload`, `replace`, `resize`).
+        @return Its queue, reserved, and its raw engine.
+        @throws ModelLoadError 409 when the model has requests in flight, waiting or about to enter, while its session opens,
+                and, for `resize`, while it finishes a cancelled request.
+        @llmdoc Shutting down an engine whose session is opening would leave that session open with no owner. A cancelled
+                request only matters to `resize`, which keeps the weights: the other actions unload them.
+        """
+        queue = self._queues[model_id]
+        if not queue.reserve_switch():
+            raise ModelLoadError(
+                409,
+                f"Cannot {action} model '{model_id}': {queue.in_flight} request(s) in flight, "
+                f"{queue.waiting_count} waiting in queue, and {queue.active_leases} active lease(s).",
             )
-        except ServerStopping:
-            raise
-        except ModelSwitchInProgress:
-            raise
-        except ModelLoadError as error:
-            if error.status in (409, 503):
-                raise ModelSwitchInProgress(error.message) from error
-            if error.status == 404:
-                raise ModelNotLoadedError(canonical_id, self.loaded_models, cataloged=is_cataloged,
-                                          auto_load_enabled=self.auto_load_lru) from error
-            raise
-        if acquire_lease:
-            if leased_proxy is None:
-                raise ModelSwitchInProgress(
-                    f"Model '{canonical_id}' was evicted concurrently before admission; retry the request."
-                )
-            return leased_proxy
-        return queue
+        pending = self._raw_engines[model_id].pending_work()
+        if pending == "starting" or (pending is not None and action == "resize"):
+            queue.release_switch()
+            doing = "starting" if pending == "starting" else "finishing its last request"
+            raise ModelLoadError(409, f"Cannot {action} model '{model_id}': it is still {doing}. Try again in a moment.")
+        raw = self._raw_engines.pop(model_id)
+        del self._queues[model_id]
+        del self._capacidades_publicas[model_id]
+        return queue, raw
 
-    def _reservar_e_remover_vitimas(
-        self, canonical_id: str, evict_lru: bool,
-    ) -> list[tuple[str, MultiplexedQueue, Engine]]:
-        """Plan against current LRU order and reserve all victims before removing any (lifecycle lock held)."""
-        resultados: dict[tuple[str, ...], bool] = {} if self._memory_fits is not None else {(): True}
-        while True:
-            with self._lock:
-                if self._closed:
-                    raise ServerStopping(STOPPING_MESSAGE)
-                if self._switch_reserved:
-                    raise ModelLoadError(503, SWITCH_MESSAGE)
-                if () not in resultados:
-                    consulta: tuple[str, ...] = ()
-                elif not resultados[()]:
-                    raise ModelLoadError(
-                        507,
-                        f"Cannot load model '{canonical_id}': model does not fit in available memory even with "
-                        "zero co-resident models loaded.",
-                    )
-                else:
-                    residentes = list(self._queues)
-                    candidatos = sorted(residentes, key=self._last_used_seq.__getitem__)
-                    reservadas: list[tuple[str, MultiplexedQueue]] = []
-                    try:
-                        while True:
-                            consulta = tuple(residentes)
-                            limite_atingido = (
-                                self.max_loaded_models is not None and len(residentes) >= self.max_loaded_models
-                            )
-                            if not limite_atingido:
-                                if self._memory_fits is not None and consulta not in resultados:
-                                    break
-                                if self._memory_fits is None or resultados[consulta]:
-                                    vitimas = []
-                                    for modelo, fila in reservadas:
-                                        vitimas.append((modelo, fila, self._raw_engines.pop(modelo)))
-                                        del self._queues[modelo]
-                                        del self._capacidades_publicas[modelo]
-                                        del self._last_used_seq[modelo]
-                                        del self._last_used_at[modelo]
-                                    reservadas.clear()
-                                    return vitimas
-                            if not evict_lru:
-                                raise ModelLoadError(
-                                    409,
-                                    f"Cannot load '{canonical_id}' without eviction (loaded: {', '.join(self._queues)}).",
-                                )
-                            for modelo in candidatos:
-                                if modelo in residentes and self._queues[modelo].reserve_switch():
-                                    reservadas.append((modelo, self._queues[modelo]))
-                                    residentes.remove(modelo)
-                                    break
-                            else:
-                                detalhes = ", ".join(
-                                    f"{mid} (in_flight={q.in_flight}, queue={q.waiting_count}, leases={q.active_leases})"
-                                    for mid, q in self._queues.items()
-                                )
-                                raise ModelLoadError(
-                                    503,
-                                    f"Cannot load model '{canonical_id}': all co-resident models currently have requests "
-                                    f"in flight and are protected from LRU eviction ({detalhes}).",
-                                )
-                    finally:
-                        for _, fila in reservadas:
-                            fila.release_switch()
+    def _check_room(self, canonical_id: str, kept: list[str], profile: str | None) -> None:
+        """Refuse a load that cannot live next to the models that stay loaded, before anything is unloaded.
 
-            # Probe without blocking routing or holding tentative reservations. Replay the plan with fresh LRU and
-            # queue activity after each probe, reusing predictions only for the same resident subset in this load.
-            assert self._memory_fits is not None
-            resultados[consulta] = bool(self._memory_fits(canonical_id, list(consulta)))
+        @param canonical_id Model to load.
+        @param kept Models that stay loaded.
+        @param profile Profile that the load names, or None.
+        @throws ModelLoadError 409 for a conflicting model or the cap of loaded models, 507 without memory.
+        """
+        together = ", ".join(kept)
+        if self._conflicts is not None:
+            conflicting = [model_id for model_id in kept if self._conflicts(canonical_id, model_id)]
+            if conflicting:
+                raise ModelLoadError(409, f"Cannot load '{canonical_id}' alongside '{conflicting[0]}': they use the same "
+                                          f"weights in different modes. Replace '{conflicting[0]}' instead.")
+        if self.max_loaded_models is not None and len(kept) >= self.max_loaded_models:
+            raise ModelLoadError(409, f"Cannot load '{canonical_id}': this server keeps at most {self.max_loaded_models} "
+                                      f"model(s) loaded ({together}). Replace or unload one of them.")
+        if self._memory_fits is not None and not self._memory_fits(
+                *(canonical_id, kept, profile)[:_positional_arity(self._memory_fits)]):
+            raise ModelLoadError(507, f"Not enough memory to load '{canonical_id}' alongside {together}. Nothing was "
+                                      "unloaded: replace or unload a model, or give the loaded ones a smaller context."
+                                 if kept else f"Cannot load model '{canonical_id}': it does not fit in the memory of this "
+                                              "machine, even with no other model loaded.")
 
     def _dispose_uninstalled_engine(self, model_id: str, loaded_engine: Engine) -> None:
         """Cleanly shut down and unload a newly created engine that cannot be installed (server stopping/switching)."""
@@ -1328,10 +1234,10 @@ class MultiEngineRouter(Engine):
                 traceback.print_exc(file=sys.stderr)
 
     def _dispose_victim(self, victim_id: str, queue: MultiplexedQueue, raw: Engine) -> None:
-        """Shut down an evicted or unloaded model outside `_lock`, attempting both `shut_down()` and `unloader`.
+        """Shut down a replaced or unloaded model outside `_lock`, attempting both `shut_down()` and `unloader`.
 
         @param victim_id Canonical model identifier being disposed.
-        @param queue Evicted/unloaded `MultiplexedQueue` (already removed from `_queues`).
+        @param queue Its `MultiplexedQueue` (already removed from `_queues`).
         @param raw Raw unwrapped `Engine` passed to `unloader`.
         @throws ModelLoadError 500 if `shut_down()` or `unloader` raises an exception.
         """
@@ -1350,167 +1256,270 @@ class MultiEngineRouter(Engine):
         if errors:
             raise ModelLoadError(500, f"Failed while releasing model '{victim_id}': {'; '.join(errors)}.")
 
-    def _load_model_internal(
-        self,
-        model: str,
-        *,
-        evict_lru: bool,
-        start_session: bool,
-        acquire_lease: bool,
-        somente_id: bool = False,
-    ) -> tuple[dict[str, Any], MultiplexedQueue, LeasedQueueProxy | None]:
-        """Internal hot-load implementation holding `_lifecycle_lock` until any requested lease is acquired."""
+    def _start_loader(self, model_id: str, profile: str | None, discarded: Engine | None) -> LeasedQueueProxy:
+        """Call `loader`, validate the engine and put it in routing (lifecycle lock held).
+
+        @param model_id Canonical ID of the model.
+        @param profile Profile `"<slots>x<context>"`, or None for the choice of the loader.
+        @param discarded Raw engine shut down in this same load, which the loader must not return again.
+        @return Proxy with a lease, so the model cannot be unloaded before the caller releases it.
+        @throws ServerStopping Entry closed meanwhile; ModelLoadError any failure of the loader or of its engine.
+        """
+        assert self._loader is not None
+        try:
+            engine = self._loader(model_id) if profile is None else self._loader(model_id, profile)
+        except ModelLoadError:
+            raise
+        except Exception as error:
+            raise ModelLoadError(500, f"Failed to load model '{model_id}': {error}") from error
+        with self._lock:
+            motor = self._motor_real(engine)
+            for resident, installed in self._raw_engines.items():
+                if self._motor_real(installed) is motor:
+                    raise ModelLoadError(
+                        500, f"Loader for model '{model_id}' returned the engine already used by '{resident}'.")
+            if discarded is not None and self._motor_real(discarded) is motor:
+                raise ModelLoadError(500, f"Loader for model '{model_id}' returned an engine that was already shut down.")
+        try:
+            capabilities = format_public_capabilities(engine)
+        except Exception as error:
+            self._dispose_uninstalled_engine(model_id, engine)
+            raise ModelLoadError(500, f"Invalid capabilities for model '{model_id}': {error}") from error
+        with self._lock:
+            refusal = (ServerStopping(STOPPING_MESSAGE) if self._closed
+                       else ModelLoadError(503, SWITCH_MESSAGE) if self._switch_reserved else None)
+            if refusal is None:
+                queue = self._install_locked(model_id, engine, capabilities)
+                queue.acquire_lease()
+                return LeasedQueueProxy(queue)
+        self._dispose_uninstalled_engine(model_id, engine)
+        raise refusal
+
+    def _begin_change_locked(self, model_id: str) -> None:
+        """Mark a change of the loaded models as running (caller holds `_lock`)."""
+        if self._closed or self._loads_stopped:
+            raise ServerStopping(STOPPING_MESSAGE)
+        if self._switch_reserved:
+            raise ModelLoadError(503, SWITCH_MESSAGE)
+        self._changing = model_id
+
+    def _end_change(self) -> None:
+        """Mark the change as ended and wake the sessions that wait for it."""
+        with self._lock:
+            self._loading, self._taken_out, self._changing = frozenset(), None, None
+            self._change_ended.notify_all()
+
+    def wait_for_change(self, model_id: str, timeout: float | None = None) -> bool:
+        """Wait while another model is being loaded, replaced or unloaded.
+
+        @param model_id Model about to open a session. The model that is changing never waits for itself.
+        @param timeout Longest wait in seconds, or None for no limit.
+        @return False when the change is still running at the end of `timeout`.
+        @llmdoc For a loader that sizes the sessions by the free memory, which is not settled during a change.
+        """
+        with self._lock:
+            return self._change_ended.wait_for(lambda: self._changing in (None, model_id), timeout)
+
+    def stop_loads(self) -> bool:
+        """Refuse the loads from now on, for a stop that must not leave one halfway.
+
+        @return False, and nothing changes, while a load is running.
+        """
+        with self._lock:
+            if self._loading:
+                return False
+            self._loads_stopped = True
+            return True
+
+    def load_model(self, model: str, *, replace: str | None = None, profile: str | None = None,
+                   start_session: bool = False) -> dict[str, Any]:
+        """Load a model next to the loaded ones, in place of one of them, or again with another profile.
+
+        @param model Model identifier or alias to load. An exact cataloged ID never resolves to an alias.
+        @param replace Loaded model to unload first, or None to keep every loaded model.
+        @param profile Slots and context (`"<slots>x<context>"`), or None for the choice of the loader. For a model that is
+               already loaded with another profile, its engine starts again and the weights stay in memory.
+        @param start_session True to also open the engine session. When a model is replaced, or changes its profile, a session
+               that does not open is a failure of the load.
+        @return `{"loaded", "already_loaded", "model", "replaced", "loaded_models", "capabilities"}`.
+        @throws ServerStopping 503 when the server is shutting down.
+        @throws ModelLoadError 400/404/409/501/503/507/500 on invalid model, no room, busy models, or failure.
+        @llmdoc Every check runs before anything is unloaded. When the load fails after that, the model that was taken out
+                is loaded again with the profile it had, or with what fits when that one no longer does, and the error says
+                how it ended. The replacement of the default model becomes the default.
+        """
         if not isinstance(model, str) or not model.strip() or model.strip().lower() == "mk395":
             raise ModelLoadError(400, f"Invalid model identifier: {model!r}.")
-        result_out: dict[str, Any]
-        queue_out: MultiplexedQueue
-        leased_out: LeasedQueueProxy | None = None
+        only_id = self._is_exact_catalog_id(model)
         with self._lifecycle_lock:
             with self._lock:
-                if self._closed:
+                if self._closed or self._loads_stopped:
                     raise ServerStopping(STOPPING_MESSAGE)
                 if self._switch_reserved:
                     raise ModelLoadError(503, SWITCH_MESSAGE)
-                existing = self._match_loaded_locked(model, somente_id=somente_id)
+                existing = self._match_loaded_locked(model, somente_id=only_id)
+                if existing is not None and replace is not None:
+                    raise ModelLoadError(400, f"'{existing}' is already loaded: there is nothing to replace.")
+                same_profile = profile is None
+                if existing is not None and profile is not None:
+                    current = self._queues[existing].capabilities
+                    same_profile = profile.strip().lower() == f"{current.slots}x{current.max_context}"
+                lease = None
+                if existing is not None and same_profile:
+                    self._queues[existing].acquire_lease()
+                    lease = LeasedQueueProxy(self._queues[existing])
+                out = self._match_loaded_locked(replace) if replace is not None else None
+                kept = [model_id for model_id in self._queues if model_id != out]
+            already_loaded = lease is not None
+            started: dict[str, Any] | None = None
+            if lease is None:
+                if self._loader is None:
+                    raise ModelLoadError(501, "In-process model hot-loading is not configured on this server.")
+                canonical_id, is_cataloged = self._canonical_catalog_id(model, usar_apelido=not only_id)
+                if self._catalog_source is not None and not is_cataloged:
+                    raise ModelLoadError(404, f"Unknown model '{model}': not present in the server catalog "
+                                              f"({', '.join(self._catalog_list())}).")
                 if existing is not None:
-                    queue_out = self._queues[existing]
-                    if acquire_lease or start_session:
-                        queue_out.acquire_lease()
-                        leased_out = LeasedQueueProxy(queue_out)
-                    self._touch_locked(existing)
-                    loaded_now = list(self._queues.keys())
-                    caps = deepcopy(self._capacidades_publicas[existing])
-                    result_out = {
-                        "loaded": True,
-                        "already_loaded": True,
-                        "model": existing,
-                        "evicted": [],
-                        "loaded_models": loaded_now,
-                        "capabilities": caps,
-                    }
-                else:
-                    if self._loader is None:
-                        raise ModelLoadError(501, "In-process model hot-loading is not configured on this server.")
-                    has_explicit_catalog = self._catalog_source is not None
-                    self._active_loads += 1
-
-            if existing is None:
+                    canonical_id, out = existing, existing
+                elif replace is not None and out is None:
+                    raise ModelLoadError(404, f"Cannot replace '{replace}': it is not loaded.")
+                with self._lock:
+                    self._begin_change_locked(canonical_id)
+                    self._loading = frozenset((canonical_id,))
                 try:
-                    canonical_id, is_cataloged = self._canonical_catalog_id(model, usar_apelido=not somente_id)
-                    if has_explicit_catalog and not is_cataloged:
-                        raise ModelLoadError(
-                            404,
-                            f"Unknown model '{model}': not present in the server catalog "
-                            f"({', '.join(self._catalog_list())}).",
-                        )
-
-                    # Preflight check BEFORE evicting any resident model.
                     if self._preflight_check is not None:
                         try:
-                            self._preflight_check(canonical_id)
+                            self._preflight_check(*((canonical_id,) if profile is None else (canonical_id, profile)))
                         except ModelLoadError:
                             raise
                         except Exception as error:
                             raise ModelLoadError(
-                                500, f"Preflight validation failed for model '{canonical_id}': {error}"
-                            ) from error
-
-                    victims_to_dispose = self._reservar_e_remover_vitimas(canonical_id, evict_lru)
-
-                    evicted: list[str] = []
-                    disposal_errors: list[ModelLoadError] = []
-                    for victim_id, victim_queue, victim_raw in victims_to_dispose:
-                        evicted.append(victim_id)
-                        try:
-                            self._dispose_victim(victim_id, victim_queue, victim_raw)
-                        except ModelLoadError as error:
-                            disposal_errors.append(error)
-                    if disposal_errors:
-                        raise disposal_errors[0]
-
-                    # Disposal may have blocked while the server closed entry. Do not start a new resident then.
-                    with self._lock:
-                        if self._closed:
-                            raise ServerStopping(STOPPING_MESSAGE)
-                    try:
-                        loaded_engine = self._loader(canonical_id)
-                    except ModelLoadError:
-                        raise
-                    except Exception as error:
-                        raise ModelLoadError(500, f"Failed to load model '{canonical_id}': {error}") from error
-
-                    with self._lock:
-                        self._verificar_motor_novo_locked(canonical_id, loaded_engine, victims_to_dispose)
-                        fechando = self._closed
-                    if fechando:
-                        self._dispose_uninstalled_engine(canonical_id, loaded_engine)
-                        raise ServerStopping(STOPPING_MESSAGE)
-                    try:
-                        capacidades = format_public_capabilities(loaded_engine)
-                    except Exception as erro:
-                        self._dispose_uninstalled_engine(canonical_id, loaded_engine)
-                        raise ModelLoadError(500, f"Invalid capabilities for model '{canonical_id}': {erro}") from erro
-
-                    abort_exc: Exception | None = None
-                    with self._lock:
-                        if self._closed:
-                            abort_exc = ServerStopping(STOPPING_MESSAGE)
-                        elif self._switch_reserved:
-                            abort_exc = ModelLoadError(503, SWITCH_MESSAGE)
-                        else:
-                            self._verificar_motor_novo_locked(canonical_id, loaded_engine, victims_to_dispose)
-                            queue_out = self._install_locked(canonical_id, loaded_engine, capacidades)
-                            if acquire_lease or start_session:
-                                queue_out.acquire_lease()
-                                leased_out = LeasedQueueProxy(queue_out)
-                            loaded_now = list(self._queues.keys())
-                            caps = deepcopy(capacidades)
-
-                    if abort_exc is not None:
-                        self._dispose_uninstalled_engine(canonical_id, loaded_engine)
-                        raise abort_exc
-
-                    result_out = {
-                        "loaded": True,
-                        "already_loaded": False,
-                        "model": canonical_id,
-                        "evicted": evicted,
-                        "loaded_models": loaded_now,
-                        "capabilities": caps,
-                    }
+                                500, f"Preflight validation failed for model '{canonical_id}': {error}") from error
+                    if existing is None:
+                        self._check_room(canonical_id, kept, profile)
+                    lease, started = self._load_in_place(canonical_id, profile, out, start_session)
                 finally:
-                    with self._lock:
-                        self._active_loads = max(0, self._active_loads - 1)
-
-        # Execute `start_engine()` OUTSIDE `_lifecycle_lock` while holding `leased_out`, so waiting on a busy model's
-        # session slot never blocks concurrent loads or unloads of sibling models.
-        if start_session:
-            assert leased_out is not None
-            try:
-                result_out["engine_start"] = queue_out.start_engine()
-            finally:
-                if not acquire_lease:
-                    leased_out.release_lease()
-                    leased_out = None
-        return result_out, queue_out, leased_out
-
-    def load_model(self, model: str, *, evict_lru: bool = True, start_session: bool = False) -> dict[str, Any]:
-        """Hot-load a model into the router in-process, evicting idle LRU models (`in_flight == 0`) when needed.
-
-        @param model Model identifier or alias to load.
-        @param evict_lru True to allow evicting idle (`in_flight == 0` and `active_leases == 0`) LRU models.
-        @param start_session True to also call `queue.start_engine()` after loading while holding a protection lease.
-        @return Summary dictionary `{"loaded", "already_loaded", "model", "evicted", "loaded_models", "capabilities"}`.
-        @throws ServerStopping 503 when the server is shutting down.
-        @throws ModelLoadError 400/404/409/501/503/507/500 on invalid model, insufficient memory, busy models, or failure.
-        """
-        result, _, _ = self._load_model_internal(
-            model,
-            evict_lru=evict_lru,
-            start_session=start_session,
-            acquire_lease=False,
-        )
+                    self._end_change()
+            with self._lock:
+                model_id = next(m for m, queue in self._queues.items() if queue is lease.queue)
+                result = {
+                    "loaded": True, "already_loaded": already_loaded, "model": model_id,
+                    "replaced": out if not already_loaded and out != model_id else None,
+                    "loaded_models": list(self._queues), "capabilities": deepcopy(self._capacidades_publicas[model_id]),
+                }
+        # Outside `_lifecycle_lock`: a session that took no model's place never blocks loads or unloads while it opens.
+        try:
+            if start_session:
+                result["engine_start"] = started if started is not None else lease.queue.start_engine()
+        finally:
+            lease.release_lease()
         return result
+
+    def _load_in_place(self, model_id: str, profile: str | None, out: str | None,
+                       start_session: bool) -> tuple[LeasedQueueProxy, dict[str, Any] | None]:
+        """Take `out` out, load `model_id`, and bring `out` back when the load fails (lifecycle lock held).
+
+        @param model_id Canonical ID of the model to load.
+        @param profile Profile of the load, or None.
+        @param out Loaded model to take out first, or None. The same as `model_id` when only the profile changes: then its
+               weights stay in memory.
+        @param start_session True to open the session before `out` is given up.
+        @return Proxy with a lease on the loaded model, and the result of its session when it was opened here.
+        @throws ServerStopping, ModelLoadError The failure of the load, with how the return of `out` ended.
+        """
+        with self._lock:
+            # The server may have started to stop during the checks: do not start a new resident then.
+            if self._closed or self._loads_stopped:
+                raise ServerStopping(STOPPING_MESSAGE)
+            if out is not None:
+                live = self._queues[out].capabilities
+                previous = f"{live.slots}x{live.max_context}"
+                queue_out, raw_out = self._take_out_locked(out, "resize" if out == model_id else "replace")
+                self._taken_out = out
+                self._loading = frozenset((model_id, out))
+        if out is None:
+            return self._start_loader(model_id, profile, None), None
+        started: dict[str, Any] | None = None
+        try:
+            self._release_taken_out(out, queue_out, raw_out, keep_weights=out == model_id)
+            with self._lock:
+                if self._closed:
+                    raise ServerStopping(STOPPING_MESSAGE)
+            lease = self._start_loader(model_id, profile, raw_out)
+            if start_session:
+                started = lease.queue.start_engine()
+                if started.get("phase") == "failed" and self._discard_loaded(model_id, lease, keep_weights=out == model_id):
+                    raise ModelLoadError(500, f"The session of '{model_id}' did not start: {started.get('error')}.")
+        except ModelLoadError as error:
+            raise ModelLoadError(error.status, f"{error.message} {self._bring_back(out, previous, raw_out)}") from error
+        if out == self._configured_default_model:
+            self._configured_default_model = model_id
+        return lease, started
+
+    def _release_taken_out(self, model_id: str, queue: MultiplexedQueue, raw: Engine, *, keep_weights: bool) -> None:
+        """Stop the engine of a model that is out of routing and, unless its weights stay, unload it.
+
+        @param model_id Model taken out. @param queue Its queue. @param raw Its raw engine.
+        @param keep_weights True when the same model is loaded again with another profile.
+        @throws ModelLoadError 500 when it could not be released.
+        @llmdoc An engine that fails to stop leaves its weights in an unknown state, so they are unloaded too.
+        """
+        if keep_weights:
+            try:
+                queue.shut_down(adiar_ocupado=False)
+                return
+            except Exception as error:
+                traceback.print_exc(file=sys.stderr)
+                if self._unloader is None:
+                    raise ModelLoadError(500, f"Failed to stop the engine of '{model_id}': {error}.") from error
+            try:
+                self._unloader(model_id, raw)
+            except Exception as error:
+                raise ModelLoadError(500, f"Failed while releasing model '{model_id}': {error}.") from error
+            return
+        self._dispose_victim(model_id, queue, raw)
+
+    def _discard_loaded(self, model_id: str, lease: LeasedQueueProxy, *, keep_weights: bool) -> bool:
+        """Release a model just loaded whose session did not open.
+
+        @param model_id Its ID. @param lease Lease of the load, released here when the model leaves.
+        @param keep_weights True when the weights serve the model that comes back.
+        @return False when a request already entered it: then it stays loaded, with the lease.
+        @throws ModelLoadError 500 when it could not be released.
+        """
+        with self._lock:
+            lease.queue.release_lease()
+            try:
+                queue, raw = self._take_out_locked(model_id, "replace")
+            except ModelLoadError:
+                lease.queue.acquire_lease()
+                return False
+        self._release_taken_out(model_id, queue, raw, keep_weights=keep_weights)
+        return True
+
+    def _bring_back(self, model_id: str, profile: str, discarded: Engine) -> str:
+        """Load again the model that a failed load took out.
+
+        @param model_id Model taken out.
+        @param profile Slots and context it had.
+        @param discarded Its old raw engine, already shut down.
+        @return English sentence that says how it ended.
+        """
+        assert self._loader is not None
+        reason = ""
+        for choice in ((profile, None) if _positional_arity(self._loader) >= 2 else (None,)):
+            try:
+                lease = self._start_loader(model_id, choice, discarded)
+            except (ModelLoadError, ServerStopping) as error:
+                reason = getattr(error, "message", str(error))
+                if isinstance(error, ServerStopping):
+                    break
+                continue
+            live = lease.queue.capabilities
+            lease.release_lease()
+            now = f"{live.slots}x{live.max_context}"
+            return f"'{model_id}' was loaded again" + ("." if now == profile else f" as {now}; it was {profile}.")
+        return f"'{model_id}' could not be loaded again: {reason}"
 
     def unload_model(self, model: str) -> dict[str, Any]:
         """Unload a currently loaded model in-process, refusing if `in_flight > 0`, waiting > 0, or leased.
@@ -1531,20 +1540,13 @@ class MultiEngineRouter(Engine):
                         404,
                         f"Model '{model}' is not currently loaded (loaded models: {', '.join(self._queues) or 'none'}).",
                     )
-                queue = self._queues[target_id]
-                if not queue.reserve_switch():
-                    raise ModelLoadError(
-                        409,
-                        f"Cannot unload model '{target_id}': {queue.in_flight} request(s) in flight, "
-                        f"{queue.waiting_count} waiting in queue, and {queue.active_leases} active lease(s).",
-                    )
-                raw = self._raw_engines.pop(target_id)
-                del self._queues[target_id]
-                del self._capacidades_publicas[target_id]
-                self._last_used_seq.pop(target_id, None)
-                self._last_used_at.pop(target_id, None)
+                queue, raw = self._take_out_locked(target_id, "unload")
+                self._changing = target_id
                 remaining = list(self._queues.keys())
-            self._dispose_victim(target_id, queue, raw)
+            try:
+                self._dispose_victim(target_id, queue, raw)
+            finally:
+                self._end_change()
             return {"unloaded": True, "model": target_id, "loaded_models": remaining}
 
     # ------------------------------------------------------------------ Engine / Queue contract
@@ -1636,7 +1638,7 @@ class MultiEngineRouter(Engine):
     def reserve_switch(self) -> bool:
         """Reserve the router and all loaded queues atomically when idle and no hot-load is in progress."""
         with self._lock:
-            if self._closed or self._switch_reserved or self._active_loads > 0:
+            if self._closed or self._switch_reserved or self._loading:
                 return False
             reserved: list[MultiplexedQueue] = []
             for queue in self._queues.values():
@@ -1676,7 +1678,6 @@ class MultiEngineRouter(Engine):
         """Return model metadata for the primary model enriched with `multi_engine` and `loaded_models`."""
         with self._lock:
             loaded_ids = list(self._queues.keys())
-            auto_load = self.auto_load_lru
             configured_default = self._configured_default_model
             primary = self.primary_queue()
         meta: State | None = None
@@ -1696,7 +1697,6 @@ class MultiEngineRouter(Engine):
             }
         )
         base["multi_engine"] = True
-        base["auto_load_lru"] = auto_load
         base["loaded_models"] = loaded_ids
         base["configured_default_model"] = configured_default
         return base
@@ -1714,9 +1714,7 @@ class MultiEngineRouter(Engine):
             capacidades = dict(self._capacidades_publicas) if publico else {}
             apelidos = dict(self._aliases) if publico else {}
             configured_default = self._configured_default_model
-            auto_load = self.auto_load_lru
-            lru_seq_snapshot = dict(self._last_used_seq)
-            last_used_at = dict(self._last_used_at)
+            loading = sorted(self._loading)
 
         models_state: dict[str, State] = {}
         all_sequences: list[dict[str, Any]] = []
@@ -1782,11 +1780,9 @@ class MultiEngineRouter(Engine):
                 })
 
         live_loaded_ids = list(models_state.keys())
-        lru_order = sorted(live_loaded_ids, key=lambda mid: lru_seq_snapshot.get(mid, 0))
-        live_last_used = {mid: last_used_at[mid] for mid in live_loaded_ids if mid in last_used_at}
 
         if not models_state:
-            agg_state = "idle" if auto_load else "error"
+            agg_state = "idle" if self._loader is not None else "error"
             primary_slots = 0
             primary_max_context = 0
             primary_state: State = {
@@ -1826,11 +1822,9 @@ class MultiEngineRouter(Engine):
 
         primary_state.update({
             "multi_engine": True,
-            "auto_load_lru": auto_load,
             "configured_default_model": configured_default,
             "loaded_models": live_loaded_ids,
-            "lru_order": lru_order,
-            "last_used_at": live_last_used,
+            "loading_models": loading,
             "catalog_models": self._catalog_list(live_loaded_ids),
             "models_state": models_state,
             "queue": total_queue,
@@ -1869,7 +1863,6 @@ class MultiEngineRouter(Engine):
                 raise ModelNotLoadedError(
                     modelo.strip(), carregados,
                     cataloged=bool(destino) or any(mid.lower() == chave for mid in estado["catalog_models"]),
-                    auto_load_enabled=estado["auto_load_lru"],
                 )
         estado["capabilities"] = por_modelo[selecionado] if selecionado is not None else {}
         estado["capabilities_by_model"] = por_modelo
@@ -1894,8 +1887,7 @@ def resolve_context_engine(context: dict[str, Any], model: str | None) -> Engine
     @param model Requested `"model"` string from the body, or None when omitted.
     @return Resolved `Engine` (`LeasedQueueProxy` when backed by `MultiEngineRouter`).
     @throws ModelNotLoadedError 404 when `MultiEngineRouter` refuses an unloaded model.
-    @throws ModelSwitchInProgress 503/529 when a switch is active or `--auto-load-lru` is blocked by busy models.
-    @throws ModelLoadError On hot-load failures (`400`, `500`, `501`, `507`).
+    @throws ModelSwitchInProgress 503/529 when a switch is active or the model is being loaded or replaced.
     """
     root = context.setdefault("_root_engine", context["engine"])
     resolver = context.get("resolve_engine")
@@ -1915,6 +1907,10 @@ def resolve_context_engine(context: dict[str, Any], model: str | None) -> Engine
                 engine = resolve_method(model)
         else:
             engine = root
+    if isinstance(engine, MultiplexedQueue) and (context.get('headers') or {}).get('x-exact-model') == '1':
+        # Pin a single-engine target between the identity check and admission too.
+        engine.acquire_lease()
+        engine = LeasedQueueProxy(engine)
     if isinstance(engine, LeasedQueueProxy):
         context.setdefault("_engine_leases", []).append(engine)
     context["engine"] = engine

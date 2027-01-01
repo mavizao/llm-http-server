@@ -45,7 +45,6 @@ class ServerOptions:
     allow_no_token: bool = False
     database: str = DEFAULT_DATABASE
     quiet: bool = False
-    auto_load_lru: bool = False
 
 
 def add_options(parser: argparse.ArgumentParser, default_database: str = DEFAULT_DATABASE) -> None:
@@ -69,8 +68,6 @@ def add_options(parser: argparse.ArgumentParser, default_database: str = DEFAULT
     group.add_argument("--metrics-db", default=default_database, metavar="FILE",
                        help=f"SQLite file for the metrics (default: {default_database})")
     group.add_argument("--quiet", action="store_true", help="turn the access log off")
-    group.add_argument("--auto-load-lru", action="store_true",
-                       help="hot-load requested cataloged models on demand, evicting idle LRU models (in_flight == 0)")
 
 
 def options_from(arguments: argparse.Namespace) -> ServerOptions:
@@ -82,8 +79,7 @@ def options_from(arguments: argparse.Namespace) -> ServerOptions:
     return ServerOptions(port=arguments.port, address=arguments.host, allow_external=arguments.allow_external,
                          hosts=arguments.allowed_hosts, origins=arguments.allowed_origins,
                          token_file=arguments.token_file, allow_no_token=arguments.allow_no_token,
-                         database=arguments.metrics_db, quiet=arguments.quiet,
-                         auto_load_lru=bool(getattr(arguments, "auto_load_lru", False)))
+                         database=arguments.metrics_db, quiet=arguments.quiet)
 
 
 class _Signals:
@@ -179,8 +175,7 @@ def run(composition: Composition, options: ServerOptions) -> int:
         try:
             server = create_server(options.address, options.port, engine=engine, registry=registry,
                                    switch=composition.switch, brand=brand, policy=policy,
-                                   quiet=options.quiet, system_sources=collector.sources,
-                                   auto_load_lru=True if options.auto_load_lru else None)
+                                   quiet=options.quiet, system_sources=collector.sources)
         except OSError as error:
             print(f"{brand.name}: cannot listen on {options.address}:{options.port}: {error}", file=sys.stderr,
                   flush=True)

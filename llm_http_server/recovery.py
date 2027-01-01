@@ -150,6 +150,8 @@ def recuperar(original: Request, motor: Engine, abrir: Callable[[Request], Itera
     assinaturas = set()
     primeiro = None
     total = 0
+    raciocinio = 0
+    medicao_completa = True
     visivel = None
     limite = None
     def verificar() -> None:
@@ -230,6 +232,11 @@ def recuperar(original: Request, motor: Engine, abrir: Callable[[Request], Itera
         saida = fim.get('output_tokens')
         contavel = type(saida) is int and saida >= 0 and inicio_fisico is not None and prompt > 0
         total += saida if contavel else 0
+        medido = (fim.get('metrics') or {}).get('reasoning_tokens')
+        if contavel and type(medido) is int and 0 <= medido <= saida:
+            raciocinio += medido
+        else:
+            medicao_completa = False
         if fim['type'] == 'end' and fim['reason'] not in ('max_tokens', 'stop_sequence') and not chamadas and obrigatoria:
             fim = _falha(fim, 'missing_tool_call')
         if retidos and fim['type'] == 'end':
@@ -282,6 +289,8 @@ def recuperar(original: Request, motor: Engine, abrir: Callable[[Request], Itera
                 registro['outcome'] = 'output_budget'
                 break
             proximo = _corrigir(original, fim, codigo, restante)
+            if raciocinio and original.get('thinking_budget') is not None:
+                proximo['thinking_budget'] = max(0, original['thinking_budget'] - raciocinio)
             if cancelar():
                 return
             tamanho = motor.count_tokens(proximo)
@@ -312,6 +321,8 @@ def recuperar(original: Request, motor: Engine, abrir: Callable[[Request], Itera
         final['usage'] = {'input_tokens': primeiro[0], 'reused_tokens': primeiro[1]}
         final['output_tokens'] = total
         final['metrics'] = {'duration_ms': (time.monotonic() - inicio) * 1000}
+        if medicao_completa:
+            final['metrics']['reasoning_tokens'] = raciocinio
         final['multiple_attempts'] = True
         final['visible_output_tokens'] = tentativas[-1]['output'] or 0
         if visivel is not None:

@@ -239,7 +239,7 @@ class MediaReader:
         @return Value of `Media.options`.
         @throws MediaRefusal A video option in another item, or limits of pixels that contradict each other.
         """
-        if not self.capabilities.extended:
+        if 'media_options' not in self.capabilities.recursos_http:
             self._ignored.extend(name for name in MEDIA_OPTIONS if name in (options or {}))
             return {}
         shared = {name: value for name, value in self._options.items() if kind == "video" or name not in VIDEO_OPTIONS}

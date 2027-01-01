@@ -147,6 +147,15 @@
       <small id="thinking-hint">Choose a direct answer or adjust the thinking effort.</small>
     </label>
     <label class="field">
+      <span>Reasoning history</span>
+      <select id="param-thinking-history" aria-describedby="thinking-history-hint">
+        <option value="none">Do not resend</option>
+        <option id="thinking-history-current" value="current" disabled>Current turn only</option>
+        <option id="thinking-history-all" value="all" disabled>All turns</option>
+      </select>
+      <small id="thinking-history-hint">Reasoning stays visible in this chat. Resending is unavailable until the model reports support.</small>
+    </label>
+    <label class="field">
       <span>Response limit</span>
       <input id="param-max-tokens" type="number" min="1" max="32000" step="1" placeholder="Server default" aria-describedby="limit-hint">
       <small id="limit-hint">Total output tokens, thinking included. Leave blank for the server default.</small>

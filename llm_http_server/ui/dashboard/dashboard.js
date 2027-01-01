@@ -11,7 +11,7 @@
  * - Show a missing metric as "—" with its source in the tooltip, never as zero. In the live chart the curves draw idle
  *   slots, and slots in the other phase, continuously at `0 tok/s`, while the `now` numbers and the top bar only read
  *   measured samples of active requests.
- * - Show the active model and profile (slots × context) and let the user switch either one in the dropdowns
+ * - Show the active model and profile (slots × context) and let the user load, unload or switch them in the dropdowns
  *   (`SelectorApp`), with confirmation and progress in the shared dialog (`ModalApp`); a switch or an engine start in
  *   progress takes the place of the state.
  *
@@ -1267,7 +1267,8 @@
    * @returns {void}
    * @llmdoc Without the event stream both show "Offline" and are locked. The model dropdown lists every model, and the
    *         profile one only the profiles of the loaded model (`<model>|<profile>`). With several models on the server, the
-   *         model dropdown only chooses which loaded model is shown, so it needs no switch support and no idle engine.
+   *         model dropdown chooses which loaded model is shown or loads another one, so it needs no switch support and no
+   *         idle engine.
    */
   function renderTopSelectors() {
     const modelSelect = panel.modelSelector;
@@ -1279,7 +1280,11 @@
     const multiEngine = Boolean(est && est.multi_engine === true);
     const online = connection.state === 'live' || Boolean(window.EXAMPLE_APP);
     const models = catalog && Array.isArray(catalog.models) ? catalog.models : [];
-    const { id: liveId, name: liveName } = getDashboardLiveModel(est, catalog);
+    const liveModel = getDashboardLiveModel(est, catalog);
+    // With nothing in memory, the state still names the default model; it is not live and must be possible to choose.
+    const nothingLoaded = multiEngine && !(est.loaded_models || []).length;
+    const liveId = nothingLoaded ? '' : liveModel.id;
+    const liveName = nothingLoaded ? 'No model loaded' : liveModel.name;
     const hasSwitchSSE = Boolean(est && est.model_switch && typeof est.model_switch === 'object');
     const modelSwitch = hasSwitchSSE
       ? (est.model_switch.in_progress ? est.model_switch : null)
@@ -1292,17 +1297,13 @@
 
     let modelTargets = 0;
     const modelOptions = models.map((item) => {
-      const dims = [];
-      if (item.layers) dims.push(`${item.layers}L`);
-      if (item.experts) dims.push(`${item.experts}E${item.top_k ? ` top-${item.top_k}` : ''}`);
-      if (item.precision) dims.push(item.precision);
       const notLoaded = multiEngine && !(est.loaded_models || []).includes(item.id);
-      const off = (item.available === false || notLoaded) && item.id !== liveId;
+      const off = item.available === false && item.id !== liveId;
       if (!off && item.id !== liveId) modelTargets += 1;
       return {
         value: item.id,
         text: item.name + (item.available === false ? ' (unavailable)' : notLoaded ? ' (not loaded)' : ''),
-        detail: dims.join(' · '),
+        detail: item.precision || '',
         tooltip: item.description || '',
         off,
       };
@@ -1326,7 +1327,7 @@
         ? `Active model: ${liveName || liveId}\n${activeCatalogModel.description}`
         : liveId
           ? `Active model: ${liveName || liveId}`
-          : 'Active model not reported by the engine';
+          : nothingLoaded ? 'No model in memory; select one to load it' : 'Active model not reported by the engine';
     modelSelect.setVisualState({
       switching,
       dot: !online || (est && est.state === 'error') ? 'error' : 'default',
@@ -1399,7 +1400,11 @@
       switching,
       title: profileHint,
     });
-    profileSelect.setDisabled(!canSwitchBase || profileTargets < 1);
+    const canResize = canChooseModel && multiEngine && !nothingLoaded && !engineBusyForSwitch(est);
+    profileSelect.setDisabled(!(canSwitchBase || canResize) || profileTargets < 1);
+    el('top-memory').hidden = !(multiEngine && liveId);
+    el('unload-model').disabled = !canChooseModel;
+    el('unload-model').title = `Unload ${liveId} from memory`;
   }
 
   /**
@@ -1423,17 +1428,67 @@
   }
 
   /**
-   * Handle the choice in the model dropdown: show another loaded model, or switch the only one of the server.
+   * Handle the choice in the model dropdown: show another loaded model, load one that is not in memory, or switch the only
+   * one of the server.
    * @param {string} modelId ID of the chosen model.
-   * @returns {void}
-   * @llmdoc With several models, nothing changes in the server: each request says its own `model`.
+   * @returns {Promise<void>}
+   * @llmdoc With several models, showing a loaded one changes nothing in the server: each request says its own `model`.
    */
-  function chooseModel(modelId) {
-    if (!(panel.engineState && panel.engineState.multi_engine === true)) {
+  async function chooseModel(modelId) {
+    const est = panel.engineState;
+    if (!(est && est.multi_engine === true)) {
       requestDashboardSwitch(modelId, null);
       return;
     }
-    panel.chosenModel = modelId;
+    const loaded = est.loaded_models || [];
+    if (loaded.includes(modelId)) {
+      panel.chosenModel = modelId;
+    } else {
+      await changeLoadedModels(() => window.ModalApp.loadModel({ model: modelId, loaded, models: catalogModels() }));
+    }
+    renderTop();
+    renderSummary();
+  }
+
+  /**
+   * Models of the last `GET /api/models`.
+   * @returns {Object[]} Catalog items, empty before the first answer.
+   */
+  function catalogModels() {
+    return (panel.modelCatalog && panel.modelCatalog.models) || [];
+  }
+
+  /**
+   * Run a dialog that loads, resizes or unloads a model, and read the catalog again after it.
+   * @param {function(): Promise<{result: string, model?: string}>} openDialog Opens the dialog.
+   * @returns {Promise<void>}
+   * @llmdoc Does nothing with another dialog open. A loaded model becomes the one this tab shows.
+   */
+  async function changeLoadedModels(openDialog) {
+    if (window.ModalApp.isOpen()) return;
+    const change = await openDialog();
+    if (change.model) panel.chosenModel = change.model;
+    if (change.result !== 'cancelled') await loadModelCatalog();
+  }
+
+  /**
+   * Handle the choice in the profile dropdown: resize the shown model, or switch the only one of the server.
+   * @param {string} modelId ID of the model.
+   * @param {string} profileId ID of the profile (for example `4x65536`).
+   * @returns {Promise<void>}
+   */
+  async function chooseProfile(modelId, profileId) {
+    const est = panel.engineState;
+    if (!(est && est.multi_engine === true)) {
+      requestDashboardSwitch(modelId, profileId);
+      return;
+    }
+    const models = catalogModels();
+    const profiles = (models.find((m) => m.id === modelId) || {}).profiles || [];
+    const profile = profiles.find((p) => p.id === profileId) || {};
+    await changeLoadedModels(() => window.ModalApp.loadModel({
+      model: modelId, loaded: est.loaded_models || [], models, profile: profileId, profileLabel: profile.label,
+    }));
     renderTop();
     renderSummary();
   }
@@ -2358,8 +2413,14 @@
       menuMinWidth: 260,
       onChoose: (chosen) => {
         const pos = chosen.indexOf(MODEL_PROFILE_SEPARATOR);
-        if (pos > 0) requestDashboardSwitch(chosen.slice(0, pos), chosen.slice(pos + 1));
+        if (pos > 0) chooseProfile(chosen.slice(0, pos), chosen.slice(pos + 1));
       },
+    });
+    el('unload-model').addEventListener('click', async () => {
+      const shown = getDashboardLiveModel(shownState(), panel.modelCatalog).id;
+      await changeLoadedModels(() => window.ModalApp.unloadModel(shown));
+      renderTop();
+      renderSummary();
     });
     renderTopSelectors();
     document.querySelectorAll('#throughput-ranges button').forEach((b) => b.addEventListener('click', () => {

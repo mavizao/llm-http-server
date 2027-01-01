@@ -99,6 +99,24 @@ What works depends on what the engine declares. A parameter it does not support 
 Each of the `n` answers is a generation of its own in the queue. With a `seed`, they use `seed`, `seed` + 1 and so on.
 `usage` counts the prompt once and the output of all of them.
 
+## Reasoning history
+
+Generating new reasoning and replaying old reasoning are independent. The server only uses readable history
+supplied by the client when the selected engine advertises `thinking_history`. It never reconstructs redacted
+or encrypted text. Check `x-ignored-parameters` for unsupported fields. The built-in chat does not resend
+reasoning unless you opt in for that conversation and destination model. Only answers attributed to that
+model are eligible. Showing an answer's thinking does not enable replay. In ordinary chat, a new user
+question starts a turn, so current-turn mode normally sends no previous thinking. The browser sends
+`X-Exact-Model: 1` with a named chat request. If routing would substitute another model (including an alias
+or a fallback to the only resident), the server returns `409 model_changed` before translating the history.
+Clients that omit this header retain the usual routing behavior.
+
+By default the API keeps supplied reasoning for all turns on supported engines. Send
+`chat_template_kwargs.preserve_thinking: false` in Chat Completions or `reasoning.context: "current_turn"`
+in Responses to keep only reasoning after the last user message, including tool steps. Replaying more history
+uses context; removing older reasoning can invalidate a previously cached prefix. See the
+[engine contract](docs/ENGINE-INTERFACE.md) for independent feature flags.
+
 ## Responses API
 
 `POST /v1/responses` follows the OpenAI Responses API, so the official clients work with it:
@@ -146,7 +164,6 @@ integrations keep their existing switch behavior. See [routing and loading](docs
 | `--token-file FILE` | none | File with the API token |
 | `--allow-no-token` | off | Allow external access without a token |
 | `--metrics-db FILE` | set by the engine | SQLite file for the metrics |
-| `--auto-load-lru` | off | Load on demand with a multi-model router and loader, evicting idle models when needed; not for the single-engine demo |
 | `--quiet` | off | Turn the access log off |
 
 When listening externally, `--allowed-origins` replaces the implicit list derived from allowed hosts.

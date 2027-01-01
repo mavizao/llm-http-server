@@ -1027,29 +1027,31 @@ class APIRoutes:
         return _json(status, body)
 
     def load_model(self, context: dict[str, Any]) -> dict[str, Any]:
-        """`POST /api/model/load`: hot-load a cataloged model in-process on `MultiEngineRouter`."""
+        """`POST /api/model/load`: load a cataloged model in-process on `MultiEngineRouter`.
+
+        @llmdoc Keeps the loaded models, unless `replace` names the one to unload first. `profile` picks slots and context;
+                for a model that is already loaded, it starts its engine again with them.
+        """
         refusal = local_request_refusal(context, "load a model")
         if refusal is not None:
             return refusal
         body = context["body"]
         if not isinstance(body, dict) or not isinstance(body.get("model"), str) or not body["model"].strip():
             return _json(400, {"error": "the JSON body must be an object with a non-empty model string"})
-        evict_lru = body.get("evict_lru", True)
+        options = {name: body[name] for name in ("replace", "profile") if body.get(name) is not None}
         start_session = body.get("start_session", False)
-        if not isinstance(evict_lru, bool) or not isinstance(start_session, bool):
-            return _json(400, {"error": "evict_lru and start_session must be booleans"})
+        if not isinstance(start_session, bool):
+            return _json(400, {"error": "start_session must be a boolean"})
+        if not all(isinstance(value, str) and value.strip() for value in options.values()):
+            return _json(400, {"error": "replace and profile must be non-empty strings"})
         engine = context["engine"]
         load_fn = getattr(engine, "load_model", None)
         if not callable(load_fn):
             return _json(501, {"error": "in-process model hot-loading requires MultiEngineRouter"})
         try:
-            result = dict(load_fn(body["model"], evict_lru=evict_lru, start_session=start_session))
+            result = dict(load_fn(body["model"], start_session=start_session, **options))
             if "capabilities" not in result and hasattr(engine, "resolve_engine"):
-                try:
-                    resolved = engine.resolve_engine(result["model"], auto_load=False)
-                except TypeError:
-                    resolved = engine.resolve_engine(result["model"])
-                result["capabilities"] = public_capabilities(resolved)
+                result["capabilities"] = public_capabilities(engine.resolve_engine(result["model"]))
         except ModelNotLoadedError as error:
             return _json(404, {"error": str(error)})
         except (ServerStopping, ModelSwitchInProgress) as error:
@@ -1181,8 +1183,7 @@ def register_session_routes(routes: Routes, policy: Policy, sessions: Callable[[
 
 def create_server(address: str, port: int, *, engine, registry, switch: SwitchController, brand: Brand,
                   policy: Policy, quiet: bool = False, system_sources: Callable[[], dict] | None = None,
-                  metrics_interval_s: float = 1.0, ui_folder: str = DEFAULT_UI_FOLDER,
-                  auto_load_lru: bool | None = None) -> InferenceServer:
+                  metrics_interval_s: float = 1.0, ui_folder: str = DEFAULT_UI_FOLDER) -> InferenceServer:
     """Assemble a server ready for `serve_forever`.
 
     @param address Listen address.
@@ -1196,20 +1197,15 @@ def create_server(address: str, port: int, *, engine, registry, switch: SwitchCo
     @param system_sources Function that describes the metric sources, or None.
     @param metrics_interval_s Interval between events of `/api/metrics`.
     @param ui_folder Folder of the web pages.
-    @param auto_load_lru Optional override for `--auto-load-lru` when `engine` is a `MultiEngineRouter`.
     @return Server with every route registered.
     """
     from ..translators import anthropic, openai, responses
 
     politicas_ferramentas()
-    if auto_load_lru is True and not isinstance(engine, MultiEngineRouter):
-        raise ValueError("auto_load_lru=True requires a MultiEngineRouter engine instance.")
 
     queue: MultiplexedQueue | MultiEngineRouter
     if isinstance(engine, MultiEngineRouter):
         engine.bind_registry(registry)
-        if auto_load_lru is not None:
-            engine.set_auto_load_lru(bool(auto_load_lru))
         queue = engine
     elif isinstance(engine, MultiplexedQueue):
         engine.bind_registry(registry)

@@ -40,8 +40,8 @@ Sampling: an omitted field takes the default of the engine for the thinking mode
 engine limit is reduced by the engine, not refused.
 
 Parameters without effect: a parameter the engine does not declare is accepted, and the answer names it in the
-`x-ignored-parameters` header. An engine that declares nothing of version 1.3.0 (`Capabilities.extended`) keeps the rules of
-1.2.0: `budget_tokens` is only validated, and `output_config` and `output_format` are not read.
+`x-ignored-parameters` header. Budget enforcement and output effort require separate HTTP features.
+Without budget support the server still validates the budget but does not forward it.
 
 The answer echoes the requested model name. Version, beta and authentication headers are ignored here. A refusal found by
 `Engine.check_request` is a JSON 400 even with `stream: true`; one that comes after the start is an `error` event.
@@ -60,11 +60,11 @@ from typing import Any, Iterator
 from ..contract import (Capabilities, MediaError, ModelSwitchInProgress, Engine, Request, InvalidRequest,
                         REFUSAL_CONTEXT_EXCEEDED, thinking_active, resolve_prompt_tokens)
 from ..core.keepalive import GenerationStream
-from ..core.router_engine import ModelLoadError, ModelNotLoadedError, release_context_leases, resolve_context_engine
+from ..core.router_engine import ModelNotLoadedError, release_context_leases, resolve_context_engine
 from ..tools import (template_tool, prepare_tools, serialize_arguments, validate_tools,
                      validate_history)
-from . import (EngineDefaultsError, InvalidParameter, closest_effort, ignored_headers, open_generation, read_sampling,
-               structured_output)
+from . import (EngineDefaultsError, InvalidParameter, closest_effort, ignored_headers, open_generation,
+               preparar_historico, read_sampling, structured_output, validar_orcamento)
 from .media import (AUDIO_REFUSAL, URL_REFUSAL, MediaReader, Piece, check_mime, decode_base64, join_parts,
                     file_name)
 
@@ -114,7 +114,7 @@ class AnthropicError(Exception):
 
         @param kind Key of STATUS_ERROR.
         @param message English message.
-        @param status Optional explicit HTTP status override (for example 409, 501, 503 or 507 from `ModelLoadError`).
+        @param status Optional explicit HTTP status override.
         @throws ValueError Unknown type.
         """
         super().__init__(message)
@@ -123,21 +123,6 @@ class AnthropicError(Exception):
         self.kind = kind
         self.message = message
         self.status = STATUS_ERROR[kind] if status is None else int(status)
-
-
-def _model_load_anthropic_error(error: ModelLoadError) -> AnthropicError:
-    """Convert an in-process `ModelLoadError` into an `AnthropicError` preserving its HTTP status and message."""
-    if error.status == 404:
-        kind = "not_found_error"
-    elif error.status == 413:
-        kind = "request_too_large"
-    elif error.status == 503:
-        kind = "overloaded_error"
-    elif error.status < 500:
-        kind = "invalid_request_error"
-    else:
-        kind = "api_error"
-    return AnthropicError(kind, error.message, status=error.status)
 
 
 def _invalid(message: str) -> AnthropicError:
@@ -487,7 +472,9 @@ def _assistant_message(blocks: list, where: str, capabilities: Capabilities, ign
                 raise _invalid(f"{where}: thinking block without a thinking field")
             elif block["thinking"]:
                 thinking.append(block["thinking"])
-        elif kind != "redacted_thinking":
+        elif kind == 'redacted_thinking':
+            ignored.append('messages.redacted_thinking')
+        else:
             raise _block_refusal(kind, where)
     message = {"role": "assistant", "content": "\n".join(texts)}
     if thinking:
@@ -726,7 +713,7 @@ def convert_thinking(thinking: Any, forced: bool, capabilities: Capabilities,
                        "use thinking disabled or tool_choice auto")
     fields: dict[str, Any] = {"template_variables": {"enable_thinking": True}}
     if kind == "enabled":
-        if capabilities.extended and "thinking_budget" in capabilities.parameters:
+        if 'thinking_budget' in capabilities.recursos_http:
             fields["thinking_budget"] = budget
         elif ignored is not None:
             ignored.append("thinking.budget_tokens")
@@ -747,11 +734,13 @@ def convert_output(body: dict, request: Request, capabilities: Capabilities,
     """
     unused = [] if ignored is None else ignored
     config = body.get("output_config")
-    if not capabilities.extended:
-        unused.extend(f"output_config.{name}" for name in ("effort", "format")
-                      if isinstance(config, dict) and config.get(name) is not None)
-        if body.get("output_format") is not None:
-            unused.append("output_format")
+    aceita_esforco = 'anthropic_effort' in capabilities.recursos_http
+    if not capabilities.extended and not aceita_esforco:
+        if isinstance(config, dict):
+            if config.get('effort') is not None:
+                unused.append('output_config.effort')
+            structured_output(config.get('format'), 'output_config.format', capabilities, unused)
+        structured_output(body.get('output_format'), 'output_format', capabilities, unused)
         return {}
     if config is None:
         config = {}
@@ -772,6 +761,9 @@ def convert_output(body: dict, request: Request, capabilities: Capabilities,
     effort = config.get("effort")
     if effort is None:
         return fields
+    if not aceita_esforco:
+        unused.append('output_config.effort')
+        return fields
     if effort not in EFFORTS:
         raise _invalid(f"output_config.effort: use {', '.join(EFFORTS)}")
     level = closest_effort(effort, capabilities.thinking_efforts) if thinking_active(request, capabilities) else None
@@ -788,8 +780,8 @@ def _check_body(context: dict) -> dict:
     @param context Route context.
     @return Body.
     @throws AnthropicError `invalid_request_error` when the body is not an object or has no `model`; `not_found_error` (404)
-            when the router or switch controller refuses the model; `overloaded_error` (529) when `--auto-load-lru` is
-            blocked by busy models.
+            when the router or switch controller refuses the model; `overloaded_error` (529) when the model is
+            being loaded or replaced.
     """
     body = context.get("body")
     if not isinstance(body, dict):
@@ -803,8 +795,6 @@ def _check_body(context: dict) -> dict:
         raise AnthropicError("not_found_error", str(not_loaded)) from not_loaded
     except ModelSwitchInProgress as switch_busy:
         raise AnthropicError("overloaded_error", f"engine: {switch_busy}") from switch_busy
-    except ModelLoadError as load_error:
-        raise _model_load_anthropic_error(load_error) from load_error
     refusal = context["switch"].refuse_model(model, engine.model_metadata())
     if refusal is not None:
         raise AnthropicError("not_found_error", refusal)
@@ -826,6 +816,23 @@ def convert_prompt(body: dict, reader: MediaReader, ignored: list[str] | None = 
     tools = convert_tools(body, additions)
     request = {"model": body["model"], "system": request_system(body, system_texts), "messages": messages, **tools,
                **convert_thinking(body.get("thinking"), "tool_choice" in tools, reader.capabilities, ignored)}
+    direto = body.get('thinking_budget')
+    if direto is not None:
+        try:
+            validar_orcamento(direto, reader.capabilities)
+        except InvalidParameter as error:
+            raise _invalid(f'{error.parameter}: {error.rule}') from error
+        thinking = body.get('thinking') or {}
+        if thinking.get('budget_tokens') is not None and direto != thinking['budget_tokens']:
+            raise _invalid('thinking_budget conflicts with thinking.budget_tokens')
+        if 'thinking_budget' in reader.capabilities.recursos_http:
+            if (direto == 0 and reader.capabilities.http_features is not None
+                    and thinking.get('type') in ('enabled', 'adaptive')):
+                raise _invalid('thinking_budget: 0 conflicts with explicitly enabled thinking')
+            request['thinking_budget'] = direto
+        elif ignored is not None:
+            ignored.append('thinking_budget')
+    preparar_historico(messages, request.get('template_variables', {}), reader.capabilities)
     request.update(convert_output(body, request, reader.capabilities, ignored))
     return request
 
@@ -842,9 +849,11 @@ def convert_body(body: dict, engine: Engine, ignored: list[str] | None = None) -
     max_tokens = body.get("max_tokens")
     if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
         raise _invalid("max_tokens: must be an integer greater than zero")
-    request = convert_prompt(body, MediaReader(engine), ignored)
+    request = convert_prompt(body, MediaReader(engine, ignored=ignored), ignored)
+    # Both budget spellings were handled together in convert_prompt, also used for counting.
     try:
-        request.update(read_sampling(body, engine, thinking_active(request, engine.capabilities), MAX_TEMPERATURE, ignored))
+        request.update(read_sampling({**body, 'thinking_budget': None}, engine,
+                                     thinking_active(request, engine.capabilities), MAX_TEMPERATURE, ignored))
     except InvalidParameter as error:
         raise _invalid(f"{error.parameter}: {error.rule}") from error
     except EngineDefaultsError as error:
@@ -895,8 +904,6 @@ def _error_from_exception(error: Exception) -> AnthropicError:
         return AnthropicError("not_found_error", str(error))
     if isinstance(error, ModelSwitchInProgress):
         return AnthropicError("overloaded_error", f"engine: {error}")
-    if isinstance(error, ModelLoadError):
-        return _model_load_anthropic_error(error)
     if isinstance(error, InvalidRequest) and error.refusal == REFUSAL_CONTEXT_EXCEEDED and str(error).startswith("prompt is too long:"):
         return _invalid(str(error))
     if isinstance(error, ValueError):
@@ -1141,7 +1148,8 @@ def handle_count(context: dict) -> dict:
     try:
         checked = _check_body(context)
         engine = context["engine"]
-        request = convert_prompt(checked, MediaReader(engine, count_only=True))
+        ignored: list[str] = []
+        request = convert_prompt(checked, MediaReader(engine, count_only=True, ignored=ignored), ignored)
         try:
             total = int(engine.count_tokens(request))
         except Exception as error:
@@ -1150,4 +1158,5 @@ def handle_count(context: dict) -> dict:
         return error_response(error.kind, error.message, status=error.status)
     finally:
         release_context_leases(context)
-    return {"status": 200, "headers": {"Content-Type": "application/json"}, "json": {"input_tokens": total}}
+    return {"status": 200, "headers": {"Content-Type": "application/json", **ignored_headers(ignored)},
+            "json": {"input_tokens": total}}

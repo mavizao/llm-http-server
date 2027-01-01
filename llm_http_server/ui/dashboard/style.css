@@ -124,6 +124,7 @@ button {
 
 .top-state { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
 .top-item { display: flex; flex-direction: column; gap: 2px; }
+.top-item[hidden] { display: none; }
 .top-item .label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--text-3); }
 .top-item .value { font-size: 14px; font-weight: 600; }
 .top-item-selector { max-width: 245px; }

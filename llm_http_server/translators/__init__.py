@@ -66,6 +66,34 @@ def validar_unicode(valor: Any) -> None:
             validar_unicode(item)
 
 
+def preparar_historico(mensagens: list[dict], variaveis: dict, capacidades: Capabilities) -> None:
+    """Normalize private contract messages, never the caller's wire body.
+
+    Only a complete, contiguous run with validated IDs can be reordered. A late
+    system message must not become a new human turn when adapting a template.
+    """
+    if capacidades.positional_tool_results:
+        ordem = {}
+        inicio = 0
+        for i, mensagem in enumerate(mensagens):
+            papel = mensagem['role']
+            if papel == 'assistant':
+                ordem = {c['id']: j for j, c in enumerate(mensagem.get('tool_calls') or [])}
+            # validate_history binds results to the last assistant, even after a user preamble.
+            elif papel == 'tool' and ordem:
+                if i == 0 or mensagens[i - 1]['role'] != 'tool':
+                    inicio = i
+                if i + 1 - inicio == len(ordem):
+                    lote = mensagens[inicio:i + 1]
+                    mensagens[inicio:i + 1] = sorted(lote, key=lambda m: ordem[m['tool_call_id']])
+                    ordem = {}
+    if 'template_history_scope' not in capacidades.recursos_http:
+        if variaveis.pop('preserve_thinking', None) is False:
+            ultimo = next((i for i in range(len(mensagens) - 1, -1, -1) if mensagens[i]['role'] == 'user'), 0)
+            for mensagem in mensagens[:ultimo]:
+                mensagem.pop('thinking', None)
+
+
 def ignored_headers(ignored: list[str]) -> dict[str, str]:
     """Build the header that names the ignored parameters.
 
@@ -237,6 +265,15 @@ def structured_output(value: Any, parameter: str, capabilities: Capabilities, ig
     return output
 
 
+def validar_orcamento(valor: Any, capacidades: Capabilities) -> None:
+    """Legacy adapters can interpret a forwarded zero as an unlimited budget."""
+    zero = ('thinking_budget' in capacidades.recursos_http or capacidades.extended
+            or capacidades.http_features is not None)
+    if valor is not None and not (_integer(valor) and valor >= (0 if zero else 1)):
+        raise InvalidParameter('thinking_budget', 'must be an integer greater than or equal to zero' if zero
+                               else 'must be an integer greater than zero')
+
+
 def read_sampling(body: dict, engine: Engine, thinking: bool, max_temperature: float,
                   ignored: list[str] | None = None) -> dict[str, Any]:
     """Validate the sampling parameters of a body and build the fields of the request.
@@ -271,12 +308,8 @@ def read_sampling(body: dict, engine: Engine, thinking: bool, max_temperature: f
         raise InvalidParameter("seed", "must be an integer", type_error=True)
     if extended and fields["seed"] is not None and not SEED_MIN <= fields["seed"] <= SEED_MAX:
         raise InvalidParameter("seed", "must fit in a signed 64-bit integer")
-    # An engine that is not `extended` may read 0 as no budget at all.
-    zero_budget = extended and "thinking_budget" in engine.capabilities.parameters
-    if fields["thinking_budget"] is not None and not (_integer(fields["thinking_budget"])
-                                                      and fields["thinking_budget"] >= (0 if zero_budget else 1)):
-        raise InvalidParameter("thinking_budget", "must be an integer greater than or equal to zero" if zero_budget
-                               else "must be an integer greater than zero")
+    validar_orcamento(fields['thinking_budget'], engine.capabilities)
+    parametros = engine.capabilities.parametros_http
     for name in ("anti_loop", "ignore_eos", "cache_prompt"):
         if fields[name] is not None and not isinstance(fields[name], bool):
             raise InvalidParameter(name, "must be a boolean", type_error=True)
@@ -285,7 +318,7 @@ def read_sampling(body: dict, engine: Engine, thinking: bool, max_temperature: f
     if ignored is not None:
         given = {name for name in OPTIONAL_PARAMETERS if body.get(name) is not None}
         given -= {name for name in EXTENDED_PARAMETERS if body.get(name) == NEUTRAL_VALUES[name]}
-        ignored.extend(name for name in OPTIONAL_PARAMETERS if name in given - engine.capabilities.parameters)
+        ignored.extend(name for name in OPTIONAL_PARAMETERS if name in given - parametros)
 
     if any(body.get(name) is None for name in FIELDS_WITH_DEFAULT):
         try:
@@ -295,5 +328,5 @@ def read_sampling(body: dict, engine: Engine, thinking: bool, max_temperature: f
         for field in FIELDS_WITH_DEFAULT.values():
             if fields[field] is None:
                 fields[field] = defaults.get(field)
-    accepted = engine.capabilities.parameters | {"temperature"}
+    accepted = parametros | {"temperature"}
     return {field: value for field, value in fields.items() if value is not None and field in accepted}

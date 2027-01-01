@@ -79,7 +79,10 @@ Events yielded by `Engine.generate`, in order::
 
 `logprobs` only exists in a request that asked for it: one item per generated token, the end token included, before the
 `text` those tokens produce. `logprob` is the natural logarithm of the probability of the token in the distribution of the
-model, before temperature and any cut, and `top` has the most likely tokens, best first.
+model, before temperature and any cut, and `top` has the most likely tokens, best first. A structural delimiter imposed
+by the engine instead of a prediction uses `forced: true`, `logprob: -9999.0` (unavailable, not a measured score) and
+an empty `top`. This keeps the boundary in the stream without attributing the rejected prediction's score to it.
+`channel_start: true` marks the last token of a channel header. Responses excludes that header from output text scores.
 
 `end` may also carry `real_engine`, `batch`, `usage`, `matched_stop` and `tool_diagnostics`.
 
@@ -235,6 +238,10 @@ class Media:
     scanned_pages: tuple[int, ...] = ()
 
 
+HTTP_FEATURES = frozenset({"chat_logprobs", "multiple_choices", "media_options", "add_vision_id",
+                           "anthropic_effort", "thinking_budget", "template_history_scope"})
+
+
 @dataclass(frozen=True)
 class Capabilities:
     """What the loaded engine supports. Fixed for the life of the process.
@@ -245,8 +252,8 @@ class Capabilities:
             else; the API keeps the values of `thinking_efforts`. `raw_prompt` says the engine takes the `prompt` of a
             raw completion, text or token ids; without it, `/v1/completions` sends the text as a `user` message.
             `max_logprobs` is the largest `logprobs` of a request, 0 when the engine does not report them.
-            `thinking_history` says the engine puts the thinking of the previous answers in the prompt, and takes
-            `preserve_thinking`. `structured_output` has the types of `response_format` it obeys. `fill_in_middle` says it
+            `thinking_history` says the engine puts previous assistant thinking in the prompt. `http_features` opts
+            into individual HTTP extensions. `structured_output` has the types of `response_format` it obeys. `fill_in_middle` says it
             takes `suffix` in a raw completion.
     """
 
@@ -265,19 +272,38 @@ class Capabilities:
     thinking_history: bool = False
     structured_output: frozenset[str] = frozenset()
     fill_in_middle: bool = False
+    http_features: frozenset[str] | None = None
+    positional_tool_results: bool = True
 
     @property
     def extended(self) -> bool:
-        """Say whether the engine was written for version 1.3.0 or later of this contract.
-
-        @return True when it declares any capability added in 1.3.0: `thinking_history`, `structured_output`,
-                `fill_in_middle` or one of EXTENDED_PARAMETERS.
-        @llmdoc An engine written before may already declare `thinking_budget` or `max_logprobs`, but it never got them from
-                an Anthropic `budget_tokens` or from a chat request, and it never saw several choices per request. For it the
-                translators keep the behaviour of 1.2.0, and only name in the answer what they ignored.
-        """
-        return bool(self.thinking_history or self.structured_output or self.fill_in_middle
+        """Legacy validation dialect. Reading history alone never opts an engine into it."""
+        return bool(self.structured_output or self.fill_in_middle
                     or self.parameters & frozenset(EXTENDED_PARAMETERS))
+
+    @property
+    def recursos_http(self) -> frozenset[str]:
+        """Resolve legacy defaults or an explicit allowlist, subject to native limits."""
+        ativos = self.http_features
+        if ativos is None:
+            # Some legacy engines accept history but reject a template-level opt-out.
+            ativos = HTTP_FEATURES - {'template_history_scope'} if self.extended else frozenset()
+        if not self.max_logprobs:
+            ativos = ativos - {'chat_logprobs'}
+        if not self.media:
+            ativos = ativos - {'media_options', 'add_vision_id'}
+        if 'thinking_budget' not in self.parameters:
+            ativos = ativos - {'thinking_budget'}
+        if not self.thinking_history:
+            ativos = ativos - {'template_history_scope'}
+        return ativos
+
+    @property
+    def parametros_http(self) -> frozenset[str]:
+        """Effective direct sampling parameters, including legacy positive-only budgets."""
+        if self.http_features is not None and 'thinking_budget' not in self.http_features:
+            return self.parameters - {'thinking_budget'}
+        return self.parameters
 
     def __post_init__(self) -> None:
         """Validate the declaration, so a wrong adapter fails at startup.
@@ -287,6 +313,14 @@ class Capabilities:
         """
         if isinstance(self.max_logprobs, bool) or not isinstance(self.max_logprobs, int) or self.max_logprobs < 0:
             raise ValueError(f"engine capabilities: max_logprobs must be an integer >= 0, got {self.max_logprobs!r}")
+        if not isinstance(self.positional_tool_results, bool) or not isinstance(self.thinking_history, bool):
+            raise ValueError('engine capabilities: positional_tool_results and thinking_history must be boolean')
+        if self.http_features is not None:
+            if not isinstance(self.http_features, frozenset) or not self.http_features <= HTTP_FEATURES:
+                raise ValueError(f'engine capabilities: invalid http_features: {self.http_features!r}')
+            incompativeis = self.http_features - self.recursos_http
+            if incompativeis:
+                raise ValueError('engine capabilities: missing prerequisites for ' + ', '.join(sorted(incompativeis)))
         if self.fill_in_middle and not self.raw_prompt:
             raise ValueError("engine capabilities: fill_in_middle needs raw_prompt")
         for name in ("slots", "max_context", "default_max_tokens", "max_output_tokens"):
@@ -412,6 +446,8 @@ def thinking_active(request: Request, capabilities: Capabilities) -> bool:
             the engine default otherwise.
     @llmdoc Single rule used by both translators to pick the sampling defaults and by the engines to open the prompt.
     """
+    if request.get('thinking_budget') == 0 and capabilities.http_features is not None and 'thinking_budget' in capabilities.recursos_http:
+        return False
     choice = request.get("tool_choice")
     if isinstance(choice, dict) and choice.get("type") in ("required", "specific"):
         return False
@@ -499,6 +535,16 @@ class Engine(ABC):
         @return `{"phase": "ready" | "deferred" | "failed" | "not_applicable", "reason"?, "error"?}`.
         """
         return {"phase": "ready"}
+
+    def pending_work(self) -> str | None:
+        """Report the work that outlives the requests, before `shut_down()` in a server with several models.
+
+        @return "starting" while the session opens, even if the request that asked for it is gone; "finishing" while a
+                cancelled request still runs in the engine; None when idle.
+        @llmdoc Called with no request of this engine admitted or waiting, and none can enter until it answers. It must answer
+                in about a second.
+        """
+        return None
 
     def shut_down(self) -> None:
         """Release what the engine holds. Called once, when the server stops."""

@@ -139,6 +139,24 @@ def test_coordenador():
     assert motor.pedidos[1]['max_tokens'] == 120 and 'PRIVATE' not in json.dumps(eventos)
 
 
+@pytest.mark.parametrize('limite,restante', [(3, 0), (5, 2)])
+def test_orcamento_compartilhado_por_tentativas(limite, restante):
+    from llm_http_server.recovery import recuperar
+    motor = Roteiro([INVALIDA, VALIDA])
+
+    def abrir(pedido):
+        for evento in motor.generate(pedido):
+            if evento['type'] in ('error', 'end'):
+                evento['metrics']['reasoning_tokens'] = 3 if len(motor.pedidos) == 1 else restante
+            yield evento
+
+    pedido = dict(PEDIDO, thinking_budget=limite)
+    eventos = list(recuperar(pedido, motor, abrir, lambda: False, 1, {}))
+    assert [p['thinking_budget'] for p in motor.pedidos] == [limite, restante]
+    assert eventos[-1]['metrics']['reasoning_tokens'] == limite
+    assert eventos[-1]['output_tokens'] == 16
+
+
 class Roteiro(FakeEngine):
     def __init__(self, respostas):
         super().__init__()

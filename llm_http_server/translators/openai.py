@@ -44,8 +44,8 @@ Log probabilities: `logprobs: true` with `top_logprobs` in a chat, `logprobs: N`
 generated token, in order, so they include the tokens of the thinking, of the calls and of the end.
 
 Parameters without effect: a parameter the engine does not declare is accepted, and the answer names it in the
-`x-ignored-parameters` header. An engine that declares nothing of version 1.3.0 (`Capabilities.extended`) keeps the rules of
-1.2.0: `n` and `best_of` are 1, and `chat_template_kwargs` only takes `enable_thinking` and `reasoning_effort`.
+`x-ignored-parameters` header. History support is independent of the optional HTTP extensions. Engines without
+`multiple_choices` accept a single choice. Engines without history or extensions keep the legacy template keys.
 
 Refusals: the request goes through `Engine.check_request` before the response is opened, so a refusal is a JSON 400 even
 with `stream: true`. One that only comes after the start is an error block in the stream, without `[DONE]`. During a model
@@ -74,11 +74,13 @@ from ..contract import (MEDIA_OPTIONS, REFUSAL_INVALID_CONTENT, REFUSAL_CONTEXT_
                         REFUSAL_ENGINE, REFUSAL_VISION_MISSING, Capabilities, MediaError, ServerStopping,
                         ModelSwitchInProgress, Engine, Request, InvalidRequest, thinking_active, resolve_prompt_tokens)
 from ..core.keepalive import GenerationStream
-from ..core.router_engine import ModelLoadError, ModelNotLoadedError, release_context_leases, resolve_context_engine
+from ..core.router_engine import (ModelNotLoadedError, MultiEngineRouter, release_context_leases,
+                                  resolve_context_engine)
 from ..recovery import EscolhaMultipla
 from ..tools import (_defect, _read_json, template_tool, prepare_tools, serialize_arguments, validate_history,
                      politicas_ferramentas)
 from . import (OPENAI_EFFORTS, SEED_MAX, SEED_MIN, EngineDefaultsError, InvalidParameter, ignored_headers,
+               preparar_historico,
                open_generation, read_sampling, structured_output)
 from .media import (AUDIO_REFUSAL, URL_REFUSAL, VIDEO_OPTIONS, MediaReader, Piece, MediaRefusal, check_mime, decode_base64,
                     is_data_uri, is_blocked_url, join_parts, pick_media_options, read_data_uri, read_media_options,
@@ -99,7 +101,7 @@ client hold the slots for too long."""
 TEMPLATE_KWARGS_KEYS = ("enable_thinking", "reasoning_effort")
 """Keys accepted in `chat_template_kwargs`, with the raw values of the template."""
 EXTENDED_KWARGS_KEYS = ("preserve_thinking", "add_vision_id")
-"""Boolean keys accepted besides TEMPLATE_KWARGS_KEYS, for an engine that is `Capabilities.extended`."""
+"""Optional boolean keys, gated independently by model capabilities."""
 
 LOWEST_LOGPROB = -9999.0
 """Written in place of the logarithm of zero, which JSON does not have, as in the OpenAI API."""
@@ -192,28 +194,13 @@ def sse_block(data: Any) -> str:
     return f"data: {text}\n\n"
 
 
-def _model_load_error(error: ModelLoadError) -> OpenAIError:
-    """Convert an in-process `ModelLoadError` into a structured `OpenAIError` preserving its HTTP status and message."""
-    kind = "server_error" if error.status >= 500 else "invalid_request_error"
-    code = (
-        "model_not_found" if error.status == 404
-        else "model_switch_in_progress" if error.status in (409, 503)
-        else "insufficient_storage" if error.status == 507
-        else "not_implemented" if error.status == 501
-        else "model_load_error" if error.status >= 500
-        else "invalid_value"
-    )
-    return OpenAIError(error.status, error.message, kind=kind, code=code)
-
-
 def read_body(context: dict) -> tuple[dict, str]:
     """Read the body, resolve `context["engine"]` for `model` and check the requested model.
 
     @param context Route context.
     @return Body and id of the resolved active model.
     @throws OpenAIError 400 when the body is not an object or `model` is not a string; 404 `model_not_found` when the
-            router or switch controller refuses the model; 503 when `--auto-load-lru` is blocked by busy models; or
-            `ModelLoadError.status` when hot-loading fails.
+            router or switch controller refuses the model; 503 when the model is being loaded or replaced.
     """
     body = context.get("body")
     if not isinstance(body, dict):
@@ -227,9 +214,18 @@ def read_body(context: dict) -> tuple[dict, str]:
         raise OpenAIError(404, str(not_loaded), code="model_not_found") from not_loaded
     except ModelSwitchInProgress as switch_busy:
         raise _blocked_error(str(switch_busy), isinstance(switch_busy, ServerStopping)) from switch_busy
-    except ModelLoadError as load_error:
-        raise _model_load_error(load_error) from load_error
     state = engine.model_metadata()
+    if (context.get('headers') or {}).get('x-exact-model') == '1':
+        # The browser binds replay consent to the selected route, not a fallback or an alias.
+        raiz = context['_root_engine']
+        if isinstance(raiz, MultiEngineRouter):
+            corresponde = raiz.loaded_queues().get(model) is engine.queue
+        else:
+            ativo = state.get('active_model') or {}
+            corresponde = model == (ativo.get('id') or state.get('model') or state.get('model_name'))
+        if not model or not corresponde:
+            raise OpenAIError(409, 'The selected model changed. Refresh the model list before sending again.',
+                              code='model_changed', parameter='model')
     refusal = context["switch"].refuse_model(model, state) if model is not None else None
     if refusal is not None:
         raise OpenAIError(404, refusal, code="model_not_found")
@@ -404,13 +400,15 @@ def _history_thinking(message: dict, path: str, capabilities: Capabilities, igno
             `thinking_history`.
     @throws OpenAIError 400 for a value that is not a string.
     """
-    name = next((name for name in ("reasoning_content", "reasoning") if message.get(name) not in (None, "")), None)
-    if name is None:
-        return ""
+    nomes = [nome for nome in ('reasoning_content', 'reasoning') if message.get(nome) not in (None, '')]
+    if not nomes:
+        return ''
+    if ignored is not None:
+        ignorados = nomes[1:] if capabilities.thinking_history else nomes
+        ignored.extend(f'messages.{nome}' for nome in ignorados)
     if not capabilities.thinking_history:
-        if ignored is not None:
-            ignored.append(f"messages.{name}")
-        return ""
+        return ''
+    name = nomes[0]
     if not isinstance(message[name], str):
         raise OpenAIError(400, f"`{path}.{name}` must be a string.", code="invalid_type", parameter=f"{path}.{name}")
     return message[name]
@@ -435,6 +433,11 @@ def translate_messages(messages: Any, reader: MediaReader, ignored: list[str] | 
         if not isinstance(message, dict):
             raise OpenAIError(400, f"`{path}` must be an object.", code="invalid_type", parameter=path)
         role = message.get("role")
+        if ignored is not None:
+            if message.get('name') is not None:
+                ignored.append('messages.name')
+            if message.get('reasoning_details'):
+                ignored.append('messages.reasoning_details')
         if role not in _ACCEPTED_ROLES:
             raise OpenAIError(400, f"Invalid `{path}.role`: `{role}`. Accepted: {', '.join(_ACCEPTED_ROLES)}.",
                               code="invalid_value", parameter=f"{path}.role")
@@ -495,10 +498,10 @@ def _read_choices(body: dict, capabilities: Capabilities) -> int:
     @param body Request body.
     @param capabilities Capabilities of the engine.
     @return Choices of the answer.
-    @throws OpenAIError 400 above MAX_CHOICES, or above 1 for an engine that is not `extended`.
+    @throws OpenAIError 400 above MAX_CHOICES, or above 1 without `multiple_choices`.
     """
     choices = read_positive_integer(body, "n") or 1
-    if choices > 1 and not capabilities.extended:
+    if choices > 1 and 'multiple_choices' not in capabilities.recursos_http:
         raise OpenAIError(400, "`n` must be 1: the server generates a single choice per request.",
                           code="invalid_value", parameter="n")
     if choices > MAX_CHOICES:
@@ -506,8 +509,13 @@ def _read_choices(body: dict, capabilities: Capabilities) -> int:
     return choices
 
 
+def _limite_logprobs_completions(capabilities: Capabilities) -> int:
+    """Completions may use either a raw prompt or the engine's chat tokenizer."""
+    return capabilities.max_logprobs if capabilities.raw_prompt or 'chat_logprobs' in capabilities.recursos_http else 0
+
+
 def _read_best_of(body: dict, capabilities: Capabilities, choices: int) -> int:
-    """Read `best_of`, already checked by `_legacy_prompt` for an engine that is not `extended`.
+    """Read `best_of`, already checked by `_legacy_prompt` without `multiple_choices`.
 
     @param body Request body.
     @param capabilities Capabilities of the engine.
@@ -516,7 +524,7 @@ def _read_best_of(body: dict, capabilities: Capabilities, choices: int) -> int:
     @throws OpenAIError 400 below `n`, above MAX_CHOICES, or above `n` for an engine without log probabilities, which are
             what tells the best answers.
     """
-    best_of = read_positive_integer(body, "best_of") if capabilities.extended else None
+    best_of = read_positive_integer(body, "best_of") if 'multiple_choices' in capabilities.recursos_http else None
     if best_of is None or best_of == choices:
         return choices
     if best_of < choices:
@@ -524,7 +532,7 @@ def _read_best_of(body: dict, capabilities: Capabilities, choices: int) -> int:
                           parameter="best_of")
     if best_of > MAX_CHOICES:
         raise OpenAIError(400, f"`best_of` must be at most {MAX_CHOICES}.", code="invalid_value", parameter="best_of")
-    if not capabilities.max_logprobs:
+    if not _limite_logprobs_completions(capabilities):
         raise OpenAIError(400, "`best_of` greater than `n` needs an engine that reports `logprobs`, and this one does not.",
                           code="unsupported_value", parameter="best_of")
     return best_of
@@ -572,7 +580,7 @@ def read_media_kwargs(body: dict, capabilities: Capabilities, ignored: list[str]
     if kwargs is None or kwargs == {}:
         return {}
     unused = [] if ignored is None else ignored
-    if not capabilities.extended or not capabilities.media:
+    if 'media_options' not in capabilities.recursos_http:
         unused.append(name)
         return {}
     if not isinstance(kwargs, dict):
@@ -724,7 +732,8 @@ def thinking_options(body: dict, capabilities: Capabilities, ignored: list[str] 
             and `add_vision_id` needs media.
     """
     engine_efforts = capabilities.thinking_efforts
-    template_keys = TEMPLATE_KWARGS_KEYS + (EXTENDED_KWARGS_KEYS if capabilities.extended else ())
+    extensoes = capabilities.extended or capabilities.thinking_history or capabilities.http_features is not None
+    template_keys = TEMPLATE_KWARGS_KEYS + (EXTENDED_KWARGS_KEYS if extensoes else ())
     off: dict[str, str | None] = {"off": None} if capabilities.extended else {}
     from_body: dict[str, str | None] = {"none": None, **off}
     for name, candidates in OPENAI_EFFORTS.items():
@@ -767,10 +776,16 @@ def thinking_options(body: dict, capabilities: Capabilities, ignored: list[str] 
                 raise OpenAIError(400, f"`{prefix}{key}` differs from the value given in the body.",
                                   code="invalid_value", parameter=prefix + key)
             options[key] = value
+    if (body.get('thinking_budget') == 0 and capabilities.http_features is not None
+            and 'thinking_budget' in capabilities.recursos_http):
+        if options.get('enable_thinking') is True or 'reasoning_effort' in options:
+            raise OpenAIError(400, '`thinking_budget: 0` conflicts with explicitly enabled thinking.',
+                              code='invalid_value', parameter='thinking_budget')
+        options['enable_thinking'] = False
     if options.get("enable_thinking") is False and "reasoning_effort" in options:
         raise OpenAIError(400, "`reasoning_effort` does not apply when `enable_thinking` is false.",
                           code="invalid_value", parameter="reasoning_effort")
-    for name, supported in zip(EXTENDED_KWARGS_KEYS, (capabilities.thinking_history, bool(capabilities.media))):
+    for name, supported in zip(EXTENDED_KWARGS_KEYS, (capabilities.thinking_history, 'add_vision_id' in capabilities.recursos_http)):
         if name not in (kwargs or {}):
             continue
         path = f"chat_template_kwargs.{name}"
@@ -799,8 +814,6 @@ def check_in_engine(engine: Engine, request: Request) -> None:
         raise OpenAIError(404, str(not_loaded), code="model_not_found") from not_loaded
     except ModelSwitchInProgress as switch:
         raise _blocked_error(str(switch), isinstance(switch, ServerStopping)) from switch
-    except ModelLoadError as load_error:
-        raise _model_load_error(load_error) from load_error
     except ValueError as error:
         raise OpenAIError(400, f"Invalid request: {error}", code="invalid_value") from error
     except Exception as error:
@@ -835,8 +848,6 @@ class Generation:
             raise OpenAIError(404, str(not_loaded), code="model_not_found") from not_loaded
         except ModelSwitchInProgress as error:
             raise _blocked_error(str(error), isinstance(error, ServerStopping)) from error
-        except ModelLoadError as load_error:
-            raise _model_load_error(load_error) from load_error
         self.prompt_tokens = 0
         self.reused = 0
         self.output_tokens = 0
@@ -909,9 +920,13 @@ class Generation:
 
         @return Prompt, output and total tokens, with the cached ones in `prompt_tokens_details`.
         """
-        return {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.output_tokens,
-                "total_tokens": self.prompt_tokens + self.output_tokens,
-                "prompt_tokens_details": {"cached_tokens": self.reused}}
+        usage = {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.output_tokens,
+                 "total_tokens": self.prompt_tokens + self.output_tokens,
+                 "prompt_tokens_details": {"cached_tokens": self.reused}}
+        medido = self.metrics.get('reasoning_tokens')
+        if type(medido) is int and 0 <= medido <= self.output_tokens:
+            usage['completion_tokens_details'] = {'reasoning_tokens': medido}
+        return usage
 
     def timings(self) -> dict:
         """Build the `timings` object, compatible with the one of llama.cpp.
@@ -1098,6 +1113,12 @@ class Choices:
         """
         usage = self.generations[0].usage()
         output_tokens = sum(generation.output_tokens for generation in self.generations)
+        if len(self.generations) > 1 and 'completion_tokens_details' in usage:
+            detalhes = [g.usage().get('completion_tokens_details') for g in self.generations]
+            if all(detalhes):
+                usage['completion_tokens_details'] = {'reasoning_tokens': sum(d['reasoning_tokens'] for d in detalhes)}
+            else:
+                usage.pop('completion_tokens_details')
         return {**usage, "completion_tokens": output_tokens, "total_tokens": usage["prompt_tokens"] + output_tokens}
 
     def accounting(self) -> dict:
@@ -1135,8 +1156,8 @@ def chat_logprobs(tokens: list[dict]) -> list[dict]:
         return {"token": text, "logprob": max(LOWEST_LOGPROB, logprob),
                 "bytes": None if "\ufffd" in text else list(text.encode("utf-8", errors="replace"))}
 
-    return [{**entry(item["token"], item["logprob"]), "top_logprobs": [entry(text, value) for text, value in item["top"]]}
-            for item in tokens]
+    return [{**entry(item['token'], item['logprob']), **({'forced': True} if item.get('forced') else {}),
+             'top_logprobs': [entry(text, value) for text, value in item['top']]} for item in tokens]
 
 
 def _logprobs_object(tokens: list[dict]) -> dict:
@@ -1254,7 +1275,7 @@ def _read_chat_logprobs(body: dict, capabilities: Capabilities, ignored: list[st
     @throws OpenAIError 400 for a wrong type, a value out of range, or `top_logprobs` without `logprobs`.
     """
     wanted, top = body.get("logprobs"), body.get("top_logprobs")
-    if not (capabilities.extended and capabilities.max_logprobs):
+    if 'chat_logprobs' not in capabilities.recursos_http:
         ignored.extend(name for name, value in (("logprobs", wanted), ("top_logprobs", top)) if value)
         return None
     if wanted is not None and not isinstance(wanted, bool):
@@ -1308,6 +1329,7 @@ def chat_completions(context: dict) -> dict:
         reader = MediaReader(engine, options=read_media_kwargs(body, capabilities, ignored), ignored=ignored)
         system, messages = translate_messages(body.get("messages"), reader, ignored)
         variables = thinking_options(body, capabilities, ignored)
+        preparar_historico(messages, variables, capabilities)
         tools = translate_tools(body)
         if "tool_choice" in tools and (variables.get("enable_thinking") is True
                                        or "reasoning_effort" in variables):
@@ -1324,7 +1346,7 @@ def chat_completions(context: dict) -> dict:
         wanted_logprobs = _read_chat_logprobs(body, capabilities, ignored)
         if wanted_logprobs is not None and request.get('tools') and any(politicas_ferramentas()):
             ignored.append('logprobs')
-            if 'top_logprobs' in body:
+            if body.get('top_logprobs'):
                 ignored.append('top_logprobs')
             wanted_logprobs = None
         if wanted_logprobs is not None:
@@ -1388,7 +1410,7 @@ def _legacy_prompt(body: dict, engine: Engine) -> tuple[str | list[int], str | N
         raise OpenAIError(400, "`suffix` must be a string.", code="invalid_type", parameter="suffix")
     if suffix and is_ids:
         raise OpenAIError(400, "`suffix` needs a text `prompt`, not token ids.", code="invalid_value", parameter="suffix")
-    if body.get("best_of") not in (None, 1) and not engine.capabilities.extended:
+    if body.get("best_of") not in (None, 1) and 'multiple_choices' not in engine.capabilities.recursos_http:
         raise OpenAIError(400, "`best_of` must be 1.", code="unsupported_value", parameter="best_of")
     return prompt, suffix
 
@@ -1410,7 +1432,7 @@ def _read_logprobs(body: dict, engine: Engine) -> int | None:
         value, parameter = body.get("top_logprobs"), "top_logprobs"
         if value is None:
             value = 0
-    largest = engine.capabilities.max_logprobs
+    largest = _limite_logprobs_completions(engine.capabilities)
     if not largest:
         raise OpenAIError(400, "This engine does not report `logprobs`.", code="unsupported_value", parameter="logprobs")
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= largest:
@@ -1554,6 +1576,10 @@ def completions(context: dict) -> dict:
         count = _read_choices(body, capabilities)
         best_of = _read_best_of(body, capabilities, count)
         request.update(read_parameters(body, engine, thinking, ignored))
+        # A raw prompt has no template-managed reasoning channel. Keep legacy engine semantics.
+        if capabilities.raw_prompt and capabilities.http_features is not None and 'thinking_budget' in request:
+            request.pop('thinking_budget')
+            ignored.append('thinking_budget')
         if wanted_logprobs is not None:
             request["logprobs"] = wanted_logprobs
         elif best_of > count:

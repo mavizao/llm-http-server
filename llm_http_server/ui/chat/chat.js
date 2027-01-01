@@ -7,7 +7,7 @@
  *   quick selectors below the composer.
  * - Bring the chats saved by older versions to the current format when they are loaded.
  * - Show the thinking collapsed and apart from the answer, in the stream and in the history, from the
- *   `reasoning_content` the server already separates; only the final answer of each turn goes back to the engine.
+ *   `reasoning_content` the server already separates; resending reasoning is a separate, opt-in setting per chat.
  * - Send `POST /v1/chat/completions` with `stream: true` and `stream_options.include_usage`, read the events through the
  *   `ReadableStream` of `fetch` and render the text as safe Markdown as it arrives.
  * - Offer attachments: text, code and PDF files, extracted by the server, and images, videos and scanned PDF files, sent
@@ -134,6 +134,10 @@
     system: document.getElementById('param-system'),
     maxTokens: document.getElementById('param-max-tokens'),
     thinking: document.getElementById('param-thinking'),
+    thinkingHistory: document.getElementById('param-thinking-history'),
+    thinkingHistoryCurrent: document.getElementById('thinking-history-current'),
+    thinkingHistoryAll: document.getElementById('thinking-history-all'),
+    thinkingHistoryHint: document.getElementById('thinking-history-hint'),
     temperature: document.getElementById('param-temperature'),
     temperatureOutput: document.getElementById('temperature-output'),
     stopField: document.getElementById('param-stop')
@@ -158,7 +162,8 @@
     onChoose: function (chosen) {
       const position = chosen.indexOf(MODEL_PROFILE_SEPARATOR);
       if (position > 0) {
-        requestModelSwitch(chosen.slice(0, position), chosen.slice(position + 1));
+        const change = state.multiEngine ? requestModelLoad : requestModelSwitch;
+        change(chosen.slice(0, position), chosen.slice(position + 1));
       }
     }
   }) : null;
@@ -205,6 +210,7 @@
     realStateModelId: '',
     activeModel: null,
     capabilities: null,
+    historicoDoModelo: null,
     media: new Set(),
     efforts: null,
     maxOutput: 32000,
@@ -454,7 +460,7 @@
    * Mark the capabilities as unknown, for a model that is not loaded.
    *
    * @return {void}
-   * @llmdoc Unknown is not "none": the saved effort and the media of the chat stay in the request that loads the model.
+   * @llmdoc Unknown is not "none": the saved effort and the media of the chat stay for when the model is loaded again.
    */
   function forgetCapabilities() {
     if (state.media === null) return;
@@ -507,6 +513,10 @@
     } else {
       delete conversation.thinking_mode;
     }
+    const historico = saved.thinking_history;
+    if (typeof historico?.model === 'string' && historico.model && normalizarHistoricoRaciocinio(historico.scope) !== 'none') {
+      conversation.thinking_history = { model: historico.model, scope: historico.scope };
+    } else delete conversation.thinking_history;
     return conversation;
   }
 
@@ -681,6 +691,8 @@
         // Keep the same object: the streaming response and message editor may still be using it.
         conversation.id = generateId();
         conversation.title += ' (local copy)';
+        // A new chat must not inherit permission to resend copied reasoning.
+        delete conversation.thinking_history;
         if (active) state.activeId = conversation.id;
         if (digitando) {
           showAttachmentError(their
@@ -821,8 +833,10 @@
    * @llmdoc The composer stays attached to its original chat or to the local copy created by the merge.
    */
   function redesenharAposSincronizacao(antes) {
-    if (state.generating || state.editingIndex >= 0 || fingerprint(getActiveConversation()).igual(antes)) renderList();
-    else renderAll();
+    if (state.generating || state.editingIndex >= 0 || fingerprint(getActiveConversation()).igual(antes)) {
+      renderList();
+      renderizarHistoricoRaciocinio();
+    } else renderAll();
   }
 
   /**
@@ -1015,6 +1029,103 @@
   }
 
   /**
+   * Normalize a reasoning history preference from storage or the settings.
+   * @param {*} valor Preference to check.
+   * @return {string} `none`, `current` or `all`.
+   * @llmdoc Old chats and unrecognized preferences never opt in.
+   */
+  function normalizarHistoricoRaciocinio(valor) {
+    return valor === 'current' || valor === 'all' ? valor : 'none';
+  }
+
+  /**
+   * Get the exact model ID the request will use.
+   * @return {string} Model ID, or an empty string if no destination is known.
+   * @llmdoc Use the same destination for routing, consent, capability checks and reasoning provenance.
+   */
+  function destinoDaRequisicao() {
+    return (state.multiEngine && state.chosenModel) || state.modelName;
+  }
+
+  /**
+   * Resolve the explicit history support for the request destination.
+   * @return {Object|null} Model capabilities, or null when the destination has not reported support.
+   * @llmdoc Never borrows capabilities from another model while the catalog, router and engine states catch up.
+   */
+  function capacidadesDoHistoricoRaciocinio() {
+    const modelo = destinoDaRequisicao();
+    const historico = state.historicoDoModelo;
+    return modelo && historico?.modelo === modelo ? historico : null;
+  }
+
+  /**
+   * Record the history capabilities reported for a specific model.
+   * @param {string} modelo Model ID from the state response, not the catalog fallback.
+   * @param {Object|undefined} capacidades Capabilities for that ID only.
+   * @return {void}
+   * @llmdoc An absent or non-boolean flag is not support. Avoid rewriting the control on every poll.
+   */
+  function atualizarCapacidadesDoHistorico(modelo, capacidades) {
+    const anterior = state.historicoDoModelo;
+    const history = capacidades?.thinking_history === true;
+    const scope = history && capacidades?.preserve_thinking === true;
+    if (anterior && anterior.modelo === modelo && anterior.history === history && anterior.scope === scope) return;
+    state.historicoDoModelo = { modelo, history, scope };
+    renderizarHistoricoRaciocinio();
+  }
+
+  /**
+   * Read the consent for the exact model that would receive the request.
+   * @param {Object|undefined} conversa Chat to check.
+   * @return {string} `none`, `current` or `all`.
+   * @llmdoc A model change never transfers consent. An explicit choice for another model replaces the old choice.
+   */
+  function consentimentoDoHistorico(conversa) {
+    const modelo = destinoDaRequisicao();
+    const historico = conversa?.thinking_history;
+    return modelo && historico?.model === modelo ? normalizarHistoricoRaciocinio(historico.scope) : 'none';
+  }
+
+  /**
+   * Show the saved reasoning history preference and the choices the model can honor.
+   * @return {void}
+   * @llmdoc An unavailable choice stays saved, but its hint says that no reasoning is sent. It can still be turned off.
+   */
+  function renderizarHistoricoRaciocinio() {
+    const modo = consentimentoDoHistorico(getActiveConversation());
+    const capacidades = capacidadesDoHistoricoRaciocinio();
+    elements.thinkingHistoryAll.disabled = !capacidades?.history;
+    elements.thinkingHistoryCurrent.disabled = !capacidades?.scope;
+    elements.thinkingHistory.value = modo;
+    let aviso = 'This does not change what you see in the chat. ';
+    if (!capacidades?.history) aviso += 'No reasoning is sent: this model has not reported support.';
+    else if (modo === 'current' && !capacidades.scope) aviso += 'No reasoning is sent: this model cannot limit it to the current turn.';
+    else if (modo === 'current') aviso += 'A new user message starts a new turn, so it sends no earlier reasoning.';
+    else if (modo === 'all') aviso += 'Only reasoning recorded for this model in this chat can be sent.';
+    else aviso += 'No reasoning is sent.';
+    elements.thinkingHistoryHint.textContent = aviso;
+  }
+
+  /**
+   * Save an explicit change of the current chat's reasoning history preference.
+   * @return {void}
+   * @llmdoc Separate from other settings so a redraw, send or model change cannot opt a chat in.
+   */
+  function salvarHistoricoRaciocinio() {
+    const conversa = getActiveConversation();
+    const modo = normalizarHistoricoRaciocinio(elements.thinkingHistory.value);
+    const capacidades = capacidadesDoHistoricoRaciocinio();
+    if (!conversa || (modo === 'all' && !capacidades?.history) || (modo === 'current' && !capacidades?.scope)) {
+      renderizarHistoricoRaciocinio();
+      return;
+    }
+    if (modo === 'none') delete conversa.thinking_history;
+    else conversa.thinking_history = { model: destinoDaRequisicao(), scope: modo };
+    renderizarHistoricoRaciocinio();
+    saveConversations();
+  }
+
+  /**
    * Fill the settings dialog with the values of the active chat.
    *
    * @return {void}
@@ -1029,6 +1140,7 @@
     elements.system.value = conversation.system;
     elements.maxTokens.value = limit !== null ? String(limit) : '';
     fillThinkingOptions(elements.thinking, false, conversation);
+    renderizarHistoricoRaciocinio();
     elements.temperature.value = conversation.temperature;
     elements.temperatureOutput.textContent = describeTemperature(conversation);
     elements.stopField.value = conversation.stop.join('\n');
@@ -1355,7 +1467,7 @@
     }
 
     const parts = message.role === 'assistant' && !message.error
-      ? { answer: message.content, thinking: message.thinking || '' } : null;
+      ? { answer: message.content, thinking: typeof message.thinking === 'string' ? message.thinking : '' } : null;
     if (parts === null) {
       if (message.error) body.appendChild(createIcon('alert'));
       if (message.role === 'user' && Array.isArray(message.attachments) && message.attachments.length) {
@@ -1403,7 +1515,7 @@
             copyText(parts.answer, event.currentTarget);
           }, 'copy'));
         }
-        actions.appendChild(createMiniButton('Regenerate', regenerate, 'regenerate'));
+        actions.appendChild(createMiniButton('Regenerate', function () { regenerate(message); }, 'regenerate'));
       }
     }
     if (actions.childNodes.length || message.metrics) {
@@ -2235,15 +2347,39 @@
   }
 
   /**
+   * Resolve the reasoning history policy for this request.
+   * @param {Object} conversa Chat being sent.
+   * @return {string} `none`, `current` or `all`, filtered by the destination's capabilities.
+   * @llmdoc Before sending reasoning, also check for any unseen change or deletion from another tab. Never send from a
+   *         stale version while the storage event is pending; the normal synchronization then reconciles the chats.
+   */
+  function historicoRaciocinioEfetivo(conversa) {
+    const modo = consentimentoDoHistorico(conversa);
+    const capacidades = capacidadesDoHistoricoRaciocinio();
+    if (modo === 'none' || !capacidades?.history || (modo === 'current' && !capacidades.scope)) return 'none';
+    if (!state.demo) {
+      const texto = readStored(CONVERSATIONS_KEY);
+      if (texto !== state.storedText) {
+        const anterior = chatsById(state.storedText)?.get(conversa.id);
+        const gravadas = chatsById(texto);
+        if (!gravadas || !fingerprint(anterior).igual(fingerprint(gravadas.get(conversa.id)))) return 'none';
+      }
+    }
+    return modo;
+  }
+
+  /**
    * Build the message list in the OpenAI format.
    *
    * @param {Object} conversation Active chat.
+   * @param {string} historico Effective reasoning history policy for this request.
+   * @param {string} modelo Destination model ID; only reasoning recorded for this ID is eligible.
    * @return {Array<Object>} Messages `{role, content}`, with the system instruction first when there is one.
-   * @llmdoc Error messages and the thinking of previous answers are left out. Media is chosen from the newest to the oldest:
-   *         the last message of the user may use the whole request limit, and the history only what is left of
-   *         `HISTORY_MEDIA_BUDGET_BYTES`. Media the loaded engine does not read goes as a text note.
+   * @llmdoc Errors are left out. Reasoning is included only for eligible assistant answers in this chat. Media is chosen
+   *         from the newest to the oldest: the last message of the user may use the whole request limit, and the history
+   *         only what is left of `HISTORY_MEDIA_BUDGET_BYTES`. Media the loaded engine does not read goes as a text note.
    */
-  function buildApiMessages(conversation) {
+  function buildApiMessages(conversation, historico, modelo) {
     const list = [];
     if (conversation.system.trim()) {
       list.push({ role: 'system', content: conversation.system });
@@ -2274,11 +2410,20 @@
         }
       }
     }
-    valid.forEach(function (message) {
+    valid.forEach(function (message, i) {
       const content = message.role === 'user'
         ? buildApiUserContent(message, allowedMedia)
         : message.content;
-      list.push({ role: message.role, content: content });
+      const item = { role: message.role, content: content };
+      const incluir = historico === 'all' || (historico === 'current' && lastUserIdx !== -1 && i > lastUserIdx);
+      const cortadoSemResposta = ['length', 'max_tokens'].includes(message.metrics?.reason) &&
+        !(typeof content === 'string' && content.trim());
+      if (incluir && modelo && message.thinking_model === modelo && message.role === 'assistant' &&
+          !cortadoSemResposta && message !== state.respostaPendente && message.metrics?.reason !== 'interrupted' &&
+          typeof message.thinking === 'string' && message.thinking.trim()) {
+        item.reasoning_content = message.thinking;
+      }
+      list.push(item);
     });
     return list;
   }
@@ -2312,12 +2457,11 @@
     const choice = chunk.choices && chunk.choices[0];
     if (choice) {
       const delta = choice.delta || {};
-      if ((delta.content || delta.reasoning_content) && accumulator.firstChunk === null) {
+      const raciocinio = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : '';
+      if ((delta.content || raciocinio) && accumulator.firstChunk === null) {
         accumulator.firstChunk = performance.now();
       }
-      if (delta.reasoning_content) {
-        accumulator.thinking += delta.reasoning_content;
-      }
+      accumulator.thinking += raciocinio;
       if (delta.content) {
         accumulator.text += delta.content;
       }
@@ -2377,15 +2521,20 @@
    * @param {Object} conversation Chat to send.
    * @return {Object} OpenAI body, without the fields the user left at the server default.
    * @llmdoc `max_tokens` is left out when the limit is blank and `temperature` when the user did not change it. "Off" sends
-   *         only `enable_thinking=false`; an effort also turns thinking on explicitly.
+   *         only `enable_thinking=false`; an effort also turns thinking on explicitly. History scope is only sent along with
+   *         eligible reasoning.
    */
   function buildApiRequest(conversation) {
+    const destino = destinoDaRequisicao();
+    const historico = historicoRaciocinioEfetivo(conversation);
     const requestBody = {
-      messages: buildApiMessages(conversation),
+      messages: buildApiMessages(conversation, historico, destino),
       stream: true,
       stream_options: { include_usage: true }
     };
-    const destino = (state.multiEngine && state.chosenModel) || state.modelName;
+    if (capacidadesDoHistoricoRaciocinio()?.scope && requestBody.messages.some(m => 'reasoning_content' in m)) {
+      requestBody.chat_template_kwargs = { preserve_thinking: historico === 'all' };
+    }
     if (destino) requestBody.model = destino;
     if (conversation.custom_temperature) {
       requestBody.temperature = conversation.temperature;
@@ -2422,7 +2571,8 @@
     }
     const answer = await window.SessionApp.fetch('/v1/chat/completions', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
+      headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream',
+        ...(requestBody.model ? { 'X-Exact-Model': '1' } : {}) },
       body: JSON.stringify(requestBody),
       signal: signal
     });
@@ -2454,7 +2604,7 @@
     // The tab stays with the model it showed when it sent its first message, even if the server unloads it later.
     if (state.multiEngine && !state.chosenModel) state.chosenModel = state.modelName;
     const requestBody = buildApiRequest(conversation);
-    const message = { role: 'assistant', content: '', thinking: '' };
+    const message = { role: 'assistant', content: '', thinking: '', thinking_model: requestBody.model };
     const accumulator = {
       text: '', thinking: '', reason: null, usage: null, engineMetrics: null, id: null,
       start: performance.now(), firstChunk: null, firstAnswer: null, end: null, interrupted: false
@@ -2593,6 +2743,20 @@
   }
 
   /**
+   * Reconcile unseen storage writes before acting on the active chat.
+   * @return {boolean} True if the active chat still has the same ID and context.
+   * @llmdoc A draft or message editor keeps its original context in a private copy. Regeneration must instead stop if the
+   *         active chat changed, so it cannot regenerate a different answer or chat.
+   */
+  function sincronizarAntesDeResponder() {
+    if (state.demo) return true;
+    const antes = fingerprint(getActiveConversation());
+    if (!absorbStored()) return true;
+    redesenharAposSincronizacao(antes);
+    return fingerprint(getActiveConversation()).igual(antes);
+  }
+
+  /**
    * Send the text of the composer as a new message of the user.
    *
    * @return {void}
@@ -2616,6 +2780,7 @@
         MEDIA_NAMES[CATEGORY_MEDIA[refused.category]] + '. Remove it to send the message.');
       return;
     }
+    const contextoIgual = sincronizarAntesDeResponder();
     const conversation = getActiveConversation();
     state.editingIndex = -1;
     const userMessage = { role: 'user', content: text };
@@ -2640,7 +2805,7 @@
     }
     conversation.messages.push(userMessage);
     state.pendingAttachments = [];
-    showAttachmentError('');
+    if (contextoIgual) showAttachmentError('');
     renderPendingAttachments();
     updateTitle(conversation);
     elements.conversationTitle.textContent = conversation.title;
@@ -2654,14 +2819,20 @@
   /**
    * Discard the last answer (or error) and ask again.
    *
+   * @param {Object} resposta Message attached to the regenerate button when it was rendered.
    * @return {void}
-   * @llmdoc Removes everything after the last message of the user.
+   * @llmdoc Removes everything after the last message of the user, unless the chat changed in another tab.
    */
-  function regenerate() {
+  function regenerate(resposta) {
     if (state.generating) {
       return;
     }
+    const contextoIgual = sincronizarAntesDeResponder();
     const conversation = getActiveConversation();
+    if (!contextoIgual || conversation?.messages.at(-1) !== resposta) {
+      showAttachmentError('This chat changed in another tab. Review the current chat before regenerating.');
+      return;
+    }
     const index = lastUserIndex();
     if (index < 0) {
       return;
@@ -2682,8 +2853,7 @@
    */
   function saveEdit(index, text) {
     if (state.generating || state.editingIndex !== index) return;
-    // Fork before applying an edit if another tab updated this chat but its storage event has not arrived yet.
-    if (!state.demo) absorbStored();
+    sincronizarAntesDeResponder();
     const conversation = getActiveConversation();
     const targetMessage = conversation?.messages[index];
     if (targetMessage?.role !== 'user' || index !== lastUserIndex()) return;
@@ -2761,19 +2931,22 @@
    * @return {void}
    * @llmdoc Locked during a generation, during a switch (this page's or another one's) and without support in the server. A
    *         server with several models needs no switch support: the choice only changes the `model` of the next messages.
+   *         A model that left the memory is shown but not selected, so choosing it again loads it.
    */
   function updateModelSelectorFromState() {
     if (!modelSelectorUI) return;
     const switching = Boolean(state.switchingModel);
+    const missing = state.multiEngine && !switching && Boolean(state.modelName) &&
+      !((state.ultimoEstadoDosMotores || {}).loaded_models || []).includes(state.modelName);
     modelSelectorUI.setVisualState({ switching: switching });
     modelSelectorUI.setDisabled(
       state.demo || state.generating || switching || state.remoteSwitchActive ||
       (state.multiEngine ? !state.catalogModels.some(function (modelo) {
-        return modelo.id !== state.modelName && modelo.available !== false;
+        return (missing || modelo.id !== state.modelName) && modelo.available !== false;
       }) : !state.switchEnabled || state.catalogModels.length < 2)
     );
-    const wantedValue = switching ? state.switchingModel.target : state.modelName;
-    modelSelectorUI.setValue(wantedValue || '', state.modelName || 'Model…');
+    const wantedValue = switching ? state.switchingModel.target : missing ? '' : state.modelName;
+    modelSelectorUI.setValue(wantedValue || '', missing ? state.modelName + ' (not loaded)' : state.modelName || 'Model…');
     updateProfileSelector();
   }
 
@@ -2844,8 +3017,8 @@
       title: profileTitle
     });
     profileSelectorUI.setDisabled(
-      state.demo || state.generating || switching || state.remoteSwitchActive || state.multiEngine ||
-      !state.switchEnabled || targets < 1
+      state.demo || state.generating || switching || state.remoteSwitchActive || targets < 1 ||
+      !(state.multiEngine || state.switchEnabled)
     );
   }
 
@@ -2908,8 +3081,8 @@
     window.ModalApp.setDeadline(catalog.switch_timeout_s);
     const ultimo = state.ultimoEstadoDosMotores;
     const modelos = catalog.models.slice();
-    if (state.multiEngine && ultimo?.auto_load_lru) {
-      // A switch controller may only list residents. The router also publishes IDs it can load on demand.
+    if (state.multiEngine && ultimo) {
+      // A switch controller may only list residents. The router also publishes the IDs it can load.
       const conhecidos = new Set(modelos.map(function (modelo) { return modelo.id; }));
       for (const id of ultimo.catalog_models || []) {
         if (!conhecidos.has(id)) modelos.push({ id, name: id, loaded: (ultimo.loaded_models || []).includes(id) });
@@ -2922,15 +3095,11 @@
     if (catalog.active_profile && !chosenModel) state.activeProfile = catalog.active_profile;
     if (modelSelectorUI) {
       modelSelectorUI.setOptions(modelos.map(function (item) {
-        const dims = [];
-        if (item.layers) dims.push(item.layers + 'L');
-        if (item.experts) dims.push(item.experts + 'E' + (item.top_k ? ' top-' + item.top_k : ''));
-        if (item.precision) dims.push(item.precision);
         return {
           value: item.id,
           text: item.name + (item.available === false ? ' (unavailable)'
             : state.multiEngine && item.loaded === false ? ' (not loaded)' : ''),
-          detail: dims.join(' · '),
+          detail: item.precision || '',
           tooltip: item.description || '',
           off: item.available === false && !item.active
         };
@@ -2938,8 +3107,10 @@
     }
     const currentModel = state.multiEngine ? chosenModel || rotaPrincipal(ultimo) : catalog.active_model;
     if (currentModel) {
+      const changed = currentModel !== state.modelName;
       state.model = currentModel;
       state.modelName = currentModel;
+      if (changed) atualizarCapacidadesDoHistorico('');
     }
     updateModelSelectorFromState();
     followRunningSwitch(catalog.switch);
@@ -2981,14 +3152,42 @@
    *
    * @param {string} modelId ID of the chosen model.
    * @return {void}
-   * @llmdoc Nothing is switched in the server. The choice stays when the model is unloaded: the next message loads it again,
-   *         or gets the refusal of the server, and never goes to another model.
+   * @llmdoc Between loaded models nothing changes in the server; one that is not loaded opens the load dialog. The choice
+   *         stays when the model is unloaded: the next message gets the refusal of the server, and never goes to another
+   *         model.
    */
   function chooseServedModel(modelId) {
     if (!modelId || state.generating) return;
+    if (!((state.ultimoEstadoDosMotores || {}).loaded_models || []).includes(modelId)) {
+      requestModelLoad(modelId, null);
+      return;
+    }
     state.chosenModel = modelId;
-    if (state.ultimoEstadoDosMotores) applyEngineState(state.ultimoEstadoDosMotores);
+    applyEngineState(state.ultimoEstadoDosMotores);
     scheduleStatePoll(0);
+  }
+
+  /**
+   * Open the dialog that loads a model, or changes the profile of a loaded one, in a server with several models.
+   *
+   * @param {string} modelId ID of the model.
+   * @param {string|null} profileId ID of the profile (for example `1x262144`), or null for the choice of the server.
+   * @return {Promise<void>} Resolves after the dialog closes. A loaded model answers the next messages of this tab.
+   * @llmdoc Shares with the switch the lock of the dropdowns and of the composer (`trackSwitchInModal`).
+   */
+  async function requestModelLoad(modelId, profileId) {
+    if (state.generating || state.switchingModel || state.demo || window.ModalApp.isOpen()) {
+      updateModelSelectorFromState();
+      return;
+    }
+    const entry = state.catalogModels.find(function (m) { return m.id === modelId; }) || {};
+    const profile = (entry.profiles || []).find(function (p) { return p.id === profileId; }) || {};
+    const focusOrigin = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const load = window.ModalApp.loadModel({
+      model: modelId, loaded: (state.ultimoEstadoDosMotores || {}).loaded_models || [], models: state.catalogModels,
+      profile: profileId || undefined, profileLabel: profile.label
+    }).then(function (change) { if (change.model) state.chosenModel = change.model; });
+    await trackSwitchInModal(modelId, profileId, load, focusOrigin);
   }
 
   /**
@@ -3084,7 +3283,7 @@
         active_model: { id: 'sample-model', name: 'Sample model' },
         capabilities: {
           media: ['images', 'video', 'pdf'], default_thinking: false, thinking_efforts: ['xhigh', 'medium', 'low'],
-          default_max_tokens: 16384, max_output_tokens: 32000,
+          default_max_tokens: 16384, max_output_tokens: 32000, thinking_history: true, preserve_thinking: true,
           default_sampling: { thinking: { temperature: 1.0 }, non_thinking: { temperature: 0.7 } }
         }
       });
@@ -3110,6 +3309,7 @@
         await pollModelCatalog();
       }
     } catch (error) {
+      atualizarCapacidadesDoHistorico('');
       const switchSince = window.ModalApp.switchInProgressSince();
       if (switchSince !== null) {
         const seconds = Math.max(1, Math.round((Date.now() - switchSince) / 1000));
@@ -3154,7 +3354,7 @@
     if (state.multiEngine && !Object.keys(data.capabilities || {}).length) forgetCapabilities();
     else applyCapabilities(data.capabilities);
     if (data.chosen_not_loaded) {
-      text += data.auto_load_lru ? ' · the next message loads the model' : ' · model not loaded';
+      text += ' · model not loaded';
     }
     const weightsMode = labelWeightsMode(data.gdn_mxfp4_mode);
     if (data.gdn_mxfp4 === true) {
@@ -3177,6 +3377,13 @@
     state.modelName = modelId;
     state.model = modelId;
     state.activeModel = active;
+    if (state.multiEngine) {
+      const roteador = state.ultimoEstadoDosMotores;
+      atualizarCapacidadesDoHistorico(modelId, (roteador.loaded_models || []).includes(modelId)
+        ? roteador.capabilities_by_model?.[modelId] : undefined);
+    } else {
+      atualizarCapacidadesDoHistorico(realStateId, data.capabilities);
+    }
     if (modelSelectorUI && !state.catalogModels.length) {
       modelSelectorUI.setOptions([{ value: modelId, text: modelName, off: false }]);
     }
@@ -3526,6 +3733,7 @@
       renderAll();
       elements.input.focus();
     });
+    elements.thinkingHistory.addEventListener('change', salvarHistoricoRaciocinio);
     [elements.system, elements.maxTokens, elements.temperature, elements.stopField, elements.thinking].forEach(function (field) {
       field.addEventListener('input', readParameters);
     });

@@ -42,13 +42,13 @@ from typing import Any, Iterator
 
 from ..contract import Capabilities, Engine, thinking_active
 from ..core.keepalive import GenerationStream
-from ..core.router_engine import ModelLoadError, release_context_leases
+from ..core.router_engine import release_context_leases
 from ..reasoning import MISTRAL_THINKING_END, THINKING_END
 from ..tools import CALL_CLOSING, politicas_ferramentas, validate_history
-from . import InvalidParameter, ignored_headers, structured_output
+from . import InvalidParameter, ignored_headers, preparar_historico, structured_output
 from .anthropic import sse_block
 from .media import MediaReader, join_contents
-from .openai import (Generation, OpenAIError, _model_load_error, chat_logprobs, check_in_engine, error_response,
+from .openai import (Generation, OpenAIError, chat_logprobs, check_in_engine, error_response,
                      ler_argumentos_historicos, openai_call, parameter_error, read_body, read_content, read_media_kwargs,
                      read_parameters, read_positive_integer, read_stream, thinking_options, translate_tools)
 
@@ -190,18 +190,19 @@ def _read_reasoning_item(item: dict, path: str) -> str:
     @return Text, empty for an item without `content`.
     @throws OpenAIError 400 for malformed content, or an item whose thinking is only in `encrypted_content`.
     """
-    content = item.get("content")
-    if not content:
-        if item.get("encrypted_content"):
-            raise OpenAIError(400, f"`{path}.encrypted_content` cannot be read by this server; send the thinking as "
-                              "`reasoning_text` in `content`, or drop the item.", code="unsupported_content",
-                              parameter=f"{path}.encrypted_content")
-        return ""
+    content = item.get('content')
+    if content is None:
+        content = []
     if not isinstance(content, list) or not all(
             isinstance(part, dict) and part.get("type") == "reasoning_text" and isinstance(part.get("text"), str)
             for part in content):
         raise _invalid(f"{path}.content", "must be a list of `reasoning_text` parts", "invalid_type")
-    return "".join(part["text"] for part in content)
+    texto = ''.join(part['text'] for part in content)
+    if item.get('encrypted_content') and not texto.strip():
+        raise OpenAIError(400, f"`{path}.encrypted_content` cannot be read by this server; send the thinking as "
+                          "`reasoning_text` in `content`, or drop the item.", code="unsupported_content",
+                          parameter=f"{path}.encrypted_content")
+    return texto
 
 
 def _translate_input(body: dict, reader: MediaReader, ignored: list[str]) -> tuple[str, list[dict]]:
@@ -258,6 +259,10 @@ def _translate_input(body: dict, reader: MediaReader, ignored: list[str]) -> tup
                 output.append({"role": "system", "content": content})
         elif kind == "reasoning":
             thinking = _read_reasoning_item(item, path)
+            if item.get('summary'):
+                ignored.append('input.reasoning.summary')
+            if item.get('encrypted_content'):
+                ignored.append('input.reasoning.encrypted_content')
             if thinking and not reader.capabilities.thinking_history:
                 ignored.append("input.reasoning")
             elif thinking:
@@ -526,13 +531,12 @@ class _ResponseBuilder:
         """Build the `usage` object.
 
         @return Input, output and total tokens.
-        @llmdoc No engine counts the thinking apart. Without thinking `reasoning_tokens` is exact, 0; with it, the value is
-                the share of the generated characters and `estimated: true` says so.
+        @llmdoc Prefer the engine's token count. Only estimate from characters if it is missing.
         """
         usage = self._generation.usage()
         output_tokens, thinking = usage["completion_tokens"], self._written["reasoning"]
-        details: dict[str, Any] = {"reasoning_tokens": 0}
-        if thinking:
+        details: dict[str, Any] = usage.get('completion_tokens_details', {"reasoning_tokens": 0})
+        if thinking and 'completion_tokens_details' not in usage:
             details = {"reasoning_tokens": round(self._generation.visible_output_tokens * thinking / sum(self._written.values())),
                        "estimated": True}
         return {"input_tokens": usage["prompt_tokens"],
@@ -550,7 +554,11 @@ class _ResponseBuilder:
         yield self._event("response.in_progress", response=self.response)
         for event in self._generation.events():
             if event["type"] == "logprobs":
-                self._tokens.extend(event["tokens"])
+                for token in event['tokens']:
+                    if token.get('channel_start') or token.get('forced'):
+                        self._tokens.clear()
+                    else:
+                        self._tokens.append(token)
             elif event["type"] == "tool_call":
                 yield from self._call(event)
             elif event.get("delta"):
@@ -615,12 +623,16 @@ def _read_thinking(body: dict, capabilities: Capabilities, ignored: list[str]) -
     if context not in (None, "auto", "all_turns", "current_turn"):
         raise _invalid("reasoning.context", "accepts `auto`, `all_turns` and `current_turn`")
     ignored.extend(f"reasoning.{name}" for name in ("summary", "generate_summary") if reasoning.get(name) is not None)
-    options = {name: body[name] for name in ("enable_thinking", "chat_template_kwargs") if body.get(name) is not None}
+    options = {name: body[name] for name in ('enable_thinking', 'chat_template_kwargs', 'thinking_budget')
+               if body.get(name) is not None}
     if reasoning.get("effort") is not None:
         options["reasoning_effort"] = reasoning["effort"]
     shown = {"effort": reasoning.get("effort"), "summary": None}
     if context in ("all_turns", "current_turn"):
         kwargs = options.get("chat_template_kwargs", {})
+        if (isinstance(kwargs, dict) and 'preserve_thinking' in kwargs
+                and kwargs['preserve_thinking'] is not (context == 'all_turns')):
+            raise _invalid('reasoning.context', 'conflicts with chat_template_kwargs.preserve_thinking')
         if not capabilities.thinking_history:
             ignored.append("reasoning.context")
         elif isinstance(kwargs, dict):
@@ -653,7 +665,7 @@ def _read_format(body: dict, capabilities: Capabilities, ignored: list[str]) -> 
     return wanted, {"format": wanted}
 
 
-def _read_logprobs(body: dict, capabilities: Capabilities, ignored: list[str]) -> int | None:
+def _read_logprobs(body: dict, capabilities: Capabilities, ignored: list[str], *, protegida: bool = False) -> int | None:
     """Read `include` and `top_logprobs`.
 
     @param body Request body.
@@ -669,13 +681,17 @@ def _read_logprobs(body: dict, capabilities: Capabilities, ignored: list[str]) -
     if "reasoning.encrypted_content" in (include or []):
         ignored.append("include.reasoning.encrypted_content")
     top = body.get("top_logprobs")
-    limit = min(MAX_TOP_LOGPROBS, capabilities.max_logprobs or MAX_TOP_LOGPROBS)
+    suporte = 'chat_logprobs' in capabilities.recursos_http
+    limit = min(MAX_TOP_LOGPROBS, capabilities.max_logprobs) if suporte else MAX_TOP_LOGPROBS
     if top is not None and (isinstance(top, bool) or not isinstance(top, int) or not 0 <= top <= limit):
         raise _invalid("top_logprobs", f"must be an integer between 0 and {limit}")
     if not top and INCLUDE_LOGPROBS not in (include or []):
         return None
-    if not capabilities.max_logprobs:
-        ignored.append("top_logprobs" if top else f"include.{INCLUDE_LOGPROBS}")
+    if protegida or not suporte:
+        if top:
+            ignored.append('top_logprobs')
+        if INCLUDE_LOGPROBS in (include or []):
+            ignored.append(f'include.{INCLUDE_LOGPROBS}')
         return None
     return top or 0
 
@@ -711,6 +727,7 @@ def create_response(context: dict) -> dict:
         reader = MediaReader(engine, options=read_media_kwargs(body, capabilities, ignored), ignored=ignored)
         system, messages = _translate_input(body, reader, ignored)
         variables, shown_reasoning = _read_thinking(body, capabilities, ignored)
+        preparar_historico(messages, variables, capabilities)
         tools, shown_tools = _read_tools(body)
         if "tool_choice" in tools and (variables.get("enable_thinking") is True or "reasoning_effort" in variables):
             raise _invalid("tool_choice", "that forces a call turns thinking off; do not combine it with a "
@@ -725,10 +742,8 @@ def create_response(context: dict) -> dict:
         response_format, shown_text = _read_format(body, capabilities, ignored)
         if response_format is not None:
             request["response_format"] = response_format
-        logprobs = _read_logprobs(body, capabilities, ignored)
-        if logprobs is not None and request.get('tools') and any(politicas_ferramentas()):
-            ignored.append('top_logprobs' if 'top_logprobs' in body else f'include.{INCLUDE_LOGPROBS}')
-            logprobs = None
+        protegida = bool(request.get('tools')) and any(politicas_ferramentas())
+        logprobs = _read_logprobs(body, capabilities, ignored, protegida=protegida)
         if logprobs is not None:
             request["logprobs"] = logprobs
         stream, _ = read_stream(body)
@@ -748,8 +763,6 @@ def create_response(context: dict) -> dict:
             _validar_numeros_finitos(valor, campo)
         check_in_engine(engine, request)
         generation = Generation(context, request, stream)
-    except ModelLoadError as load_error:
-        return error_response(_model_load_error(load_error))
     except OpenAIError as error:
         return error_response(error)
     finally:
