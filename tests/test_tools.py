@@ -117,9 +117,23 @@ def test_complete_call() -> None:
     assert parse_call(TOOL_CALL, {"read": {"type": "object"}})[1] == {"path": "/a b", "lines": "3"}
 
 
+@pytest.mark.parametrize("schema, expected", [
+    (SCHEMA, {"path": "/a b"}),
+    ({**SCHEMA, "additionalProperties": False}, {"path": "/a b"}),
+    ({"type": "object", "properties": {}}, {}),
+    ({**SCHEMA, "additionalProperties": True}, {"path": "/a b", "pages": "3"}),
+    ({**SCHEMA, "additionalProperties": {"type": "integer"}}, {"path": "/a b", "pages": 3}),
+])
+def test_undeclared_parameter_is_dropped(schema, expected) -> None:
+    """A parameter the schema does not allow is left out, as llama.cpp's grammar leaves it, and the call goes on."""
+    schemas = {"read": schema}
+    assert parse_call(TOOL_CALL.replace("=lines", "=pages"), schemas) == ("read", expected)
+    assert parse_mistral_calls('[TOOL_CALLS]read[ARGS]{"path": "/a b", "pages": 3}', schemas)[0][1] == {
+        k: 3 if k == "pages" else v for k, v in expected.items()}
+
+
 @pytest.mark.parametrize("excerpt, reason", [
     (TOOL_CALL.replace("=read", "=re ad"), "invalid function name"),
-    (TOOL_CALL.replace("=lines", "=pages"), "outside the schema"),
     (TOOL_CALL.replace("\n3\n", "\nthree\n"), "value is not integer"),
     (TOOL_CALL.replace("</parameter>\n</function>", "</function>"), "without </parameter>"),
     (TOOL_CALL.replace("<function=read>\n", "<function=read>\njunk\n"), "text outside"),
@@ -139,7 +153,7 @@ def test_diagnostic_never_carries_the_generated_value() -> None:
         parse_call(TOOL_CALL.replace("\n3\n", "\nSECRET 123\n"), SCHEMAS)
     assert str(error.value) == "parameter 'lines' of function 'read': value is not integer"
     with pytest.raises(ParseError) as error:
-        parse_call(TOOL_CALL.replace("=lines", "=" + "f" * 500), SCHEMAS)
+        parse_call(TOOL_CALL.replace("=path", "=" + "f" * 500).replace("=lines", "=" + "f" * 500), SCHEMAS)
     assert "f" * MAX_NAME_LENGTH + "…" in str(error.value)
     assert "f" * (MAX_NAME_LENGTH + 1) not in str(error.value)
 
@@ -183,12 +197,12 @@ def compat(monkeypatch):
 
 def test_fallback_to_text_records_the_reason(compat) -> None:
     """An invalid and an unfinished call return as text; the valid one between them is still interpreted."""
-    invalid_one = TOOL_CALL.replace("=lines", "=pages")
+    invalid_one = TOOL_CALL.replace("\n3\n", "\nthree\n")
     parser = CallParser(SCHEMAS)
     events = feed(parser, "A " + invalid_one + TOOL_CALL + " " + TOOL_CALL[:30])
     assert [e["type"] for e in events] == ["text", "tool_call", "text"]
     assert (events[0]["delta"], events[2]["delta"]) == ("A " + invalid_one, " " + TOOL_CALL[:30])
-    assert parser.diagnostics == ["parameter 'pages' of function 'read' outside the schema",
+    assert parser.diagnostics == ["parameter 'lines' of function 'read': value is not integer",
                                   "call without </tool_call> at the end of generation"]
 
 
@@ -207,7 +221,7 @@ def test_forced_prefix(compat) -> None:
 def test_single_call_drops_the_others(compat) -> None:
     """A malformed call does not use up the only one allowed."""
     parser = CallParser(SCHEMAS, single_call=True)
-    events = feed(parser, TOOL_CALL.replace("=lines", "=pages") + "\n" + TOOL_CALL + "\n"
+    events = feed(parser, TOOL_CALL.replace("\n3\n", "\nthree\n") + "\n" + TOOL_CALL + "\n"
                   + TOOL_CALL.replace("/a b", "/SECRET") + "\n" + TOOL_CALL)
     assert [e["type"] for e in events] == ["text", "tool_call"]
     assert events[1]["arguments"]["path"] == "/a b"
@@ -235,7 +249,6 @@ def test_mistral_calls(excerpt, expected) -> None:
     ("[TOOL_CALLS]read{}", r"without an \[ARGS\] marker"),
     ("[TOOL_CALLS]er ase[ARGS]{}", "invalid function name"),
     ('[TOOL_CALLS]read[ARGS]{"lines": "3"}', "value is not integer"),
-    ('[TOOL_CALLS]read[ARGS]{"pages": 3}', "outside the schema"),
     ('[TOOL_CALLS]read[ARGS]{"lines": NaN}', "non-finite"),
     ("[TOOL_CALLS]read[ARGS]{} tail", "leftover text"),
     ("[TOOL_CALLS]read[ARGS][1]", "non-object arguments"),

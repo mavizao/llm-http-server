@@ -485,7 +485,7 @@ def test_two_calls_and_only_one_allowed() -> None:
 def test_malformed_call_is_text_in_compat(monkeypatch) -> None:
     """Only the legacy policy echoes the malformed block."""
     monkeypatch.setenv('LLM_HTTP_TOOL_POLICY', 'compat')
-    for response in (TOOL_CALL.replace("=limit", "=pages"), TOOL_CALL.replace("\n10\n", "\nNaN\n"), "Text " + TOOL_CALL[:-12]):
+    for response in (TOOL_CALL.replace("=limit", "=file_path"), TOOL_CALL.replace("\n10\n", "\nNaN\n"), "Text " + TOOL_CALL[:-12]):
         body = message(fixed(response), tools=[READ])["json"]
         assert (body["content"], body["stop_reason"]) == ([{"type": "text", "text": response}], "end_turn")
 

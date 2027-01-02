@@ -658,7 +658,7 @@ def test_text_around_a_call_is_not_glued() -> None:
     assert "".join(d.get("content") or "" for d in deltas) == "Reading.\n\nThen a summary."
 
 
-@pytest.mark.parametrize("response", [TOOL_CALL.replace("=lines", "=pages"), TOOL_CALL.replace("\n10\n", "\n1.5\n")])
+@pytest.mark.parametrize("response", [TOOL_CALL.replace("=lines", "=path"), TOOL_CALL.replace("\n10\n", "\n1.5\n")])
 def test_malformed_call_is_text_in_compat(response, monkeypatch) -> None:
     """The legacy policy returns the whole answer as content."""
     monkeypatch.setenv('LLM_HTTP_TOOL_POLICY', 'compat')

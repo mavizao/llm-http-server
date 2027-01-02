@@ -874,17 +874,20 @@ def _campos_uniao(schema: Any, raiz: dict, campo: str, limite: list[int], presen
                     raise
 
 
-def _parameter_schema(parameter: str, schema: Any, where: str, limite: list[int] | None = None,
+# A parameter the schema does not allow. Dropped: llama.cpp's grammar never lets the model write one.
+_UNDECLARED = object()
+
+
+def _parameter_schema(parameter: str, schema: Any, limite: list[int] | None = None,
                       presentes: dict | None = None, *, inferir: bool = True, texto_qwen: bool = False) -> Any:
     """Find the schema of one parameter of a call.
 
     @param parameter Parameter name.
     @param schema `parameters` schema of the tool, or None.
-    @param where Location for the message.
-    @return Parameter schema, or None when any value is accepted.
-    @throws ParseError Parameter outside `properties` that `additionalProperties` does not allow.
-    @llmdoc Without `additionalProperties`, a tool that lists `properties` accepts only those, and one that does not accepts
-            anything.
+    @return Parameter schema, None when any value is accepted, or `_UNDECLARED` when `additionalProperties` does not
+            allow the parameter.
+    @llmdoc Without `additionalProperties`, a tool that lists `properties` keeps only those, as llama.cpp does, and one
+            that does not accepts anything.
     """
     schema = schema or {}
     raiz = schema
@@ -920,7 +923,7 @@ def _parameter_schema(parameter: str, schema: Any, where: str, limite: list[int]
         return None
     if isinstance(additional, dict):
         return additional if limite is not None else resolve_union(additional, schema)
-    raise ParseError(f"{where} outside the schema")
+    return _UNDECLARED
 
 
 def _after_closings(text: str, position: int) -> bool:
@@ -1084,10 +1087,11 @@ def parse_call(excerpt: str, schemas: dict, *, limite: list[int] | None = None,
     @param excerpt Text from `<tool_call>` to `</tool_call>`.
     @param schemas Name to `parameters` schema.
     @return Function name and converted arguments.
-    @throws ParseError Broken markup, invalid function name, or a parameter that is unnamed, unclosed, repeated, outside
-            the schema or not convertible.
-    @llmdoc Only the line break on each side of a value is removed. A missing required parameter is not checked: the client
-            validates the tool input. The values of a function outside `schemas` stay text.
+    @throws ParseError Broken markup, invalid function name, or a parameter that is unnamed, unclosed, repeated or not
+            convertible.
+    @llmdoc Only the line break on each side of a value is removed. A parameter outside the schema is dropped. A missing
+            required parameter is not checked: the client validates the tool input. The values of a function outside
+            `schemas` stay text.
     """
     inner = excerpt[len(CALL_OPENING):len(excerpt) - len(CALL_CLOSING)].strip()
     match = _RE_FUNCTION.fullmatch(inner)
@@ -1129,9 +1133,13 @@ def parse_call(excerpt: str, schemas: dict, *, limite: list[int] | None = None,
         arguments[parameter] = value
         position = value_end + len(PARAMETER_CLOSING)
     # Collect all keys first: a later sibling can determine the applicable union branch.
+    undeclared = []
     for parameter, value in arguments.items():
+        parameter_schema = _parameter_schema(parameter, schemas.get(name), limite, arguments, texto_qwen=True)
+        if parameter_schema is _UNDECLARED:
+            undeclared.append(parameter)
+            continue
         where = f"parameter {_short_name(parameter)} of function {_short_name(name)}"
-        parameter_schema = _parameter_schema(parameter, schemas.get(name), where, limite, arguments, texto_qwen=True)
         try:
             arguments[parameter] = convert_value(value, parameter_schema, limite=limite,
                                                  raiz=schemas.get(name))
@@ -1140,6 +1148,8 @@ def parse_call(excerpt: str, schemas: dict, *, limite: list[int] | None = None,
                 literais[parameter] = parameter_schema.literal
         except ParseError as error:
             raise ParseError(f"{where}: {error}") from error
+    for parameter in undeclared:
+        del arguments[parameter]
     return name, arguments
 
 
@@ -1149,19 +1159,20 @@ def _validate_json_arguments(name: str, arguments: dict, schema: Any, limite: li
     @param name Called function.
     @param arguments Decoded arguments.
     @param schema `parameters` schema of the tool, or None.
-    @return The arguments, with the whole floats of integer parameters written as integers.
-    @throws ParseError Non-finite number, too many levels, parameter outside the schema, wrong type, or value outside
-            `enum`/`const`.
+    @return The arguments the schema allows, with the whole floats of integer parameters written as integers.
+    @throws ParseError Non-finite number, too many levels, wrong type, or value outside `enum`/`const`.
     """
     defect = _defect(arguments)
     if defect is not None:
         raise ParseError(f"arguments with {defect} in function {_short_name(name)}")
     converted = {}
     for parameter, value in arguments.items():
-        where = f"parameter {_short_name(str(parameter))} of function {_short_name(name)}"
         # Native JSON needs branch hints only for normalization of whole floats,
-        # or to check names under the legacy implicit additional-property rule.
-        parameter_schema = _parameter_schema(parameter, schema, where, limite, arguments, inferir=isinstance(value, float))
+        # or to drop names under the legacy implicit additional-property rule.
+        parameter_schema = _parameter_schema(parameter, schema, limite, arguments, inferir=isinstance(value, float))
+        if parameter_schema is _UNDECLARED:
+            continue
+        where = f"parameter {_short_name(str(parameter))} of function {_short_name(name)}"
         if limite is not None and isinstance(value, str):
             # The final object check validates decoded strings. They need neither
             # type inference nor integer normalization here.
@@ -1200,8 +1211,10 @@ def validate_ready_call(name: Any, arguments: Any, schemas: dict, *, limite: lis
     for parameter, value in arguments.items():
         if not isinstance(value, str):
             continue
+        schema = _parameter_schema(parameter, schemas.get(name), limite, arguments, inferir=inferir_uniao)
+        if schema is _UNDECLARED:
+            continue  # _validate_json_arguments drops it
         where = f"parameter {_short_name(str(parameter))} of function {_short_name(name)}"
-        schema = _parameter_schema(parameter, schemas.get(name), where, limite, arguments, inferir=inferir_uniao)
         # A decoded string has a known type. Only try the text protocol when the schema rejects it.
         raiz = schemas.get(name)
         if not _aceita_valor(value, schema, raiz=raiz, limite=limite):
